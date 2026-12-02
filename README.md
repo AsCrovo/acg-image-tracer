@@ -1,0 +1,76 @@
+# ACG Image Tracer（二次元图片溯源工具）
+
+跨平台（**Android + Windows PC + 可选 AI 服务端**）二次元插画 / 番剧截图 / 漫图溯源与自动归档套件，聚焦低流量、高速直出、多引擎协同与 AI 深度考据。
+
+## 模块结构
+
+- [`android-app/`](android-app)：原生 Android 应用（Kotlin + Jetpack Compose + Material 3 + JSch），全部基于 Android 标准系统接口实现，兼容各品牌机型。
+- [`pc-app/`](pc-app)：Windows PC 端批量处理桌面程序（Python + PySide6 + Playwright），支持拖入文件夹批量搜图、安全归档、Orca CLI 协同，以及打包无终端窗口的独立 `.exe`。
+- [`server/`](server)：可选的自建 FastAPI + SQLite AI 辅助溯源后端（支持 OpenAI 兼容网关 / Google GenAI 接口及出站代理），内含可独立调用的 `tracer_core` 与 `tracer_cli.py`。
+
+---
+
+## 核心特性
+
+### 1. Android 端（[`android-app/`](android-app)）
+- **通用系统分享与文档直选**：支持系统相册 / 截屏悬浮窗分享直达（`ACTION_SEND` / `ACTION_SEND_MULTIPLE`），以及内置 `OpenMultipleDocuments` 文件/相册选图（保留原始文件名）。
+- **文件名极速识别 + 轻量元数据补全**：自动识别 `151703767_p0.png`、`pid_`、`drawn_by_`、`yande.re`、`Konachan`、`danbooru`、`gelbooru`、`safebooru`、`twitter/x` 及 32 位 MD5；命中高置信度文件名时优先展示出处卡片并暂停网页搜图以省电省流，同时后台轻量补全画师/作品/角色信息（可在设置关闭）。
+- **7 路并行 WebView 搜图**：SauceNAO、Ascii2d、Google 识图、Yandex、Trace.moe、搜图Bot、AnimeTrace 后台真并行加载与表单自动提交，内置区域裁剪重搜与 SauceNAO 限额耗尽提示。
+- **可选远程 AI 考据与按需 SSH 隧道**：平时 0 后台连接；点击「AI 溯源」后按需通过内置 SSH 隧道（或直连/本地转发端口）唤醒服务端 Flash 快筛 / Pro 联网深搜；内置 VPN/本地代理检测，防止开梯子时误走服务器中转流量。
+
+### 2. PC 端（[`pc-app/`](pc-app)）
+- **四级加速管道**：文件名直出 + 轻量元数据补全 → PNG/WebP 本地 AI 生成参数识别 → SHA-256 / dHash 感知哈希相似图去重与 SQLite 断点缓存 → 两阶段批搜（HTTP/API 并发引擎 + 未命中项 Playwright 浏览器补搜）。
+- **SauceNAO 多 API Key 轮换与耗尽告警**：支持配置多个 SauceNAO API Key，自动区分 30 秒短限（冷却切换）与 24 小时日限（自动切换下一 Key），全数用尽后顶部弹出高对比警告横幅并由其他引擎无缝补位。
+- **安全确定性归档**：按来源作品/画师归类，支持「复制 / 移动（自动生成 PowerShell 一键撤销脚本）/ 仅生成文档报告」，并生成离线 HTML 画廊与 Markdown/CSV 清单。
+- **Orca CLI 自定义 Agent 协同与 `.exe` 打包**：支持直接调用本机 Orca Agent 进行二次考据与目录整编；提供 `build_exe.py` 一键打包无黑框终端的 `AcgImageTracerPC.exe`。
+
+### 3. 自建 AI 服务端（[`server/`](server)）
+- FastAPI + SQLite dHash 相似缓存 + Flash 结构化快筛（OCR/角色）+ Danbooru/Trace.moe 确定性反查 + Pro Search-Grounding 深搜 + 多 Key SauceNAO 应急中转。
+
+---
+
+## 快速开始
+
+### 一、Android 端编译安装
+
+```bash
+cd android-app
+./gradlew :app:testDebugUnitTest :app:assembleDebug
+```
+
+生成的 Debug 安装包位于：`android-app/app/build/outputs/apk/debug/app-debug.apk`。
+安装到手机后即可直接使用本地并行搜图与文件名识别；如需连接自建 AI 服务端，在右上角 **「设置」** 填入服务器 IP / 域名、SSH 凭据（推荐默认按需 SSH 隧道）与 `TRACER_API_TOKEN` 即可。
+
+### 二、PC 端运行与打包 `.exe`
+
+```bash
+cd pc-app
+pip install -r requirements.txt
+python main.py
+```
+
+运行单元测试：
+
+```bash
+cd pc-app
+python -m pytest -v
+```
+
+打包为无控制台窗口的独立 Windows `.exe`（`dist/AcgImageTracerPC/AcgImageTracerPC.exe`）：
+
+```bash
+cd pc-app
+pip install pyinstaller
+python build_exe.py
+```
+
+### 三、可选：自建 Linux AI 服务端部署
+
+将 `server/` 目录上传至任意 Ubuntu/Debian 服务器后运行一键部署脚本：
+
+```bash
+scp -r ./server user@<YOUR_SERVER_IP>:/tmp/acg-tracer-src
+ssh user@<YOUR_SERVER_IP> "cd /tmp/acg-tracer-src && bash deploy_server.sh"
+```
+
+脚本会安装至 `/opt/acg-tracer`、配置仅监听 `127.0.0.1:8090` 的受限内存 `acg-tracer.service`（匹配手机端模式 A 按需 SSH 隧道，无需暴露公网端口），并在 `/var/lib/acg-tracer/.env` 中生成随机 `TRACER_API_TOKEN`（可按需配置 `AISTUDIO_API_KEY`、`TRACER_OUTBOUND_PROXY` 与多组 `SAUCENAO_API_KEYS`）。

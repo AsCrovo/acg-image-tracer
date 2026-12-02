@@ -1,0 +1,28 @@
+# Android build artifacts & local paths
+android-app/.gradle/
+android-app/.kotlin/
+android-app/build/
+android-app/*/build/
+android-app/local.properties
+android-app/.idea/
+android-app/*.iml
+
+# Python server & PC app artifacts
+server/__pycache__/
+server/**/__pycache__/
+server/.pytest_cache/
+server/.venv/
+server/*.db
+server/*.sqlite
+pc-app/__pycache__/
+pc-app/**/__pycache__/
+pc-app/.pytest_cache/
+pc-app/.venv/
+pc-app/*.db
+pc-app/*.sqlite
+pc-app/pc_config.json
+pc-app/pc_app_error.log
+pc-app/build/
+pc-app/dist/
+pc-app/*.spec
+

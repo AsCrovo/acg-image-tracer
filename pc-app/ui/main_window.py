@@ -1,0 +1,1180 @@
+"""PySide6 native desktop GUI with drag-and-drop batch tracing, review, and Orca Agent dispatch."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import Qt, QThread, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QSpinBox,
+    QSplitter,
+    QStyle,
+    QStyleOptionButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QTextBrowser,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.batch_engine import BatchProgress, BatchSearchRunner
+from core.bundle import BundlePaths, generate_handoff_bundle
+from core.config import (
+    DEFAULT_CONFIG_PATH,
+    PC_CLI_PATH as _CONFIG_PC_CLI_PATH,
+    SERVER_CLI_PATH as _CONFIG_SERVER_CLI_PATH,
+    PcTracerConfig,
+    parse_api_keys,
+)
+from core.orca_bridge import OrcaBridge, OrcaDispatchResult, OrcaInstalledAgent, OrcaSessionInfo, OrcaWorktreeInfo
+from core.organizer import apply_organize_plan
+from core.store import PcTracerStore, StoredBatchItem
+from presets.agent_presets import list_all_presets, render_prompt_template
+
+PC_CLI_PATH = str(_CONFIG_PC_CLI_PATH)
+SERVER_CLI_PATH = str(_CONFIG_SERVER_CLI_PATH)
+
+DARK_STYLE = """
+QMainWindow, QWidget {
+    background-color: #151822;
+    color: #ECEEF6;
+    font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+    font-size: 13px;
+}
+QGroupBox {
+    border: 1px solid #2A3044;
+    border-radius: 10px;
+    margin-top: 10px;
+    padding: 12px;
+    font-weight: 600;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 12px;
+    padding: 0 6px;
+    color: #9FB0FF;
+}
+QLineEdit, QPlainTextEdit, QTextBrowser, QComboBox, QSpinBox, QTableWidget {
+    background-color: #1D2230;
+    border: 1px solid #303750;
+    border-radius: 8px;
+    padding: 5px 8px;
+    color: #ECEEF6;
+    selection-background-color: #4658B8;
+}
+QPushButton {
+    background-color: #272E42;
+    border: 1px solid #38425E;
+    border-radius: 8px;
+    padding: 6px 14px;
+    color: #ECEEF6;
+    font-weight: 600;
+}
+QPushButton:hover {
+    background-color: #323B54;
+}
+QPushButton#primaryBtn {
+    background-color: #4658B8;
+    border-color: #5B6EE1;
+    color: #FFFFFF;
+}
+QPushButton#primaryBtn:hover {
+    background-color: #5568CF;
+}
+QPushButton#accentBtn {
+    background-color: #2A6F4E;
+    border-color: #368E64;
+    color: #FFFFFF;
+}
+QTabWidget::pane {
+    border: 1px solid #2A3044;
+    border-radius: 10px;
+    top: -1px;
+}
+QTabBar::tab {
+    background: #1B202E;
+    border: 1px solid #2A3044;
+    padding: 8px 16px;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+    margin-right: 4px;
+}
+QTabBar::tab:selected {
+    background: #4658B8;
+    color: #FFFFFF;
+}
+QTabWidget#subTabs::pane {
+    border: 1px solid #2A3044;
+    border-radius: 8px;
+    top: -1px;
+    padding: 6px;
+}
+QTabWidget#subTabs QTabBar::tab {
+    background: #1B202E;
+    border: 1px solid #2A3044;
+    padding: 6px 12px;
+    border-top-left-radius: 7px;
+    border-top-right-radius: 7px;
+    margin-right: 4px;
+    color: #B4BCD6;
+}
+QTabWidget#subTabs QTabBar::tab:selected {
+    background: #4658B8;
+    border-color: #5B6EE1;
+    color: #FFFFFF;
+}
+QLabel {
+    background-color: transparent;
+}
+QCheckBox, QRadioButton {
+    spacing: 8px;
+    background-color: transparent;
+    color: #ECEEF6;
+}
+QCheckBox::indicator, QRadioButton::indicator {
+    width: 16px;
+    height: 16px;
+    border: 2px solid #7C89B0;
+    background-color: #1D2230;
+}
+QCheckBox::indicator {
+    border-radius: 4px;
+}
+QRadioButton::indicator {
+    border-radius: 10px;
+}
+QCheckBox::indicator:hover, QRadioButton::indicator:hover {
+    border-color: #B3C1FF;
+}
+QCheckBox::indicator:checked {
+    background-color: #5B6EE1;
+    border-color: #9FB0FF;
+}
+QRadioButton::indicator:checked {
+    border-color: #9FB0FF;
+    background-color: qradialgradient(
+        cx:0.5, cy:0.5, radius:0.48, fx:0.5, fy:0.5,
+        stop:0 #FFFFFF, stop:0.42 #9FB0FF, stop:0.48 #1D2230, stop:1 #1D2230
+    );
+}
+QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {
+    border-color: #414A68;
+    background-color: #171B26;
+}
+QHeaderView::section {
+    background-color: #222838;
+    color: #C4C9DF;
+    padding: 6px;
+    border: none;
+    border-bottom: 1px solid #303750;
+}
+QProgressBar {
+    border: 1px solid #303750;
+    border-radius: 8px;
+    background-color: #1D2230;
+    text-align: center;
+    height: 20px;
+}
+QProgressBar::chunk {
+    background-color: #4658B8;
+    border-radius: 7px;
+}
+QFrame#quotaAlertBanner {
+    background-color: #3A2218;
+    border: 1px solid #E07A3F;
+    border-radius: 10px;
+    padding: 4px;
+}
+QLabel#quotaAlertLabel {
+    color: #FFD7B5;
+    font-weight: 600;
+}
+"""
+
+
+class _ContrastCheckBox(QCheckBox):
+    """Dark-theme QCheckBox that draws a high-contrast white checkmark inside its QSS box."""
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if not self.isChecked():
+            return
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+        rect = self.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, opt, self)
+        if not rect.isValid():
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(
+            QColor("#FFFFFF"),
+            2.2,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+            Qt.PenJoinStyle.RoundJoin,
+        )
+        painter.setPen(pen)
+        x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+        path = QPainterPath()
+        path.moveTo(x + w * 0.24, y + h * 0.52)
+        path.lineTo(x + w * 0.43, y + h * 0.72)
+        path.lineTo(x + w * 0.76, y + h * 0.30)
+        painter.drawPath(path)
+        painter.end()
+
+
+class BatchWorkerThread(QThread):
+    progress_signal = Signal(object)
+    finished_signal = Signal(str, list, object)
+    error_signal = Signal(str)
+
+    def __init__(self, config: PcTracerConfig, inputs: list[Path], output_dir: Path) -> None:
+        super().__init__()
+        self.config = config
+        self.inputs = inputs
+        self.output_dir = output_dir
+        self._runner: BatchSearchRunner | None = None
+
+    def request_pause(self) -> None:
+        if self._runner is not None:
+            self._runner.request_pause()
+
+    def run(self) -> None:
+        store = PcTracerStore(self.config.db_path)
+        self._runner = BatchSearchRunner(self.config, store)
+        try:
+            run_id, items = asyncio.run(
+                self._runner.run(
+                    self.inputs,
+                    self.output_dir,
+                    on_progress=lambda p: self.progress_signal.emit(p),
+                )
+            )
+            bundle = generate_handoff_bundle(run_id, items, self.output_dir)
+            self.finished_signal.emit(run_id, items, bundle)
+        except Exception as exc:
+            self.error_signal.emit(str(exc))
+        finally:
+            store.close()
+
+
+class OrcaRefreshThread(QThread):
+    loaded_signal = Signal(bool, str, list, list, list)
+
+    def __init__(self, bridge: OrcaBridge) -> None:
+        super().__init__()
+        self.bridge = bridge
+
+    def run(self) -> None:
+        running, msg = self.bridge.check_status()
+        agents = self.bridge.list_installed_agents() if running else []
+        worktrees = self.bridge.list_worktrees() if running else []
+        sessions = self.bridge.list_running_agents() if running else []
+        self.loaded_signal.emit(running, msg, agents, worktrees, sessions)
+
+
+class OrcaDispatchThread(QThread):
+    done_signal = Signal(object)
+
+    def __init__(self, fn) -> None:
+        super().__init__()
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            res = self._fn()
+            self.done_signal.emit(res)
+        except Exception as exc:
+            self.done_signal.emit(OrcaDispatchResult(ok=False, mode="launch", detail=str(exc)))
+
+
+class AcgTracerPcWindow(QMainWindow):
+    """Main PySide6 desktop window for batch anime image tracing & Orca agent coordination."""
+
+    def __init__(self, config: PcTracerConfig | None = None, auto_refresh_orca: bool = True) -> None:
+        super().__init__()
+        self.config = config or PcTracerConfig.load()
+        self.bridge = OrcaBridge(self.config.resolved_orca_command())
+
+        self.input_paths: list[Path] = []
+        self.current_run_id: str = ""
+        self.current_items: list[StoredBatchItem] = []
+        self.current_bundle: BundlePaths | None = None
+        self.current_filter: str = "ALL"
+        self.last_session_handle: str = ""
+        self._saucenao_exhausted_in_run: bool = False
+
+        self._batch_worker: BatchWorkerThread | None = None
+        self._orca_refresh_worker: OrcaRefreshThread | None = None
+        self._orca_dispatch_worker: OrcaDispatchThread | None = None
+
+        self.setWindowTitle("ACG Image Tracer PC — 批量二次元图片溯源与 Orca Agent 协同")
+        self.resize(1240, 820)
+        self.setAcceptDrops(True)
+        self.setStyleSheet(DARK_STYLE)
+
+        self._build_ui()
+        self._refresh_preset_combo()
+        if auto_refresh_orca:
+            self._refresh_orca_environment()
+
+    def closeEvent(self, event) -> None:
+        for w in (self._batch_worker, self._orca_refresh_worker, self._orca_dispatch_worker):
+            if w is not None and w.isRunning():
+                w.wait(2000)
+        super().closeEvent(event)
+
+    def _build_ui(self) -> None:
+        root = QWidget()
+        self.setCentralWidget(root)
+        main_layout = QVBoxLayout(root)
+        main_layout.setContentsMargins(14, 12, 14, 12)
+        main_layout.setSpacing(10)
+
+        # 1. Drop & Control Header
+        top_box = QGroupBox("批量输入与运行控制（支持直接把整个图片文件夹或单图拖入窗口）")
+        top_layout = QVBoxLayout(top_box)
+
+        row1 = QHBoxLayout()
+        self.input_edit = QLineEdit()
+        self.input_edit.setPlaceholderText("请拖入文件夹/图片，或点击右侧按钮选择...")
+        btn_pick_dir = QPushButton("选择文件夹")
+        btn_pick_dir.clicked.connect(self._pick_folder)
+        btn_pick_files = QPushButton("选择图片")
+        btn_pick_files.clicked.connect(self._pick_files)
+        row1.addWidget(QLabel("输入路径:"))
+        row1.addWidget(self.input_edit, 1)
+        row1.addWidget(btn_pick_dir)
+        row1.addWidget(btn_pick_files)
+        top_layout.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        self.output_edit = QLineEdit(self.config.default_output_dir)
+        self.output_edit.setPlaceholderText("默认：<输入目录>/_acg_tracer_output")
+        btn_pick_out = QPushButton("输出目录")
+        btn_pick_out.clicked.connect(self._pick_output_dir)
+
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("复制归类 (安全默认，不动原图)", "copy")
+        self.mode_combo.addItem("移动归类 (附一键回滚脚本)", "move")
+        self.mode_combo.addItem("仅生成文档报告 (不复制/移动)", "report_only")
+        idx_mode = self.mode_combo.findData(self.config.organize_mode)
+        if idx_mode >= 0:
+            self.mode_combo.setCurrentIndex(idx_mode)
+
+        self.btn_start = QPushButton("▶ 开始批量溯源")
+        self.btn_start.setObjectName("primaryBtn")
+        self.btn_start.clicked.connect(self._start_batch)
+
+        self.btn_pause = QPushButton("⏸ 暂停")
+        self.btn_pause.setEnabled(False)
+        self.btn_pause.clicked.connect(self._pause_batch)
+
+        row2.addWidget(QLabel("输出目录:"))
+        row2.addWidget(self.output_edit, 1)
+        row2.addWidget(btn_pick_out)
+        row2.addWidget(QLabel("归类方式:"))
+        row2.addWidget(self.mode_combo)
+        row2.addWidget(self.btn_start)
+        row2.addWidget(self.btn_pause)
+        top_layout.addLayout(row2)
+
+        row3 = QHBoxLayout()
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setValue(0)
+        self.stats_label = QLabel("待开始 · 支持断点续传 & 文件名 PID/drawn_by 极速识别")
+        row3.addWidget(self.progress_bar, 1)
+        row3.addWidget(self.stats_label, 1)
+        top_layout.addLayout(row3)
+
+        main_layout.addWidget(top_box)
+
+        # Prominent SauceNAO quota exhaustion alert banner (hidden until triggered)
+        self.quota_alert_banner = QFrame()
+        self.quota_alert_banner.setObjectName("quotaAlertBanner")
+        alert_layout = QHBoxLayout(self.quota_alert_banner)
+        alert_layout.setContentsMargins(12, 8, 12, 8)
+        alert_layout.setSpacing(10)
+        self.quota_alert_label = QLabel("")
+        self.quota_alert_label.setObjectName("quotaAlertLabel")
+        self.quota_alert_label.setWordWrap(True)
+        btn_open_keys = QPushButton("去设置补充 Key")
+        btn_open_keys.clicked.connect(self._focus_saucenao_keys_tab)
+        btn_dismiss_alert = QPushButton("忽略")
+        btn_dismiss_alert.clicked.connect(self.quota_alert_banner.hide)
+        alert_layout.addWidget(self.quota_alert_label, 1)
+        alert_layout.addWidget(btn_open_keys)
+        alert_layout.addWidget(btn_dismiss_alert)
+        self.quota_alert_banner.hide()
+        main_layout.addWidget(self.quota_alert_banner)
+
+        # 2. Main Tabs
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._build_results_tab(), "1. 批量结果与单图审阅")
+        self.tabs.addTab(self._build_orca_tab(), "2. Orca 自定义 Agent 协同")
+        self.tabs.addTab(self._build_settings_tab(), "3. 引擎与代理设置")
+        main_layout.addWidget(self.tabs, 1)
+
+    def _build_results_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+
+        filter_row = QHBoxLayout()
+        self.filter_buttons: dict[str, QPushButton] = {}
+        for key, label in [
+            ("ALL", "全部"),
+            ("MATCHED", "🟢 已确定来源"),
+            ("AMBIGUOUS", "🟡 疑似待裁决"),
+            ("UNMATCHED", "🔴 未找到"),
+            ("AI_LOCAL", "🤖 本地AI图"),
+            ("FILENAME", "⚡ 文件名命中"),
+        ]:
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setChecked(key == "ALL")
+            btn.clicked.connect(lambda _=False, k=key: self._set_filter(k))
+            self.filter_buttons[key] = btn
+            filter_row.addWidget(btn)
+
+        filter_row.addStretch(1)
+
+        self.btn_organize = QPushButton("📦 按当前结果安全归档")
+        self.btn_organize.setObjectName("accentBtn")
+        self.btn_organize.clicked.connect(self._organize_now)
+
+        self.btn_open_gallery = QPushButton("🌐 打开离线画廊")
+        self.btn_open_gallery.clicked.connect(self._open_gallery_html)
+
+        self.btn_goto_orca = QPushButton("🐋 交给 Orca Agent 处理 →")
+        self.btn_goto_orca.setObjectName("primaryBtn")
+        self.btn_goto_orca.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
+
+        filter_row.addWidget(self.btn_organize)
+        filter_row.addWidget(self.btn_open_gallery)
+        filter_row.addWidget(self.btn_goto_orca)
+        layout.addLayout(filter_row)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(["文件名", "分级", "最佳引擎", "相似度", "画师", "作品/角色", "判定说明"])
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        self.table.itemSelectionChanged.connect(self._on_table_selection_changed)
+        splitter.addWidget(self.table)
+
+        detail_panel = QWidget()
+        detail_layout = QVBoxLayout(detail_panel)
+        self.preview_label = QLabel("点击左侧任意行查看原图与全部候选出处")
+        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_label.setMinimumHeight(260)
+        self.preview_label.setStyleSheet("background-color: #10131B; border-radius: 10px; border: 1px solid #2A3044;")
+        detail_layout.addWidget(self.preview_label)
+
+        action_row = QHBoxLayout()
+        btn_mark_matched = QPushButton("标为已确定")
+        btn_mark_matched.clicked.connect(lambda: self._override_selected_tier("MATCHED"))
+        btn_mark_unmatched = QPushButton("标为未找到")
+        btn_mark_unmatched.clicked.connect(lambda: self._override_selected_tier("UNMATCHED"))
+        btn_open_folder = QPushButton("打开所在文件夹")
+        btn_open_folder.clicked.connect(self._reveal_selected_file)
+        action_row.addWidget(btn_mark_matched)
+        action_row.addWidget(btn_mark_unmatched)
+        action_row.addWidget(btn_open_folder)
+        detail_layout.addLayout(action_row)
+
+        self.detail_browser = QTextBrowser()
+        self.detail_browser.setOpenExternalLinks(True)
+        detail_layout.addWidget(self.detail_browser, 1)
+
+        splitter.addWidget(detail_panel)
+        splitter.setSizes([720, 480])
+        layout.addWidget(splitter, 1)
+        return page
+
+    def _build_orca_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+
+        status_row = QHBoxLayout()
+        self.orca_status_label = QLabel("Orca 状态：检测中...")
+        btn_refresh_orca = QPushButton("🔄 刷新 Orca 环境与会话列表")
+        btn_refresh_orca.clicked.connect(self._refresh_orca_environment)
+        status_row.addWidget(self.orca_status_label, 1)
+        status_row.addWidget(btn_refresh_orca)
+        layout.addLayout(status_row)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        # Left config panel (split into launch vs handoff tabs)
+        cfg_box = QGroupBox("自定义 Orca Agent 启动 / 交接参数")
+        cfg_layout = QVBoxLayout(cfg_box)
+
+        self.orca_mode_tabs = QTabWidget()
+        self.orca_mode_tabs.setObjectName("subTabs")
+
+        # Sub-tab 0: New Orca session (agent launch)
+        launch_page = QWidget()
+        launch_form = QFormLayout(launch_page)
+
+        self.orca_agent_combo = QComboBox()
+        launch_form.addRow("Agent 类型 (--agent):", self.orca_agent_combo)
+
+        self.orca_worktree_combo = QComboBox()
+        self.orca_worktree_combo.setEditable(True)
+        launch_form.addRow("工作区 (--worktree):", self.orca_worktree_combo)
+
+        self.orca_surface_combo = QComboBox()
+        self.orca_surface_combo.addItem("跟随 Orca 设置 (auto)", "auto")
+        self.orca_surface_combo.addItem("对话界面 (chat)", "chat")
+        self.orca_surface_combo.addItem("终端界面 (terminal)", "terminal")
+        idx_surf = self.orca_surface_combo.findData(self.config.orca_default_surface)
+        if idx_surf >= 0:
+            self.orca_surface_combo.setCurrentIndex(idx_surf)
+        launch_form.addRow("打开界面 (--surface):", self.orca_surface_combo)
+
+        self.orca_model_edit = QLineEdit(self.config.orca_default_model)
+        self.orca_model_edit.setPlaceholderText("留空使用 Orca 默认模型（例如 gpt-6-astra / gemini-4-neon）")
+        launch_form.addRow("模型 (--model):", self.orca_model_edit)
+
+        self.orca_effort_combo = QComboBox()
+        for eff in ["", "low", "medium", "high", "xhigh"]:
+            self.orca_effort_combo.addItem(eff or "默认 (不指定)", eff)
+        idx_eff = self.orca_effort_combo.findData(self.config.orca_default_effort)
+        if idx_eff >= 0:
+            self.orca_effort_combo.setCurrentIndex(idx_eff)
+        launch_form.addRow("推理强度 (--effort):", self.orca_effort_combo)
+
+        self.chk_orca_focus = _ContrastCheckBox("启动后自动前置聚焦到 Orca 标签页 (--focus)")
+        self.chk_orca_focus.setChecked(self.config.orca_focus_on_launch)
+        launch_form.addRow("", self.chk_orca_focus)
+
+        self.orca_mode_tabs.addTab(launch_page, "新建会话 (launch)")
+
+        # Sub-tab 1: Handoff to an existing Orca session
+        handoff_page = QWidget()
+        handoff_form = QFormLayout(handoff_page)
+
+        self.orca_session_combo = QComboBox()
+        self.orca_session_combo.setEditable(True)
+        handoff_form.addRow("目标会话 (--to):", self.orca_session_combo)
+
+        self.orca_subject_edit = QLineEdit("二次元批量图片溯源与整理任务")
+        self.orca_subject_edit.setPlaceholderText("输入交接消息主题 (--subject)")
+        handoff_form.addRow("交接主题 (--subject):", self.orca_subject_edit)
+
+        handoff_hint = QLabel("将右侧任务指令作为 handoff 消息直接投递给所选运行中会话，无需新建对话。")
+        handoff_hint.setWordWrap(True)
+        handoff_hint.setStyleSheet("color: #9AA4C4; font-size: 12px;")
+        handoff_form.addRow("", handoff_hint)
+
+        self.orca_mode_tabs.addTab(handoff_page, "续传已有会话 (handoff)")
+        self.orca_mode_tabs.currentChanged.connect(self._on_orca_mode_tab_changed)
+        cfg_layout.addWidget(self.orca_mode_tabs, 1)
+
+        # Shared task template selector across both dispatch modes
+        shared_form = QFormLayout()
+        preset_row = QHBoxLayout()
+        self.preset_combo = QComboBox()
+        self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
+        btn_save_preset = QPushButton("存为新预设")
+        btn_save_preset.clicked.connect(self._save_custom_preset)
+        preset_row.addWidget(self.preset_combo, 1)
+        preset_row.addWidget(btn_save_preset)
+        shared_form.addRow("任务模板:", preset_row)
+        cfg_layout.addLayout(shared_form)
+
+        splitter.addWidget(cfg_box)
+
+        # Right prompt editor & execution monitor
+        right_box = QGroupBox("派发指令编辑器（可随时自由修改后发给 Orca Agent）")
+        right_layout = QVBoxLayout(right_box)
+
+        self.prompt_edit = QPlainTextEdit()
+        self.prompt_edit.setPlaceholderText("选择或编辑要发送给 Orca Agent 的任务指令...")
+        right_layout.addWidget(self.prompt_edit, 2)
+
+        btn_row = QHBoxLayout()
+        btn_rerender = QPushButton("刷新模板路径变量")
+        btn_rerender.clicked.connect(self._on_preset_changed)
+
+        self.btn_dispatch_orca = QPushButton("🚀 启动新 Orca 会话")
+        self.btn_dispatch_orca.setObjectName("primaryBtn")
+        self.btn_dispatch_orca.clicked.connect(self._dispatch_to_orca)
+
+        self.btn_read_orca = QPushButton("📥 读取 Agent 最新进展")
+        self.btn_read_orca.clicked.connect(self._read_orca_reply)
+
+        btn_row.addWidget(btn_rerender)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.btn_read_orca)
+        btn_row.addWidget(self.btn_dispatch_orca)
+        right_layout.addLayout(btn_row)
+
+        self.orca_log_edit = QPlainTextEdit()
+        self.orca_log_edit.setReadOnly(True)
+        self.orca_log_edit.setPlaceholderText("这里会显示 Orca 派发回执、会话 Handle 与 Agent 最新输出...")
+        right_layout.addWidget(self.orca_log_edit, 1)
+
+        splitter.addWidget(right_box)
+        splitter.setSizes([480, 720])
+        layout.addWidget(splitter, 1)
+        return page
+
+    def _build_settings_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+
+        net_box = QGroupBox("网络代理、文件名识别与 API 配置")
+        net_form = QFormLayout(net_box)
+        self.proxy_edit = QLineEdit(self.config.proxy_url)
+        self.proxy_edit.setPlaceholderText("如 http://127.0.0.1:7897（国内直连留空即可）")
+
+        keys_panel = QWidget()
+        keys_layout = QVBoxLayout(keys_panel)
+        keys_layout.setContentsMargins(0, 0, 0, 0)
+        keys_layout.setSpacing(4)
+        self.saucenao_keys_edit = QPlainTextEdit("\n".join(self.config.resolved_saucenao_api_keys()))
+        self.saucenao_keys_edit.setMaximumHeight(90)
+        self.saucenao_keys_edit.setPlaceholderText(
+            "可选：填入 1 个或多个 SauceNAO API Key（每行一个或用逗号分隔；每个免费账号约 100 次/天，用尽后自动切换下一个）"
+        )
+        self.saucenao_key_count_label = QLabel()
+        self.saucenao_key_count_label.setStyleSheet("color: #9AA4C4; font-size: 12px;")
+        self.saucenao_keys_edit.textChanged.connect(self._update_saucenao_key_count)
+        self._update_saucenao_key_count()
+        keys_layout.addWidget(self.saucenao_keys_edit)
+        keys_layout.addWidget(self.saucenao_key_count_label)
+
+        self.chk_fn_skip = _ContrastCheckBox("文件名含 pid / drawn_by / yande.re 等时直接识别并跳过反向搜图（强烈推荐）")
+        self.chk_fn_skip.setChecked(self.config.skip_reverse_search_on_filename_match)
+        self.chk_fn_enrich = _ContrastCheckBox("自动联网补全文件名 PID / 32位MD5 的画师名、角色与作品（不耗识图额度）")
+        self.chk_fn_enrich.setChecked(self.config.enrich_filename_metadata)
+
+        self.concurrency_spin = QSpinBox()
+        self.concurrency_spin.setRange(1, 8)
+        self.concurrency_spin.setValue(self.config.max_concurrency)
+
+        net_form.addRow("本机代理地址:", self.proxy_edit)
+        net_form.addRow("SauceNAO API Keys:", keys_panel)
+        net_form.addRow("快速引擎并发数:", self.concurrency_spin)
+        net_form.addRow("", self.chk_fn_skip)
+        net_form.addRow("", self.chk_fn_enrich)
+        layout.addWidget(net_box)
+
+        eng_box = QGroupBox("第一阶段：快速 HTTP/API 引擎池")
+        eng_layout = QHBoxLayout(eng_box)
+        self.fast_engine_checks: dict[str, QCheckBox] = {}
+        for eid, label in [
+            ("saucenao", "SauceNAO"),
+            ("tracemoe", "Trace.moe"),
+            ("ascii2d", "Ascii2d"),
+            ("iqdb", "Iqdb"),
+            ("soutubot", "搜图Bot"),
+            ("animetrace", "AnimeTrace"),
+        ]:
+            cb = _ContrastCheckBox(label)
+            cb.setChecked(eid in self.config.enabled_fast_engines)
+            self.fast_engine_checks[eid] = cb
+            eng_layout.addWidget(cb)
+        layout.addWidget(eng_box)
+
+        br_box = QGroupBox("第二阶段：重度网页引擎补搜（仅针对第一阶段未命中/疑似图片）")
+        br_layout = QHBoxLayout(br_box)
+        self.chk_browser_fallback = _ContrastCheckBox("启用 Playwright 浏览器补搜")
+        self.chk_browser_fallback.setChecked(self.config.enable_browser_fallback)
+        self.browser_engine_checks: dict[str, QCheckBox] = {}
+        for eid, label in [("google_lens", "Google Lens"), ("yandex", "Yandex Images")]:
+            cb = _ContrastCheckBox(label)
+            cb.setChecked(eid in self.config.enabled_browser_engines)
+            self.browser_engine_checks[eid] = cb
+            br_layout.addWidget(cb)
+        self.chk_headless = _ContrastCheckBox("后台无头静默运行")
+        self.chk_headless.setChecked(self.config.browser_headless)
+        br_layout.addWidget(self.chk_headless)
+        br_layout.addStretch(1)
+        layout.addWidget(br_box)
+
+        btn_save_cfg = QPushButton("💾 保存设置")
+        btn_save_cfg.setObjectName("primaryBtn")
+        btn_save_cfg.clicked.connect(self._save_settings_from_ui)
+        layout.addWidget(btn_save_cfg, alignment=Qt.AlignmentFlag.AlignRight)
+        layout.addStretch(1)
+        return page
+
+    # Drag & drop handlers
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        paths = [Path(u.toLocalFile()) for u in event.mimeData().urls() if u.isLocalFile()]
+        if paths:
+            self._set_inputs(paths)
+
+    def _pick_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "选择图片文件夹")
+        if folder:
+            self._set_inputs([Path(folder)])
+
+    def _pick_files(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "选择图片文件",
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif)",
+        )
+        if files:
+            self._set_inputs([Path(f) for f in files])
+
+    def _pick_output_dir(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "选择归档输出目录")
+        if folder:
+            self.output_edit.setText(folder)
+
+    def _set_inputs(self, paths: list[Path]) -> None:
+        self.input_paths = [p.resolve() for p in paths]
+        self.input_edit.setText("; ".join(str(p) for p in self.input_paths))
+        if not self.output_edit.text().strip() and self.input_paths:
+            first = self.input_paths[0]
+            base = first if first.is_dir() else first.parent
+            self.output_edit.setText(str(base / "_acg_tracer_output"))
+        self._on_preset_changed()
+
+    def _resolved_output_dir(self) -> Path:
+        txt = self.output_edit.text().strip()
+        if txt:
+            return Path(txt).resolve()
+        if self.input_paths:
+            first = self.input_paths[0]
+            base = first if first.is_dir() else first.parent
+            return base / "_acg_tracer_output"
+        return Path.cwd() / "_acg_tracer_output"
+
+    def _focus_saucenao_keys_tab(self) -> None:
+        self.tabs.setCurrentIndex(2)
+        self.saucenao_keys_edit.setFocus()
+
+    def _update_saucenao_key_count(self) -> None:
+        keys = parse_api_keys(self.saucenao_keys_edit.toPlainText())
+        if keys:
+            self.saucenao_key_count_label.setText(
+                f"已配置 {len(keys)} 个 API Key（约 {len(keys) * 100} 次/天，额度耗尽自动轮换）"
+            )
+        else:
+            self.saucenao_key_count_label.setText("未填写 API Key（将使用当前出口 IP 匿名额度）")
+
+    def _sync_settings_to_config(self, include_orca: bool = False) -> None:
+        keys = parse_api_keys(self.saucenao_keys_edit.toPlainText())
+        self.config.proxy_url = self.proxy_edit.text().strip()
+        self.config.saucenao_api_keys = keys
+        self.config.saucenao_api_key = keys[0] if keys else ""
+        self.config.max_concurrency = int(self.concurrency_spin.value())
+        self.config.skip_reverse_search_on_filename_match = self.chk_fn_skip.isChecked()
+        self.config.enrich_filename_metadata = self.chk_fn_enrich.isChecked()
+        self.config.enabled_fast_engines = [k for k, cb in self.fast_engine_checks.items() if cb.isChecked()]
+        self.config.enable_browser_fallback = self.chk_browser_fallback.isChecked()
+        self.config.enabled_browser_engines = [k for k, cb in self.browser_engine_checks.items() if cb.isChecked()]
+        self.config.browser_headless = self.chk_headless.isChecked()
+        if include_orca:
+            self.config.organize_mode = str(self.mode_combo.currentData() or "copy")
+            self.config.default_output_dir = self.output_edit.text().strip()
+            self.config.orca_default_agent = str(self.orca_agent_combo.currentData() or "")
+            self.config.orca_default_model = self.orca_model_edit.text().strip()
+            self.config.orca_default_effort = str(self.orca_effort_combo.currentData() or "")
+            self.config.orca_default_surface = str(self.orca_surface_combo.currentData() or "auto")
+            self.config.orca_focus_on_launch = self.chk_orca_focus.isChecked()
+
+    def _save_settings_from_ui(self) -> None:
+        self._sync_settings_to_config(include_orca=True)
+        self.config.save(DEFAULT_CONFIG_PATH)
+        QMessageBox.information(self, "设置已保存", f"配置已保存至 {DEFAULT_CONFIG_PATH}")
+
+    def _start_batch(self) -> None:
+        if not self.input_paths and self.input_edit.text().strip():
+            self.input_paths = [Path(x.strip()) for x in self.input_edit.text().split(";") if x.strip()]
+        if not self.input_paths:
+            QMessageBox.warning(self, "请先选择图片", "请拖入或选择一个图片文件夹后再开始。")
+            return
+
+        self._sync_settings_to_config(include_orca=False)
+        self._saucenao_exhausted_in_run = False
+        self.quota_alert_banner.hide()
+
+        out_dir = self._resolved_output_dir()
+        self.btn_start.setEnabled(False)
+        self.btn_pause.setEnabled(True)
+        self.progress_bar.setValue(0)
+        self.stats_label.setText("正在扫描文件夹与计算感知哈希...")
+
+        self._batch_worker = BatchWorkerThread(self.config, self.input_paths, out_dir)
+        self._batch_worker.progress_signal.connect(self._on_batch_progress)
+        self._batch_worker.finished_signal.connect(self._on_batch_finished)
+        self._batch_worker.error_signal.connect(self._on_batch_error)
+        self._batch_worker.start()
+
+    def _pause_batch(self) -> None:
+        if self._batch_worker is not None:
+            self._batch_worker.request_pause()
+            self.btn_pause.setEnabled(False)
+            self.stats_label.setText("正在保存断点并暂停...")
+
+    def _on_batch_progress(self, prog: BatchProgress) -> None:
+        if prog.total > 0:
+            self.progress_bar.setMaximum(prog.total)
+            self.progress_bar.setValue(prog.completed)
+        if prog.saucenao_exhausted:
+            first_hit = not self._saucenao_exhausted_in_run
+            self._saucenao_exhausted_in_run = True
+            self.quota_alert_label.setText(
+                prog.saucenao_alert or "⚠️ SauceNAO 所有可用额度均已用尽，本批次剩余图片已自动由其他引擎接管。"
+            )
+            self.quota_alert_banner.show()
+            if first_hit:
+                QApplication.beep()
+        alert_note = prog.notice or (prog.saucenao_alert if not prog.saucenao_exhausted else "")
+        note = f" · {alert_note}" if alert_note else ""
+        cur = f" [{prog.current_file}]" if prog.current_file else ""
+        self.stats_label.setText(
+            f"{prog.stage}{cur}: {prog.completed}/{prog.total} | 🟢{prog.matched} 🟡{prog.ambiguous} 🤖{prog.ai_local} 🔴{prog.unmatched}{note}"
+        )
+
+    def _on_batch_finished(self, run_id: str, items: list[StoredBatchItem], bundle: BundlePaths) -> None:
+        self.current_run_id = run_id
+        self.current_items = items
+        self.current_bundle = bundle
+        self.btn_start.setEnabled(True)
+        self.btn_pause.setEnabled(False)
+        self._reload_table()
+        self._on_preset_changed()
+        suffix = " · ⚠️ SauceNAO 额度已用尽（其余引擎已补全）" if self._saucenao_exhausted_in_run else ""
+        self.stats_label.setText(
+            f"批处理完成 ({len(items)} 张) · 清单已导出至 {bundle.manifest_path.name}{suffix}"
+        )
+
+    def _on_batch_error(self, err: str) -> None:
+        self.btn_start.setEnabled(True)
+        self.btn_pause.setEnabled(False)
+        QMessageBox.critical(self, "批量处理失败", err)
+
+    def _set_filter(self, key: str) -> None:
+        self.current_filter = key
+        for k, btn in self.filter_buttons.items():
+            btn.setChecked(k == key)
+        self._reload_table()
+
+    def _filtered_items(self) -> list[StoredBatchItem]:
+        if self.current_filter == "ALL":
+            return self.current_items
+        if self.current_filter == "FILENAME":
+            return [
+                x
+                for x in self.current_items
+                if (x.scored or {}).get("best_engine") == "FilenameParser"
+                or bool((x.filename_clue or {}).get("matched"))
+            ]
+        return [x for x in self.current_items if (x.scored or {}).get("tier") == self.current_filter]
+
+    def _reload_table(self) -> None:
+        rows = self._filtered_items()
+        self.table.setRowCount(len(rows))
+        for r_idx, it in enumerate(rows):
+            scored = it.scored or {}
+            tier = scored.get("tier") or "UNMATCHED"
+            sim = scored.get("best_similarity")
+            sim_str = f"{sim}%" if sim is not None else "-"
+            wc = " / ".join(x for x in (scored.get("best_work", ""), scored.get("best_character", "")) if x) or "-"
+            vals = [
+                it.file_name,
+                tier,
+                scored.get("best_engine", "") or "-",
+                sim_str,
+                scored.get("best_artist", "") or "-",
+                wc,
+                scored.get("reason", "") or "-",
+            ]
+            for c_idx, val in enumerate(vals):
+                cell = QTableWidgetItem(str(val))
+                cell.setData(Qt.ItemDataRole.UserRole, it.file_path)
+                self.table.setItem(r_idx, c_idx, cell)
+
+    def _selected_item(self) -> StoredBatchItem | None:
+        sel = self.table.selectedItems()
+        if not sel:
+            return None
+        path = sel[0].data(Qt.ItemDataRole.UserRole)
+        return next((x for x in self.current_items if x.file_path == path), None)
+
+    def _on_table_selection_changed(self) -> None:
+        it = self._selected_item()
+        if it is None:
+            return
+        pix = QPixmap(it.file_path)
+        if not pix.isNull():
+            scaled = pix.scaled(420, 260, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            self.preview_label.setPixmap(scaled)
+        else:
+            self.preview_label.setText("无法预览该图片")
+
+        scored = it.scored or {}
+        lines = [
+            f"<h3>{it.file_name}</h3>",
+            f"<p><b>路径:</b> {it.file_path}<br/>",
+            f"<b>尺寸:</b> {it.width}x{it.height} | <b>分级:</b> {scored.get('tier', 'UNMATCHED')}</p>",
+        ]
+        if it.ai_local_note:
+            lines.append(f"<p><b>本地 AI 元数据:</b> {it.ai_local_note}</p>")
+        clue = it.filename_clue or {}
+        if clue.get("matched"):
+            lines.append(f"<p><b>⚡ 文件名识别:</b> {clue.get('note', '')}</p>")
+
+        lines.append("<h4>全部候选来源:</h4><ul>")
+        for h in it.engine_hits:
+            url = h.get("source_url") or h.get("post_url") or ""
+            sim = f" ({h['similarity']}%)" if h.get("similarity") is not None else ""
+            title = h.get("title") or h.get("artist") or url or "匹配条目"
+            if url:
+                lines.append(f'<li><b>[{h.get("engine")}]</b>{sim} {title} — <a href="{url}">{url}</a></li>')
+            else:
+                lines.append(f'<li><b>[{h.get("engine")}]</b>{sim} {title}</li>')
+        lines.append("</ul>")
+        self.detail_browser.setHtml("\n".join(lines))
+
+    def _override_selected_tier(self, new_tier: str) -> None:
+        it = self._selected_item()
+        if it is None:
+            return
+        scored = dict(it.scored or {})
+        scored["tier"] = new_tier
+        scored["reason"] = f"人工手动调整为 {new_tier}"
+        it.scored = scored
+        store = PcTracerStore(self.config.db_path)
+        try:
+            store.save_item_result(self.current_run_id, it.file_path, "done", it.engine_hits, scored)
+        finally:
+            store.close()
+        if self.current_bundle is not None:
+            self.current_bundle = generate_handoff_bundle(
+                self.current_run_id, self.current_items, self.current_bundle.output_dir
+            )
+        self._reload_table()
+        self._on_table_selection_changed()
+
+    def _reveal_selected_file(self) -> None:
+        it = self._selected_item()
+        if it is None:
+            return
+        p = Path(it.file_path)
+        if p.exists():
+            subprocess.Popen(["explorer", "/select,", str(p)])
+
+    def _organize_now(self) -> None:
+        if not self.current_items:
+            QMessageBox.information(self, "暂无结果", "请先运行批量溯源。")
+            return
+        mode = str(self.mode_combo.currentData() or "copy")
+        out_dir = self._resolved_output_dir()
+        if self.current_bundle is None:
+            self.current_bundle = generate_handoff_bundle(self.current_run_id or "manual", self.current_items, out_dir)
+        manifest = json.loads(self.current_bundle.manifest_path.read_text(encoding="utf-8"))
+        res = apply_organize_plan(manifest.get("items") or [], out_dir, mode=mode)
+        QMessageBox.information(
+            self,
+            "归档完成",
+            f"模式：{res.mode}\n已处理 {res.processed_count} 张图片\n报告：{res.report_path}\n"
+            + (f"一键撤销脚本：{res.undo_script_path}" if res.undo_script_path else ""),
+        )
+
+    def _open_gallery_html(self) -> None:
+        if self.current_bundle and self.current_bundle.gallery_html_path.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.current_bundle.gallery_html_path)))
+        else:
+            QMessageBox.information(self, "尚无画廊", "请先运行一次批量溯源。")
+
+    # Orca Tab Handlers
+    def _refresh_orca_environment(self) -> None:
+        self.orca_status_label.setText("Orca 状态：正在检测本地 Orca CLI...")
+        self._orca_refresh_worker = OrcaRefreshThread(self.bridge)
+        self._orca_refresh_worker.loaded_signal.connect(self._on_orca_loaded)
+        self._orca_refresh_worker.start()
+
+    def _on_orca_loaded(
+        self,
+        running: bool,
+        msg: str,
+        agents: list[OrcaInstalledAgent],
+        worktrees: list[OrcaWorktreeInfo],
+        sessions: list[OrcaSessionInfo],
+    ) -> None:
+        self.orca_status_label.setText(f"Orca 状态：{'🟢 ' if running else '🔴 '}{msg}")
+        self.orca_agent_combo.clear()
+        default_idx = 0
+        for idx, ag in enumerate(agents):
+            tag = " (Orca默认)" if ag.is_default else ""
+            self.orca_agent_combo.addItem(f"{ag.name} [{ag.id}]{tag}", ag.id)
+            if self.config.orca_default_agent and ag.id == self.config.orca_default_agent:
+                default_idx = idx
+            elif not self.config.orca_default_agent and ag.is_default:
+                default_idx = idx
+        if agents:
+            self.orca_agent_combo.setCurrentIndex(default_idx)
+
+        self.orca_worktree_combo.clear()
+        self.orca_worktree_combo.addItem("当前目录所在工作区 (自动)", "")
+        for wt in worktrees:
+            self.orca_worktree_combo.addItem(f"{wt.display_name} — {wt.path}", wt.id)
+
+        self.orca_session_combo.clear()
+        for sess in sessions:
+            title_short = sess.title[:40] if sess.title else sess.orca_session_id[:12]
+            self.orca_session_combo.addItem(
+                f"[{sess.agent}/{sess.state}] {sess.workspace} - {title_short}",
+                sess.orca_session_id,
+            )
+
+    def _on_orca_mode_tab_changed(self, index: int) -> None:
+        if index == 1:
+            self.btn_dispatch_orca.setText("📤 投递给已有 Orca 会话")
+        else:
+            self.btn_dispatch_orca.setText("🚀 启动新 Orca 会话")
+
+    def _refresh_preset_combo(self) -> None:
+        self.preset_combo.blockSignals(True)
+        self.preset_combo.clear()
+        for p in list_all_presets(self.config.custom_presets):
+            self.preset_combo.addItem(p.title, p.template)
+        self.preset_combo.blockSignals(False)
+        self._on_preset_changed()
+
+    def _on_preset_changed(self) -> None:
+        tmpl = str(self.preset_combo.currentData() or "")
+        if not tmpl:
+            return
+        out_dir = self._resolved_output_dir()
+        manifest_path = str(self.current_bundle.manifest_path) if self.current_bundle else str(out_dir / "batch_manifest.json")
+        unmatched_path = str(self.current_bundle.unmatched_path) if self.current_bundle else str(out_dir / "unmatched_queue.json")
+        mode = str(self.mode_combo.currentData() or "copy")
+        rendered = render_prompt_template(
+            tmpl,
+            manifest_path=manifest_path,
+            unmatched_path=unmatched_path,
+            output_dir=str(out_dir),
+            pc_cli_path=PC_CLI_PATH,
+            server_cli_path=SERVER_CLI_PATH,
+            organize_mode=mode,
+        )
+        self.prompt_edit.setPlainText(rendered)
+
+    def _save_custom_preset(self) -> None:
+        name, ok = QInputDialog.getText(self, "保存自定义预设", "输入预设名称:")
+        if ok and name.strip():
+            self.config.custom_presets[name.strip()] = self.prompt_edit.toPlainText()
+            self.config.save(DEFAULT_CONFIG_PATH)
+            self._refresh_preset_combo()
+
+    @staticmethod
+    def _editable_combo_value(combo: QComboBox) -> str:
+        """Return bound item data when unchanged, or custom text typed by the user."""
+        idx = combo.currentIndex()
+        if idx >= 0 and combo.currentText() == combo.itemText(idx):
+            data = combo.itemData(idx)
+            if data is not None:
+                return str(data).strip()
+        return combo.currentText().strip()
+
+    def _dispatch_to_orca(self) -> None:
+        prompt = self.prompt_edit.toPlainText().strip()
+        if not prompt:
+            QMessageBox.warning(self, "指令为空", "请先填写要发送给 Orca Agent 的任务指令。")
+            return
+        out_dir = self._resolved_output_dir()
+        prompt_file = out_dir / "agent_prompt.md"
+
+        self.btn_dispatch_orca.setEnabled(False)
+        self.orca_log_edit.appendPlainText("正在向 Orca 派发任务...")
+
+        if self.orca_mode_tabs.currentIndex() == 1:
+            sess_id = self._editable_combo_value(self.orca_session_combo)
+            if not sess_id:
+                self.btn_dispatch_orca.setEnabled(True)
+                QMessageBox.warning(self, "未选择会话", "请先刷新并选择一个运行中的 Orca 会话。")
+                return
+            subject = self.orca_subject_edit.text().strip() or "二次元批量图片溯源与整理任务"
+            fn = lambda: self.bridge.handoff_to_session(
+                session_id=sess_id,
+                subject=subject,
+                prompt=prompt,
+                body_file=prompt_file,
+            )
+        else:
+            agent_id = str(self.orca_agent_combo.currentData() or "dsh")
+            wt_sel = self._editable_combo_value(self.orca_worktree_combo)
+            if wt_sel == "当前目录所在工作区 (自动)":
+                wt_sel = ""
+            model = self.orca_model_edit.text().strip()
+            effort = str(self.orca_effort_combo.currentData() or "")
+            surface = str(self.orca_surface_combo.currentData() or "auto")
+            focus = self.chk_orca_focus.isChecked()
+            fn = lambda: self.bridge.launch_agent(
+                agent_id=agent_id,
+                prompt=prompt,
+                worktree_selector=wt_sel,
+                model=model,
+                effort=effort,
+                surface=surface,
+                focus=focus,
+                prompt_file=prompt_file,
+            )
+
+        self._orca_dispatch_worker = OrcaDispatchThread(fn)
+        self._orca_dispatch_worker.done_signal.connect(self._on_orca_dispatch_done)
+        self._orca_dispatch_worker.start()
+
+    def _on_orca_dispatch_done(self, res: OrcaDispatchResult) -> None:
+        self.btn_dispatch_orca.setEnabled(True)
+        if res.session_handle:
+            self.last_session_handle = res.session_handle
+        status_txt = "✅ 成功" if res.ok else "❌ 失败"
+        self.orca_log_edit.appendPlainText(
+            f"{status_txt} [{res.mode}] handle={res.session_handle or '-'} | {res.detail}"
+        )
+
+    def _read_orca_reply(self) -> None:
+        target = self.last_session_handle or str(self.orca_session_combo.currentData() or "")
+        if not target:
+            QMessageBox.information(self, "暂无目标会话", "请先派发一次任务或在列表中选择一个会话。")
+            return
+        ok, data, err = self.bridge.read_session(target)
+        if not ok:
+            self.orca_log_edit.appendPlainText(f"读取失败: {err}")
+            return
+        result = data.get("result") or {}
+        state = result.get("state") or "unknown"
+        reply = result.get("lastAssistantMessage") or result.get("reply") or json.dumps(result, ensure_ascii=False)[:1000]
+        self.orca_log_edit.appendPlainText(f"--- 会话状态 [{state}] ---\n{reply}\n")

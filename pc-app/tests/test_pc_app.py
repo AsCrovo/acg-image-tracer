@@ -1,0 +1,438 @@
+"""Comprehensive tests for PC Batch ACG Image Tracer, Filename Parser, Organizer, and Orca Bridge."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image, ImageDraw
+from PIL.PngImagePlugin import PngInfo
+
+from core.batch_engine import BatchProgress, BatchSearchRunner
+from core.bundle import generate_handoff_bundle
+from core.config import PcTracerConfig, parse_api_keys, resolve_runtime_paths
+from core.engines.fast_engines import (
+    EngineHit,
+    EngineRateLimitedError,
+    SauceNaoKeyPool,
+    SauceNaoQuotaInfo,
+)
+from core.filename_parser import parse_filename_clue
+from core.orca_bridge import OrcaBridge
+from core.organizer import apply_organize_plan, sanitize_path_segment
+from core.scanner import scan_folders
+from core.scorer import score_image
+from core.store import PcTracerStore
+from pc_cli import main as pc_cli_main
+
+
+def _make_png(path: Path, size: tuple[int, int] = (200, 150), sd_params: str = "") -> Path:
+    img = Image.new("RGB", size, (30, 80, 180))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([20, 20, size[0] // 2, size[1] // 2], fill=(240, 200, 40))
+    meta = PngInfo()
+    if sd_params:
+        meta.add_text("parameters", sd_params)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(path, format="PNG", pnginfo=meta)
+    return path
+
+
+def test_filename_parser_acg_conventions():
+    # Exact filename convention sample
+    c1 = parse_filename_clue(r"D:\Downloads\Gallery\151703767_p0.png")
+    assert c1.matched is True
+    assert c1.platform == "Pixiv"
+    assert c1.pid == "151703767"
+    assert c1.page_index == 0
+    assert c1.source_url == "https://www.pixiv.net/artworks/151703767"
+    assert c1.high_confidence is True
+
+    # Explicit pid keyword
+    c2 = parse_filename_clue("pid_99887766.jpg")
+    assert c2.matched and c2.platform == "Pixiv" and c2.pid == "99887766" and c2.high_confidence
+
+    # Danbooru drawn_by + md5
+    c3 = parse_filename_clue("__hatsune_miku_drawn_by_mika_pikazo__0123456789abcdef0123456789abcdef.png")
+    assert c3.matched and c3.platform == "Danbooru"
+    assert c3.artist == "mika_pikazo"
+    assert c3.md5 == "0123456789abcdef0123456789abcdef"
+    assert "hatsune_miku" in c3.tags
+    assert c3.high_confidence is True
+
+    # Yande.re & Konachan
+    c4 = parse_filename_clue("yande.re 1122334 tag1 tag2.png")
+    assert c4.matched and c4.platform == "Yande.re" and c4.pid == "1122334"
+    assert c4.source_url == "https://yande.re/post/show/1122334"
+
+    c5 = parse_filename_clue("Konachan.com - 345678 miku.jpg")
+    assert c5.matched and c5.platform == "Konachan" and c5.pid == "345678"
+    assert c5.source_url == "https://konachan.com/post/show/345678"
+
+    # Twitter / X
+    c6 = parse_filename_clue("twitter_demo_artist_1890123456789012345_1.jpg")
+    assert c6.matched and c6.platform == "X/Twitter"
+    assert c6.artist == "@demo_artist"
+    assert c6.source_url == "https://x.com/demo_artist/status/1890123456789012345"
+
+    # Pure 32-hex MD5
+    c7 = parse_filename_clue("0123456789abcdef0123456789abcdef.jpg")
+    assert c7.matched and c7.platform == "MD5" and c7.high_confidence is False
+
+
+def test_scan_dedupe_and_ai_metadata(tmp_path):
+    in_dir = tmp_path / "imgs"
+    hi = _make_png(in_dir / "151703767_p0.png", size=(400, 300))
+    lo = in_dir / "copy_small.png"
+    with Image.open(hi) as im:
+        im.resize((160, 120), Image.Resampling.LANCZOS).save(lo, format="PNG")
+    ai = _make_png(
+        in_dir / "sd_gen.png",
+        size=(256, 256),
+        sd_params="1girl, silver hair\nNegative prompt: lowres\nSteps: 20, Sampler: DPM++",
+    )
+    # Vary drawing on ai image so its dHash differs from hi/lo
+    with Image.open(ai) as im:
+        d = ImageDraw.Draw(im)
+        d.polygon([(10, 240), (128, 10), (240, 240)], fill=(255, 50, 120))
+        meta = PngInfo()
+        meta.add_text("parameters", "1girl, silver hair\nNegative prompt: lowres\nSteps: 20")
+        im.save(ai, format="PNG", pnginfo=meta)
+
+    summary = scan_folders([in_dir])
+    assert len(summary.items) == 3
+    assert summary.ai_local_count == 1
+    assert summary.duplicate_count == 1
+
+    hi_item = next(x for x in summary.items if x.file_path == str(hi.resolve()))
+    lo_item = next(x for x in summary.items if x.file_path == str(lo.resolve()))
+    assert hi_item.duplicate_of is None
+    assert lo_item.duplicate_of == hi_item.sha256
+    assert hi_item.filename_clue.pid == "151703767"
+
+
+def test_batch_runner_filename_fastpath_skips_reverse_search(tmp_path):
+    in_dir = tmp_path / "batch_in"
+    out_dir = tmp_path / "batch_out"
+    _make_png(in_dir / "151703767_p0.png", size=(320, 240))
+
+    cfg = PcTracerConfig(
+        db_path=str(tmp_path / "test.db"),
+        enable_browser_fallback=False,
+        skip_reverse_search_on_filename_match=True,
+        enrich_filename_metadata=False,
+    )
+    store = PcTracerStore(cfg.db_path)
+    runner = BatchSearchRunner(cfg, store)
+
+    try:
+        with patch.object(runner, "_run_fast_engines") as mock_fast:
+            run_id, items = asyncio.run(runner.run([in_dir], out_dir))
+            assert mock_fast.call_count == 0
+            assert len(items) == 1
+            assert items[0].scored["tier"] == "MATCHED"
+            assert items[0].scored["best_engine"] == "FilenameParser"
+            assert items[0].scored["best_source_url"] == "https://www.pixiv.net/artworks/151703767"
+
+        bundle = generate_handoff_bundle(run_id, items, out_dir)
+        assert bundle.manifest_path.is_file()
+        assert bundle.gallery_html_path.is_file()
+        assert bundle.markdown_report_path.is_file()
+        assert bundle.csv_path.is_file()
+    finally:
+        store.close()
+
+
+def test_scorer_consensus_and_tiers():
+    # Single SauceNAO high hit -> MATCHED
+    s1 = score_image([EngineHit(engine="SauceNAO", artist="miku_art", similarity=88.5, source_url="https://www.pixiv.net/artworks/111")])
+    assert s1.tier == "MATCHED"
+
+    # Two medium hits pointing to same canonical artwork -> MATCHED by consensus
+    s2 = score_image(
+        [
+            EngineHit(engine="Iqdb", similarity=70.0, source_url="https://www.pixiv.net/artworks/222"),
+            EngineHit(engine="Soutubot", similarity=72.0, source_url="https://www.pixiv.net/member_illust.php?mode=medium&illust_id=222"),
+        ]
+    )
+    assert s2.tier == "MATCHED"
+
+    # Medium weak hit -> AMBIGUOUS
+    s3 = score_image([EngineHit(engine="GoogleLens", title="Some post", source_url="https://example.com/1")])
+    assert s3.tier == "AMBIGUOUS"
+
+    # Empty hits + AI note -> AI_LOCAL
+    s4 = score_image([], ai_local_note="ComfyUI 生成图")
+    assert s4.tier == "AI_LOCAL"
+
+
+def test_organizer_copy_move_and_cli(tmp_path):
+    src_dir = tmp_path / "src"
+    img_a = _make_png(src_dir / "151703767_p0.png")
+    img_b = _make_png(src_dir / "unknown.png")
+    assert sanitize_path_segment("bad:name/test*?") == "bad_name_test__"
+
+    manifest_items = [
+        {
+            "file_path": str(img_a),
+            "tier": "MATCHED",
+            "best_artist": "画师A:Test",
+            "best_work": "Vocaloid",
+            "best_source_url": "https://www.pixiv.net/artworks/151703767",
+        },
+        {
+            "file_path": str(img_b),
+            "tier": "UNMATCHED",
+        },
+    ]
+
+    # 1. Copy mode keeps original files intact
+    out_copy = tmp_path / "out_copy"
+    res_copy = apply_organize_plan(manifest_items, out_copy, mode="copy")
+    assert res_copy.processed_count == 2
+    assert img_a.is_file() and img_b.is_file()
+    assert (out_copy / "01_已确定来源" / "Vocaloid" / "151703767_p0.png").is_file()
+    assert (out_copy / "04_未找到_待深挖" / "unknown.png").is_file()
+    assert Path(res_copy.undo_script_path).is_file()
+
+    # 2. pc_cli apply-plan move mode moves files & writes undo script
+    manifest_file = tmp_path / "plan.json"
+    manifest_file.write_text(json.dumps({"items": manifest_items}, ensure_ascii=False), encoding="utf-8")
+    out_move = tmp_path / "out_move"
+    rc = pc_cli_main(["apply-plan", "--manifest", str(manifest_file), "--output", str(out_move), "--mode", "move"])
+    assert rc == 0
+    assert not img_a.exists()
+    assert (out_move / "01_已确定来源" / "Vocaloid" / "151703767_p0.png").is_file()
+    assert "Move-Item" in (out_move / "undo_organize.ps1").read_text(encoding="utf-8-sig")
+
+
+def test_orca_bridge_commands_and_parsing(tmp_path):
+    bridge = OrcaBridge(executable="orca")
+    cmd_args = bridge.build_launch_args(
+        agent_id="dsh",
+        prompt="organize images",
+        worktree_selector="path:D:\\orca",
+        model="deepseek-v4.1-flash",
+        effort="high",
+        surface="chat",
+        focus=True,
+    )
+    assert cmd_args == [
+        "agent",
+        "launch",
+        "--agent",
+        "dsh",
+        "--worktree",
+        "path:D:\\orca",
+        "--model",
+        "deepseek-v4.1-flash",
+        "--effort",
+        "high",
+        "--surface",
+        "chat",
+        "--focus",
+        "--prompt",
+        "organize images",
+        "--json",
+    ]
+
+    with patch.object(
+        bridge,
+        "_run_json",
+        return_value=(
+            True,
+            {
+                "ok": True,
+                "result": {
+                    "agents": [
+                        {"id": "dsh", "name": "DeepSeek Harness", "default": True},
+                        {"id": "antigravity", "name": "Antigravity", "default": False},
+                    ]
+                },
+            },
+            "",
+        ),
+    ):
+        installed = bridge.list_installed_agents()
+        assert [a.id for a in installed] == ["dsh", "antigravity"]
+        assert installed[0].is_default is True
+
+    prompt_file = tmp_path / "prompt.md"
+    with patch.object(
+        bridge,
+        "_run_json",
+        return_value=(
+            True,
+            {"ok": True, "result": {"launch": {"outcome": {"kind": "structured", "handle": "orca_session_id:abc"}}}},
+            "",
+        ),
+    ):
+        res = bridge.launch_agent("antigravity", "test prompt", prompt_file=prompt_file)
+        assert res.ok and res.session_handle == "orca_session_id:abc"
+        assert prompt_file.is_file()
+
+
+def test_saucenao_multi_key_rotation_and_exhaustion_alert(tmp_path):
+    keys = parse_api_keys("# comment line\nkey_alpha\nkey_beta, key_alpha\n;key_gamma")
+    assert keys == ["key_alpha", "key_beta", "key_gamma"]
+
+    cfg = PcTracerConfig(
+        saucenao_api_key="key_alpha",
+        saucenao_api_keys=["key_beta", "key_alpha"],
+        db_path=str(tmp_path / "sn_test.db"),
+    )
+    assert cfg.resolved_saucenao_api_keys() == ["key_beta", "key_alpha"]
+
+    # 1. Daily limit on Key #1 automatically rotates to Key #2
+    async def run_daily_rotation():
+        pool = SauceNaoKeyPool(["k1", "k2"])
+        calls: list[str] = []
+
+        async def fake_search(image_bytes, proxy_url="", api_key="", limit=5):
+            calls.append(api_key)
+            if api_key == "k1":
+                raise EngineRateLimitedError("Daily Search Limit Exceeded", is_daily_limit=True)
+            return [EngineHit(engine="SauceNAO", similarity=91.2, source_url="https://www.pixiv.net/artworks/1")], SauceNaoQuotaInfo(
+                short_remaining=3, long_remaining=42, short_limit=4, long_limit=100
+            )
+
+        with patch("core.engines.fast_engines.search_saucenao_with_quota", side_effect=fake_search):
+            hits1 = await pool.search(b"jpg")
+            hits2 = await pool.search(b"jpg")
+        return calls, hits1, hits2, pool
+
+    calls, hits1, hits2, pool1 = asyncio.run(run_daily_rotation())
+    assert calls == ["k1", "k2", "k2"]
+    assert len(hits1) == 1 and hits1[0].similarity == 91.2
+    assert len(hits2) == 1
+    assert pool1.remaining_key_count == 1 and not pool1.all_exhausted
+
+    # 2. 30-second short limit rotates without permanently exhausting Key #1
+    async def run_short_rotation():
+        pool = SauceNaoKeyPool(["k1", "k2"], short_retry_wait_cap=0.1)
+
+        async def fake_short(image_bytes, proxy_url="", api_key="", limit=5):
+            if api_key == "k1":
+                raise EngineRateLimitedError("Search Rate Too High (30 seconds)", is_daily_limit=False, retry_after_sec=31.0)
+            return [EngineHit(engine="SauceNAO", similarity=88.0)], SauceNaoQuotaInfo(short_remaining=2, long_remaining=90)
+
+        with patch("core.engines.fast_engines.search_saucenao_with_quota", side_effect=fake_short):
+            hits = await pool.search(b"jpg")
+        return hits, pool
+
+    short_hits, pool2 = asyncio.run(run_short_rotation())
+    assert len(short_hits) == 1
+    assert pool2.remaining_key_count == 2
+
+    # 3. When all SauceNAO keys exhaust during a batch, BatchProgress signals saucenao_exhausted and fallback engine takes over
+    in_dir = tmp_path / "sn_batch_in"
+    out_dir = tmp_path / "sn_batch_out"
+    _make_png(in_dir / "random_art.png", size=(320, 240))
+    runner_cfg = PcTracerConfig(
+        db_path=str(tmp_path / "batch_sn.db"),
+        saucenao_api_keys=["k_dead1", "k_dead2"],
+        enabled_fast_engines=["saucenao", "ascii2d"],
+        enable_browser_fallback=False,
+    )
+    store = PcTracerStore(runner_cfg.db_path)
+    runner = BatchSearchRunner(runner_cfg, store)
+    events: list[BatchProgress] = []
+
+    async def fake_dead_saucenao(image_bytes, proxy_url="", api_key="", limit=5):
+        raise EngineRateLimitedError("Daily Search Limit Exceeded", is_daily_limit=True)
+
+    async def fake_ascii2d(image_bytes, proxy_url="", limit=5):
+        return [EngineHit(engine="Ascii2d", artist="ok_artist", source_url="https://www.pixiv.net/artworks/777")]
+
+    try:
+        with (
+            patch("core.engines.fast_engines.search_saucenao_with_quota", side_effect=fake_dead_saucenao),
+            patch("core.batch_engine.search_ascii2d", side_effect=fake_ascii2d),
+        ):
+            _, items = asyncio.run(runner.run([in_dir], out_dir, on_progress=events.append))
+        assert len(items) == 1
+        assert items[0].scored["best_engine"] == "Ascii2d"
+        assert any(ev.saucenao_exhausted and "用尽" in ev.saucenao_alert for ev in events)
+    finally:
+        store.close()
+
+
+def test_pyside6_gui_offscreen_smoke(tmp_path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from ui.main_window import AcgTracerPcWindow
+
+    app = QApplication.instance() or QApplication([])
+    cfg = PcTracerConfig(db_path=str(tmp_path / "gui_test.db"))
+    win = AcgTracerPcWindow(config=cfg, auto_refresh_orca=False)
+    assert "ACG Image Tracer PC" in win.windowTitle()
+    assert win.tabs.count() == 3
+    assert win.orca_mode_tabs.count() == 2
+    assert "启动新 Orca 会话" in win.btn_dispatch_orca.text()
+    win.orca_mode_tabs.setCurrentIndex(1)
+    assert "投递给已有 Orca 会话" in win.btn_dispatch_orca.text()
+    assert win.orca_subject_edit.text().strip()
+    win.orca_mode_tabs.setCurrentIndex(0)
+    assert "启动新 Orca 会话" in win.btn_dispatch_orca.text()
+
+    win.saucenao_keys_edit.setPlainText("key_one\nkey_two, key_one")
+    assert "2 个 API Key" in win.saucenao_key_count_label.text()
+    assert win.quota_alert_banner.isHidden()
+    win._on_batch_progress(
+        BatchProgress(
+            stage="快速引擎批搜中",
+            completed=1,
+            total=2,
+            matched=0,
+            ambiguous=0,
+            ai_local=0,
+            unmatched=1,
+            saucenao_exhausted=True,
+            saucenao_alert="SauceNAO 所有 Key 今日额度已用尽",
+        )
+    )
+    assert not win.quota_alert_banner.isHidden()
+    assert "额度已用尽" in win.quota_alert_label.text()
+    win.close()
+    app.processEvents()
+
+
+def test_resolve_runtime_paths_frozen_and_source(tmp_path):
+    # Case 1: Frozen inside <repo>/pc-app/dist/AcgImageTracerPC/AcgImageTracerPC.exe
+    repo_root = tmp_path / "repo"
+    pc_dir = repo_root / "pc-app"
+    server_dir = repo_root / "server"
+    exe_in_repo = pc_dir / "dist" / "AcgImageTracerPC" / "AcgImageTracerPC.exe"
+    meipass_dir = exe_in_repo.parent / "_internal"
+    pc_dir.mkdir(parents=True)
+    server_dir.mkdir(parents=True)
+    exe_in_repo.parent.mkdir(parents=True)
+    (pc_dir / "pc_cli.py").write_text("", encoding="utf-8")
+    (server_dir / "tracer_cli.py").write_text("", encoding="utf-8")
+
+    data_dir, res_dir, pc_cli, srv_cli = resolve_runtime_paths(
+        frozen=True, executable=exe_in_repo, meipass=meipass_dir
+    )
+    assert data_dir == pc_dir.resolve()
+    assert res_dir == meipass_dir.resolve()
+    assert pc_cli == (pc_dir / "pc_cli.py").resolve()
+    assert srv_cli == (server_dir / "tracer_cli.py").resolve()
+
+    # Case 2: Portable frozen binary copied outside repo
+    portable_exe = tmp_path / "portable" / "AcgImageTracerPC" / "AcgImageTracerPC.exe"
+    portable_exe.parent.mkdir(parents=True)
+    p_data, _, p_pc_cli, p_srv_cli = resolve_runtime_paths(
+        frozen=True, executable=portable_exe, meipass=portable_exe.parent / "_internal"
+    )
+    assert p_data == portable_exe.parent.resolve()
+    assert p_pc_cli == (portable_exe.parent / "pc_cli.py").resolve()
+    assert p_srv_cli == (portable_exe.parent / "server" / "tracer_cli.py").resolve()
+
+    # Case 3: Non-frozen source execution
+    s_data, s_res, s_pc_cli, s_srv_cli = resolve_runtime_paths(frozen=False)
+    assert s_data == s_res
+    assert s_pc_cli.name == "pc_cli.py"
+    assert s_srv_cli.name == "tracer_cli.py"

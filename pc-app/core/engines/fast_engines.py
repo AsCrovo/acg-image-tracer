@@ -1,0 +1,673 @@
+"""Tier-1 HTTP/API reverse-image search engines with per-engine rate limiting."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import logging
+import time
+from collections import deque
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import httpx
+from bs4 import BeautifulSoup
+from PIL import Image, ImageOps
+
+logger = logging.getLogger(__name__)
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+)
+
+
+class EngineRateLimitedError(RuntimeError):
+    """Raised when an upstream search engine rejects requests due to quota/rate limits."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        is_daily_limit: bool = True,
+        retry_after_sec: float = 0.0,
+        key_label: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.is_daily_limit = is_daily_limit
+        self.retry_after_sec = retry_after_sec
+        self.key_label = key_label
+
+
+@dataclass(slots=True)
+class SauceNaoQuotaInfo:
+    """Short-window (30s) and long-window (24h) remaining SauceNAO quota."""
+
+    short_remaining: int | None = None
+    long_remaining: int | None = None
+    short_limit: int | None = None
+    long_limit: int | None = None
+
+
+def _safe_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+@dataclass(slots=True)
+class EngineHit:
+    """Unified match candidate returned by any Tier-1 or Tier-2 engine."""
+
+    engine: str
+    title: str = ""
+    artist: str = ""
+    work: str = ""
+    character: str = ""
+    similarity: float | None = None
+    source_url: str = ""
+    post_url: str = ""
+    preview_url: str = ""
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> EngineHit:
+        valid = {f.name for f in cls.__dataclass_fields__.values()}
+        return cls(**{k: v for k, v in data.items() if k in valid})
+
+
+class TokenBucketRateLimiter:
+    """Async sliding-window + minimum-interval rate limiter per engine."""
+
+    def __init__(self, min_interval_sec: float = 1.5, max_per_window: int = 0, window_sec: float = 30.0) -> None:
+        self.min_interval_sec = min_interval_sec
+        self.max_per_window = max_per_window
+        self.window_sec = window_sec
+        self._lock = asyncio.Lock()
+        self._timestamps: deque[float] = deque()
+        self._last_call: float = 0.0
+
+    async def acquire(self) -> None:
+        async with self._lock:
+            while True:
+                now = time.monotonic()
+                wait_for = 0.0
+
+                if self._last_call > 0.0:
+                    elapsed = now - self._last_call
+                    if elapsed < self.min_interval_sec:
+                        wait_for = max(wait_for, self.min_interval_sec - elapsed)
+
+                if self.max_per_window > 0:
+                    while self._timestamps and now - self._timestamps[0] >= self.window_sec:
+                        self._timestamps.popleft()
+                    if len(self._timestamps) >= self.max_per_window:
+                        oldest = self._timestamps[0]
+                        wait_for = max(wait_for, (oldest + self.window_sec) - now + 0.1)
+
+                if wait_for <= 0.0:
+                    stamp = time.monotonic()
+                    self._last_call = stamp
+                    if self.max_per_window > 0:
+                        self._timestamps.append(stamp)
+                    return
+
+                await asyncio.sleep(wait_for)
+
+
+def create_default_rate_limiters() -> dict[str, TokenBucketRateLimiter]:
+    """Safe default rate limits to avoid tripping anti-bot / daily IP limits on bulk batches."""
+    return {
+        "saucenao": TokenBucketRateLimiter(min_interval_sec=4.0, max_per_window=4, window_sec=31.0),
+        "tracemoe": TokenBucketRateLimiter(min_interval_sec=1.5),
+        "ascii2d": TokenBucketRateLimiter(min_interval_sec=2.5),
+        "iqdb": TokenBucketRateLimiter(min_interval_sec=2.0),
+        "soutubot": TokenBucketRateLimiter(min_interval_sec=2.0),
+        "animetrace": TokenBucketRateLimiter(min_interval_sec=1.5),
+        "google_lens": TokenBucketRateLimiter(min_interval_sec=2.5),
+        "yandex": TokenBucketRateLimiter(min_interval_sec=3.0),
+    }
+
+
+def prepare_upload_jpeg(image_path: Path, max_side: int = 1280, quality: int = 86) -> bytes:
+    """Normalize EXIF orientation and encode a compact JPEG for fast reverse-image upload."""
+    with Image.open(image_path) as img:
+        normalized = ImageOps.exif_transpose(img)
+        if normalized.mode not in ("RGB", "RGBA"):
+            normalized = normalized.convert("RGB")
+        if normalized.mode == "RGBA":
+            bg = Image.new("RGB", normalized.size, (255, 255, 255))
+            bg.paste(normalized, mask=normalized.split()[3])
+            normalized = bg
+        w, h = normalized.size
+        if max(w, h) > max_side:
+            scale = max_side / float(max(w, h))
+            normalized = normalized.resize(
+                (max(1, int(w * scale)), max(1, int(h * scale))),
+                Image.Resampling.LANCZOS,
+            )
+        buf = io.BytesIO()
+        normalized.save(buf, format="JPEG", quality=quality, optimize=True)
+        return buf.getvalue()
+
+
+def _make_client(proxy_url: str, timeout: float = 18.0) -> httpx.AsyncClient:
+    kwargs: dict[str, Any] = {
+        "timeout": timeout,
+        "follow_redirects": True,
+        "headers": {"User-Agent": USER_AGENT},
+    }
+    if proxy_url.strip():
+        kwargs["proxy"] = proxy_url.strip()
+    return httpx.AsyncClient(**kwargs)
+
+
+def _parse_saucenao_quota(header_top: dict[str, Any]) -> SauceNaoQuotaInfo:
+    return SauceNaoQuotaInfo(
+        short_remaining=_safe_int(header_top.get("short_remaining")),
+        long_remaining=_safe_int(header_top.get("long_remaining")),
+        short_limit=_safe_int(header_top.get("short_limit")),
+        long_limit=_safe_int(header_top.get("long_limit")),
+    )
+
+
+def _raise_saucenao_rate_limit(message: str, quota: SauceNaoQuotaInfo, raw_text: str = "") -> None:
+    combined = f"{message} {raw_text}".lower()
+    if (
+        "daily search limit" in combined
+        or "24 hours" in combined
+        or (quota.long_remaining is not None and quota.long_remaining <= 0)
+    ):
+        raise EngineRateLimitedError(
+            message or "SauceNAO 今日 24 小时搜索额度已用尽",
+            is_daily_limit=True,
+        )
+    if (
+        "30 seconds" in combined
+        or "search rate too high" in combined
+        or (
+            quota.short_remaining is not None
+            and quota.short_remaining <= 0
+            and (quota.long_remaining is None or quota.long_remaining > 0)
+        )
+    ):
+        raise EngineRateLimitedError(
+            message or "SauceNAO 触发 30 秒频次限制",
+            is_daily_limit=False,
+            retry_after_sec=31.0,
+        )
+    raise EngineRateLimitedError(message or "SauceNAO 达到每日或 30 秒频次限制", is_daily_limit=True)
+
+
+async def search_saucenao_with_quota(
+    image_bytes: bytes,
+    proxy_url: str = "",
+    api_key: str = "",
+    limit: int = 5,
+) -> tuple[list[EngineHit], SauceNaoQuotaInfo]:
+    params: dict[str, Any] = {"output_type": 2, "numres": limit}
+    if api_key.strip():
+        params["api_key"] = api_key.strip()
+
+    async with _make_client(proxy_url, timeout=20.0) as client:
+        resp = await client.post(
+            "https://saucenao.com/search.php",
+            params=params,
+            files={"file": ("query.jpg", image_bytes, "image/jpeg")},
+        )
+
+    data: dict[str, Any] = {}
+    try:
+        parsed = resp.json()
+        if isinstance(parsed, dict):
+            data = parsed
+    except Exception:
+        data = {}
+
+    header_top = data.get("header") if isinstance(data.get("header"), dict) else {}
+    quota = _parse_saucenao_quota(header_top)
+    hdr_msg = str(header_top.get("message") or "")
+
+    if resp.status_code == 429 or "Daily Search Limit Exceeded" in resp.text or "Search Rate Too High" in resp.text:
+        _raise_saucenao_rate_limit(hdr_msg, quota, resp.text)
+    if resp.status_code >= 400:
+        raise RuntimeError(f"SauceNAO HTTP {resp.status_code}")
+
+    if int(header_top.get("status") or 0) < 0:
+        msg = hdr_msg or "SauceNAO 限制"
+        if "limit" in msg.lower() or "rate" in msg.lower():
+            _raise_saucenao_rate_limit(msg, quota, resp.text)
+        raise RuntimeError(msg)
+
+    hits: list[EngineHit] = []
+    for entry in (data.get("results") or [])[:limit]:
+        hdr = entry.get("header") or {}
+        body = entry.get("data") or {}
+        sim = float(hdr.get("similarity") or 0.0)
+        ext_urls = [str(u) for u in (body.get("ext_urls") or []) if u]
+        pixiv_id = body.get("pixiv_id")
+        source_url = ext_urls[0] if ext_urls else ""
+        if pixiv_id and not source_url:
+            source_url = f"https://www.pixiv.net/artworks/{pixiv_id}"
+
+        author = body.get("member_name") or body.get("author_name") or body.get("creator") or ""
+        if isinstance(author, list):
+            author = ", ".join(str(x) for x in author)
+        title = body.get("title") or body.get("material") or body.get("source") or hdr.get("index_name") or ""
+        hits.append(
+            EngineHit(
+                engine="SauceNAO",
+                title=str(title),
+                artist=str(author),
+                work=str(body.get("material") or ""),
+                character=str(body.get("characters") or ""),
+                similarity=round(sim, 1),
+                source_url=source_url,
+                post_url=ext_urls[1] if len(ext_urls) > 1 else source_url,
+                preview_url=str(hdr.get("thumbnail") or ""),
+            )
+        )
+    return hits, quota
+
+
+async def search_saucenao(
+    image_bytes: bytes,
+    proxy_url: str = "",
+    api_key: str = "",
+    limit: int = 5,
+) -> list[EngineHit]:
+    hits, _ = await search_saucenao_with_quota(
+        image_bytes=image_bytes,
+        proxy_url=proxy_url,
+        api_key=api_key,
+        limit=limit,
+    )
+    return hits
+
+
+@dataclass(slots=True)
+class _SauceNaoSlot:
+    label: str
+    api_key: str
+    limiter: TokenBucketRateLimiter
+    daily_exhausted: bool = False
+    cooldown_until: float = 0.0
+    long_remaining: int | None = None
+    long_limit: int | None = None
+
+
+class SauceNaoKeyPool:
+    """Round-robin multi-API-key pool for SauceNAO with 30s vs 24h limit distinction."""
+
+    def __init__(self, api_keys: list[str] | None = None, short_retry_wait_cap: float = 32.0) -> None:
+        cleaned = [k.strip() for k in (api_keys or []) if k and k.strip()]
+        cleaned = list(dict.fromkeys(cleaned))
+        if cleaned:
+            self._slots = [
+                _SauceNaoSlot(
+                    label=f"Key #{idx + 1} ({key[:4]}…)" if len(key) >= 4 else f"Key #{idx + 1}",
+                    api_key=key,
+                    limiter=TokenBucketRateLimiter(min_interval_sec=4.0, max_per_window=4, window_sec=31.0),
+                )
+                for idx, key in enumerate(cleaned)
+            ]
+            self._has_explicit_keys = True
+        else:
+            self._slots = [
+                _SauceNaoSlot(
+                    label="匿名IP",
+                    api_key="",
+                    limiter=TokenBucketRateLimiter(min_interval_sec=4.0, max_per_window=4, window_sec=31.0),
+                )
+            ]
+            self._has_explicit_keys = False
+
+        self.short_retry_wait_cap = short_retry_wait_cap
+        self._lock = asyncio.Lock()
+        self._cursor = 0
+        self.last_event = ""
+
+    @property
+    def total_key_count(self) -> int:
+        return len(self._slots)
+
+    @property
+    def remaining_key_count(self) -> int:
+        return sum(1 for s in self._slots if not s.daily_exhausted)
+
+    @property
+    def all_exhausted(self) -> bool:
+        return self.remaining_key_count == 0
+
+    def exhausted_message(self) -> str:
+        if self._has_explicit_keys:
+            return (
+                f"⚠️ SauceNAO 已配置的 {self.total_key_count} 个 API Key 今日额度均已用尽，"
+                "其余图片已自动由 Ascii2d / Trace.moe / Iqdb / 浏览器补搜接管。"
+            )
+        return "⚠️ SauceNAO 匿名 IP 今日额度已用尽（可在设置填入免费 API Key 提升额度），已自动由其他引擎接管。"
+
+    def quota_summary(self) -> str:
+        parts = []
+        for s in self._slots:
+            if s.daily_exhausted:
+                parts.append(f"{s.label}:已耗尽")
+            elif s.long_remaining is not None:
+                lim = f"/{s.long_limit}" if s.long_limit is not None else ""
+                parts.append(f"{s.label}:剩{s.long_remaining}{lim}")
+            else:
+                parts.append(f"{s.label}:可用")
+        return " | ".join(parts)
+
+    async def _acquire_slot(self) -> tuple[_SauceNaoSlot | None, float]:
+        async with self._lock:
+            now = time.monotonic()
+            n = len(self._slots)
+            for offset in range(n):
+                idx = (self._cursor + offset) % n
+                slot = self._slots[idx]
+                if not slot.daily_exhausted and slot.cooldown_until <= now:
+                    self._cursor = (idx + 1) % n
+                    return slot, 0.0
+
+            active = [s for s in self._slots if not s.daily_exhausted]
+            if not active:
+                return None, 0.0
+            wait_sec = min(max(0.1, s.cooldown_until - now) for s in active)
+            return None, min(wait_sec, self.short_retry_wait_cap)
+
+    async def search(self, image_bytes: bytes, proxy_url: str = "", limit: int = 5) -> list[EngineHit]:
+        short_waits = 0
+        tried_this_call: set[int] = set()
+        while True:
+            slot, wait_sec = await self._acquire_slot()
+            if slot is None:
+                if self.all_exhausted or wait_sec <= 0.0 or short_waits >= 2:
+                    raise EngineRateLimitedError(self.exhausted_message(), is_daily_limit=True)
+                short_waits += 1
+                await asyncio.sleep(wait_sec)
+                continue
+
+            await slot.limiter.acquire()
+            try:
+                hits, quota = await search_saucenao_with_quota(
+                    image_bytes=image_bytes,
+                    proxy_url=proxy_url,
+                    api_key=slot.api_key,
+                    limit=limit,
+                )
+                async with self._lock:
+                    if quota.long_limit is not None:
+                        slot.long_limit = quota.long_limit
+                    if quota.long_remaining is not None:
+                        slot.long_remaining = quota.long_remaining
+                        if quota.long_remaining <= 0:
+                            slot.daily_exhausted = True
+                            self.last_event = (
+                                f"SauceNAO {slot.label} 剩余额度归零，后续将自动切换下一 Key"
+                                if self.remaining_key_count > 0
+                                else self.exhausted_message()
+                            )
+                return hits
+            except EngineRateLimitedError as exc:
+                async with self._lock:
+                    if exc.is_daily_limit:
+                        slot.daily_exhausted = True
+                        slot.long_remaining = 0
+                        self.last_event = (
+                            f"SauceNAO {slot.label} 今日额度已用尽，已自动切换下一 Key"
+                            if self.remaining_key_count > 0
+                            else self.exhausted_message()
+                        )
+                    else:
+                        slot.cooldown_until = time.monotonic() + max(1.0, exc.retry_after_sec)
+                        self.last_event = f"SauceNAO {slot.label} 触发 30 秒频次限制，尝试切换或冷却"
+                if self.all_exhausted:
+                    raise EngineRateLimitedError(self.exhausted_message(), is_daily_limit=True) from exc
+                slot_key = id(slot)
+                if slot_key in tried_this_call and not any(
+                    not s.daily_exhausted and id(s) not in tried_this_call for s in self._slots
+                ):
+                    if short_waits >= 1:
+                        raise EngineRateLimitedError(
+                            f"SauceNAO 短时冷却中: {self.last_event}",
+                            is_daily_limit=False,
+                            retry_after_sec=exc.retry_after_sec,
+                        ) from exc
+                tried_this_call.add(slot_key)
+
+
+async def search_tracemoe(
+    image_bytes: bytes,
+    proxy_url: str = "",
+    limit: int = 4,
+) -> list[EngineHit]:
+    async with _make_client(proxy_url, timeout=18.0) as client:
+        resp = await client.post(
+            "https://api.trace.moe/search?anilistInfo",
+            files={"image": ("query.jpg", image_bytes, "image/jpeg")},
+        )
+    if resp.status_code == 429:
+        raise EngineRateLimitedError("Trace.moe 达到请求限流")
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Trace.moe HTTP {resp.status_code}")
+
+    hits: list[EngineHit] = []
+    for row in (resp.json().get("result") or [])[:limit]:
+        anilist = row.get("anilist") or {}
+        title_obj = anilist.get("title") or {}
+        work = (
+            title_obj.get("native")
+            or title_obj.get("romaji")
+            or title_obj.get("english")
+            or row.get("filename", "")
+        )
+        ep = row.get("episode")
+        mm, ss = divmod(int(row.get("from") or 0), 60)
+        sim = round(float(row.get("similarity") or 0.0) * 100.0, 1)
+        anilist_id = anilist.get("id")
+        url = f"https://anilist.co/anime/{anilist_id}" if anilist_id else ""
+        hits.append(
+            EngineHit(
+                engine="Trace.moe",
+                title=f"{work}" + (f" EP.{ep}" if ep is not None else "") + f" ({mm:02d}:{ss:02d})",
+                work=str(work),
+                similarity=sim,
+                source_url=url,
+                post_url=url,
+                preview_url=str(row.get("image") or ""),
+            )
+        )
+    return hits
+
+
+async def search_ascii2d(
+    image_bytes: bytes,
+    proxy_url: str = "",
+    limit: int = 5,
+) -> list[EngineHit]:
+    async with _make_client(proxy_url, timeout=20.0) as client:
+        resp = await client.post(
+            "https://ascii2d.net/search/file",
+            files={"file": ("query.jpg", image_bytes, "image/jpeg")},
+        )
+    if resp.status_code in (403, 429, 503):
+        raise EngineRateLimitedError(f"Ascii2d 返回 HTTP {resp.status_code} (可能触发验证)")
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Ascii2d HTTP {resp.status_code}")
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    hits: list[EngineHit] = []
+    for box in soup.select("div.item-box"):
+        detail = box.select_one("div.detail-box")
+        if detail is None:
+            continue
+        links = detail.select("a[href^='http']")
+        if not links:
+            continue
+        title = links[0].get_text(" ", strip=True)
+        source_url = str(links[0].get("href") or "")
+        artist = links[1].get_text(" ", strip=True) if len(links) > 1 else ""
+        img = box.select_one("div.image-box img")
+        thumb = ""
+        if img and img.get("src"):
+            src = str(img["src"])
+            thumb = f"https://ascii2d.net{src}" if src.startswith("/") else src
+        hits.append(
+            EngineHit(
+                engine="Ascii2d",
+                title=title,
+                artist=artist,
+                source_url=source_url,
+                post_url=str(resp.url),
+                preview_url=thumb,
+            )
+        )
+        if len(hits) >= limit:
+            break
+    return hits
+
+
+async def search_iqdb(
+    image_bytes: bytes,
+    proxy_url: str = "",
+    limit: int = 5,
+) -> list[EngineHit]:
+    async with _make_client(proxy_url, timeout=20.0) as client:
+        resp = await client.post(
+            "https://iqdb.org/",
+            files={"file": ("query.jpg", image_bytes, "image/jpeg")},
+        )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Iqdb HTTP {resp.status_code}")
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    hits: list[EngineHit] = []
+    for table in soup.select("#pages > div table"):
+        hdr = table.select_one("th")
+        if not hdr:
+            continue
+        hdr_txt = hdr.get_text(" ", strip=True)
+        if "Your image" in hdr_txt or "No relevant matches" in hdr_txt:
+            continue
+        link = table.select_one("td.image a")
+        if not link:
+            continue
+        href = str(link.get("href") or "")
+        if href.startswith("//"):
+            href = "https:" + href
+        img = table.select_one("td.image img")
+        thumb = str(img.get("src") or "") if img else ""
+        if thumb.startswith("/"):
+            thumb = "https://iqdb.org" + thumb
+
+        sim_val: float | None = None
+        for td in table.select("td"):
+            txt = td.get_text(" ", strip=True)
+            if "%" in txt and "similarity" in txt.lower():
+                try:
+                    sim_val = float(txt.split("%", 1)[0].strip().split()[-1])
+                except ValueError:
+                    pass
+                break
+
+        hits.append(
+            EngineHit(
+                engine="Iqdb",
+                title=hdr_txt,
+                similarity=sim_val,
+                source_url=href,
+                post_url=href,
+                preview_url=thumb,
+            )
+        )
+        if len(hits) >= limit:
+            break
+    return hits
+
+
+async def search_animetrace(
+    image_bytes: bytes,
+    proxy_url: str = "",
+    limit: int = 4,
+) -> list[EngineHit]:
+    """Query AnimeTrace character/work detection API."""
+    b64 = base64.b64encode(image_bytes).decode("ascii")
+    async with _make_client(proxy_url, timeout=18.0) as client:
+        resp = await client.post(
+            "https://api.animetrace.com/v1/search",
+            json={"base64": b64, "is_multi": 1, "model": "pre_stable", "ai_detect": 1},
+        )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"AnimeTrace HTTP {resp.status_code}")
+
+    payload = resp.json()
+    raw_list = payload.get("data") or []
+    hits: list[EngineHit] = []
+    for box in raw_list:
+        chars = box.get("character") or []
+        for ch in chars[:limit]:
+            char_name = str(ch.get("character") or "")
+            work_name = str(ch.get("work") or "")
+            if not char_name and not work_name:
+                continue
+            hits.append(
+                EngineHit(
+                    engine="AnimeTrace",
+                    title=f"{char_name} ({work_name})" if work_name else char_name,
+                    character=char_name,
+                    work=work_name,
+                )
+            )
+            if len(hits) >= limit:
+                return hits
+    return hits
+
+
+async def search_soutubot(
+    image_bytes: bytes,
+    proxy_url: str = "",
+    limit: int = 4,
+) -> list[EngineHit]:
+    """Attempt Soutubot upload API gracefully; returns empty if endpoint requires browser token."""
+    try:
+        async with _make_client(proxy_url, timeout=18.0) as client:
+            resp = await client.post(
+                "https://soutubot.moe/api/search",
+                headers={"Origin": "https://soutubot.moe", "Referer": "https://soutubot.moe/"},
+                files={"file": ("query.jpg", image_bytes, "image/jpeg")},
+                data={"factor": "1.2"},
+            )
+        if resp.status_code != 200:
+            return []
+        payload = resp.json()
+        raw_items = payload.get("data") or payload.get("results") or []
+        hits: list[EngineHit] = []
+        for item in raw_items[:limit]:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or item.get("name") or "")
+            url = str(item.get("source") or item.get("url") or "")
+            sim = item.get("similarity")
+            hits.append(
+                EngineHit(
+                    engine="Soutubot",
+                    title=title or "Soutubot Match",
+                    similarity=float(sim) if sim is not None else None,
+                    source_url=url,
+                    post_url=url,
+                    preview_url=str(item.get("previewImageUrl") or item.get("thumb") or ""),
+                )
+            )
+        return hits
+    except Exception as exc:
+        logger.debug("Soutubot API skipped: %s", exc)
+        return []

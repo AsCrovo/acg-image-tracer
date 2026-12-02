@@ -1,0 +1,134 @@
+package com.ascrovo.acgtracer.data
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.serialization.json.Json
+
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "acg_tracer_prefs")
+
+object RelaySafetyPolicy {
+    /**
+     * Returns true when the server relay switch must be automatically turned off
+     * because the phone already has an active VPN or system proxy.
+     */
+    fun shouldAutoDisableRelay(
+        vpnOrProxyActive: Boolean,
+        autoDisableOnVpn: Boolean,
+        relayCurrentlyEnabled: Boolean,
+    ): Boolean = relayCurrentlyEnabled && autoDisableOnVpn && vpnOrProxyActive
+}
+
+class SettingsRepository(private val context: Context) {
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    private object Keys {
+        val SITES_JSON = stringPreferencesKey("search_sites_json")
+        val SERVER_SETTINGS_JSON = stringPreferencesKey("server_settings_json")
+        val AUTO_DISABLE_ON_VPN = booleanPreferencesKey("auto_disable_on_vpn")
+        val AUTO_DISABLE_ON_BG = booleanPreferencesKey("auto_disable_on_bg")
+        val TOTAL_TRAFFIC_BYTES = longPreferencesKey("total_traffic_bytes")
+        val SKIP_WEB_ON_FILENAME_MATCH = booleanPreferencesKey("skip_web_on_filename_match")
+        val ENRICH_FILENAME_METADATA = booleanPreferencesKey("enrich_filename_metadata")
+    }
+
+    val searchSitesFlow: Flow<List<SearchSiteConfig>> = context.dataStore.data.map { prefs ->
+        val raw = prefs[Keys.SITES_JSON]
+        if (raw.isNullOrBlank()) {
+            DefaultSearchSites.builtInSites()
+        } else {
+            runCatching {
+                val decoded = json.decodeFromString<List<SearchSiteConfig>>(raw)
+                DefaultSearchSites.mergeWithBuiltIns(decoded)
+            }.getOrElse { DefaultSearchSites.builtInSites() }
+        }
+    }
+
+    val serverSettingsFlow: Flow<ServerConnectionSettings> = context.dataStore.data.map { prefs ->
+        val raw = prefs[Keys.SERVER_SETTINGS_JSON]
+        if (raw.isNullOrBlank()) {
+            ServerConnectionSettings()
+        } else {
+            runCatching { json.decodeFromString<ServerConnectionSettings>(raw) }
+                .getOrElse { ServerConnectionSettings() }
+        }
+    }
+
+    val relayPreferencesFlow: Flow<RelaySettings> = context.dataStore.data.map { prefs ->
+        RelaySettings(
+            serverRelayEnabled = false,
+            autoDisableOnVpn = prefs[Keys.AUTO_DISABLE_ON_VPN] ?: true,
+            autoDisableOnBackground = prefs[Keys.AUTO_DISABLE_ON_BG] ?: true,
+            sessionTrafficBytes = 0L,
+            totalTrafficBytes = prefs[Keys.TOTAL_TRAFFIC_BYTES] ?: 0L,
+        )
+    }
+
+    val filenameMatchSettingsFlow: Flow<FilenameMatchSettings> = context.dataStore.data.map { prefs ->
+        FilenameMatchSettings(
+            skipWebSearchOnMatch = prefs[Keys.SKIP_WEB_ON_FILENAME_MATCH] ?: true,
+            enrichMetadataOnline = prefs[Keys.ENRICH_FILENAME_METADATA] ?: true,
+        )
+    }
+
+    suspend fun saveSearchSites(sites: List<SearchSiteConfig>) {
+        val normalized = sites.mapIndexed { idx, s -> s.copy(order = idx) }
+        context.dataStore.edit { prefs ->
+            prefs[Keys.SITES_JSON] = json.encodeToString(normalized)
+        }
+    }
+
+    suspend fun resetBuiltInSites() {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.SITES_JSON] = json.encodeToString(DefaultSearchSites.builtInSites())
+        }
+    }
+
+    suspend fun saveServerSettings(settings: ServerConnectionSettings) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.SERVER_SETTINGS_JSON] = json.encodeToString(settings)
+        }
+    }
+
+    suspend fun updateTrustedHostKey(hostKeyBase64: String) {
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.SERVER_SETTINGS_JSON]?.let {
+                runCatching { json.decodeFromString<ServerConnectionSettings>(it) }.getOrNull()
+            } ?: ServerConnectionSettings()
+            prefs[Keys.SERVER_SETTINGS_JSON] = json.encodeToString(current.copy(trustedHostKeyBase64 = hostKeyBase64))
+        }
+    }
+
+    suspend fun saveRelaySafetyFlags(autoDisableOnVpn: Boolean, autoDisableOnBackground: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.AUTO_DISABLE_ON_VPN] = autoDisableOnVpn
+            prefs[Keys.AUTO_DISABLE_ON_BG] = autoDisableOnBackground
+        }
+    }
+
+    suspend fun saveFilenameMatchSettings(skipWebSearchOnMatch: Boolean, enrichMetadataOnline: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.SKIP_WEB_ON_FILENAME_MATCH] = skipWebSearchOnMatch
+            prefs[Keys.ENRICH_FILENAME_METADATA] = enrichMetadataOnline
+        }
+    }
+
+    suspend fun addTrafficBytes(bytes: Long) {
+        if (bytes <= 0L) return
+        context.dataStore.edit { prefs ->
+            val prev = prefs[Keys.TOTAL_TRAFFIC_BYTES] ?: 0L
+            prefs[Keys.TOTAL_TRAFFIC_BYTES] = prev + bytes
+        }
+    }
+}
