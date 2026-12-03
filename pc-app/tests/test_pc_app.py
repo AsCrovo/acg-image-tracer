@@ -23,6 +23,9 @@ from core.engines.fast_engines import (
     EngineRateLimitedError,
     SauceNaoKeyPool,
     SauceNaoQuotaInfo,
+    _parse_ascii2d_html,
+    _parse_soutubot_payload,
+    search_ascii2d,
 )
 from core.engines.picimagesearch_adapter import (
     _normalize_baidu_items,
@@ -37,7 +40,7 @@ from core.organizer import apply_organize_plan, sanitize_path_segment
 from core.scanner import compute_dhash_from_image, scan_folders
 from core.scorer import score_image
 from core.store import PcTracerStore, StoredBatchItem
-from core.verifier import classify_thumbnail_match
+from core.verifier import _select_verification_candidates, classify_thumbnail_match
 from core.win_integration import resolve_launch_command
 from pc_cli import main as pc_cli_main
 
@@ -943,6 +946,178 @@ def test_gui_live_refresh_sorting_and_horizontal_scroll(tmp_path):
     # 3. Tier priority ascending sort: MATCHED -> AMBIGUOUS -> UNMATCHED
     win._on_table_header_clicked(1)
     assert [win.table.item(r, 1).text() for r in range(3)] == ["MATCHED", "AMBIGUOUS", "UNMATCHED"]
+    assert hasattr(win, "btn_open_ascii2d")
 
     win.close()
     app.processEvents()
+
+
+def test_ascii2d_bovw_merge_and_cloudflare_notice():
+    color_html = """
+    <html><body>
+      <div class="item-box">
+        <div class="image-box"><img src="/thumbnail/query.jpg"/></div>
+        <div class="header"><h5>Your image</h5></div>
+      </div>
+      <div class="item-box">
+        <div class="image-box"><img src="/thumbnail/c1.jpg"/></div>
+        <div class="detail-box"><h6><a href="https://danbooru.donmai.us/posts/100">Color Title</a> <a href="https://danbooru.donmai.us/posts?tags=a1">artist_c</a></h6></div>
+      </div>
+    </body></html>
+    """
+    bovw_html = """
+    <html><body>
+      <div class="item-box">
+        <div class="image-box"><img src="/thumbnail/query.jpg"/></div>
+      </div>
+      <div class="item-box">
+        <div class="image-box"><img src="/thumbnail/c2.jpg"/></div>
+        <div class="detail-box"><h6><a href="https://www.pixiv.net/artworks/151703767">Pixiv Bovw</a> <a href="https://www.pixiv.net/users/1">MikaPikazo</a></h6></div>
+      </div>
+    </body></html>
+    """
+    parsed_color = _parse_ascii2d_html(color_html, "https://ascii2d.net/search/color/abc")
+    assert len(parsed_color) == 1
+    assert parsed_color[0].source_url == "https://danbooru.donmai.us/posts/100"
+
+    class FakeAsciiClient:
+        def __init__(self, challenge: bool = False):
+            self.challenge = challenge
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, files=None):
+            if self.challenge:
+                return SimpleNamespace(
+                    status_code=403,
+                    url="https://ascii2d.net/search/file",
+                    headers={"cf-mitigated": "challenge"},
+                    text="<title>Just a moment...</title>",
+                )
+            return SimpleNamespace(
+                status_code=200,
+                url="https://ascii2d.net/search/color/abc",
+                headers={},
+                text=color_html,
+            )
+
+        async def get(self, url):
+            assert url == "https://ascii2d.net/search/bovw/abc"
+            return SimpleNamespace(
+                status_code=200,
+                url=url,
+                headers={},
+                text=bovw_html,
+            )
+
+    with patch("core.engines.fast_engines._make_client", side_effect=lambda *a, **kw: FakeAsciiClient(False)):
+        merged = asyncio.run(search_ascii2d(b"jpg", limit=5))
+    assert len(merged) == 2
+    assert {h.source_url for h in merged} == {
+        "https://danbooru.donmai.us/posts/100",
+        "https://www.pixiv.net/artworks/151703767",
+    }
+
+    with patch("core.engines.fast_engines._make_client", side_effect=lambda *a, **kw: FakeAsciiClient(True)):
+        try:
+            asyncio.run(search_ascii2d(b"jpg"))
+            raise AssertionError("Expected EngineRateLimitedError on Cloudflare 403 challenge")
+        except EngineRateLimitedError as exc:
+            assert "Cloudflare" in str(exc)
+
+
+def test_soutubot_v4_schema_parser():
+    payload = {
+        "results": [
+            {
+                "score": 91.43,
+                "raw_path": "/www/nh/001.webp",
+                "path_segments": [
+                    {
+                        "page_url": "https://nhentai.net/g/561218/1/",
+                        "metadata": {
+                            "title": {"japanese_or_alias": "[Mura] Sample Doujin", "primary": "Sample"},
+                            "source": {"url": "https://nhentai.net/g/561218"},
+                            "creators": [{"name": "mura_sensei"}],
+                            "works": [{"name": "original"}],
+                            "characters": [{"name": "heroine"}],
+                        },
+                    }
+                ],
+            },
+            {
+                "score": 10.0,
+                "path_segments": [{"metadata": {}}],
+            },
+        ]
+    }
+    hits = _parse_soutubot_payload(payload, limit=4)
+    assert len(hits) == 1
+    assert hits[0].engine == "Soutubot"
+    assert hits[0].title == "[Mura] Sample Doujin"
+    assert hits[0].artist == "mura_sensei"
+    assert hits[0].work == "original"
+    assert hits[0].character == "heroine"
+    assert hits[0].similarity == 91.4
+    assert hits[0].source_url == "https://nhentai.net/g/561218"
+
+
+def test_scorer_prevents_low_sim_artist_leak_and_md5_hijack():
+    # Unrelated 52% SauceNAO artist must NOT pollute Trace.moe 78% result
+    res = score_image(
+        [
+            EngineHit(
+                engine="SauceNAO",
+                similarity=52.0,
+                artist="wrong_artist",
+                source_url="https://www.pixiv.net/artworks/111111",
+            ),
+            EngineHit(
+                engine="Trace.moe",
+                similarity=78.0,
+                title="Anime Ep 3",
+                work="TestAnime",
+                source_url="https://anilist.co/anime/1234",
+            ),
+        ]
+    )
+    assert res.best_engine == "Trace.moe"
+    assert res.best_artist == ""
+    assert res.best_work == "TestAnime"
+
+    # Unconfirmed MD5-only FilenameParser stub must NOT beat real hits
+    md5_clue = parse_filename_clue("0123456789abcdef0123456789abcdef.jpg")
+    res_md5 = score_image(
+        [
+            EngineHit(engine="FilenameParser", similarity=None, extra={"md5": md5_clue.md5}),
+            EngineHit(
+                engine="SauceNAO",
+                similarity=88.5,
+                artist="real_artist",
+                source_url="https://www.pixiv.net/artworks/222222",
+            ),
+        ],
+        filename_clue=md5_clue,
+    )
+    assert res_md5.tier == "MATCHED"
+    assert res_md5.best_engine == "SauceNAO"
+    assert res_md5.best_artist == "real_artist"
+
+
+def test_verifier_round_robin_across_engines():
+    hits = [
+        EngineHit(engine="SauceNAO", similarity=65.0 + i, preview_url=f"https://example.com/sn{i}.jpg")
+        for i in range(5)
+    ] + [
+        EngineHit(engine="Iqdb", similarity=80.0, preview_url="https://example.com/iqdb.jpg", source_url="https://danbooru.donmai.us/posts/1"),
+        EngineHit(engine="Trace.moe", similarity=78.0, preview_url="https://example.com/tm.jpg"),
+    ]
+    selected = _select_verification_candidates(hits, max_candidates=4, max_per_engine=2)
+    selected_engines = [h.engine for h in selected]
+    assert "SauceNAO" in selected_engines
+    assert "Iqdb" in selected_engines
+    assert "Trace.moe" in selected_engines

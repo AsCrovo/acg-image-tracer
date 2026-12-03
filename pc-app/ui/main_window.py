@@ -687,11 +687,15 @@ class AcgTracerPcWindow(QMainWindow):
         btn_mark_unmatched.clicked.connect(lambda: self._override_selected_tier("UNMATCHED"))
         self.btn_download_hd = QPushButton("⬇ 下载高清原图")
         self.btn_download_hd.clicked.connect(self._download_selected_hd)
+        self.btn_open_ascii2d = QPushButton("🌐 Ascii2d 网页")
+        self.btn_open_ascii2d.setToolTip("自动复制选中原图到剪贴板并打开 Ascii2d 网页（可直接 Ctrl+V 粘贴查图）")
+        self.btn_open_ascii2d.clicked.connect(self._open_selected_in_ascii2d)
         btn_open_folder = QPushButton("打开所在文件夹")
         btn_open_folder.clicked.connect(self._reveal_selected_file)
         action_row.addWidget(btn_mark_matched)
         action_row.addWidget(btn_mark_unmatched)
         action_row.addWidget(self.btn_download_hd)
+        action_row.addWidget(self.btn_open_ascii2d)
         action_row.addWidget(btn_open_folder)
         detail_layout.addLayout(action_row)
 
@@ -1510,6 +1514,20 @@ class AcgTracerPcWindow(QMainWindow):
             QMessageBox.information(self, "高清原图完成", res.message)
         else:
             QMessageBox.warning(self, "未能下载原图", res.message)
+
+    def _open_selected_in_ascii2d(self) -> None:
+        it = self._selected_item()
+        if it is not None:
+            pix = QPixmap(it.file_path)
+            cb = QApplication.clipboard()
+            if cb is not None and not pix.isNull():
+                cb.setPixmap(pix)
+            self.stats_label.setText(
+                f"已复制「{it.file_name}」到剪贴板并打开 Ascii2d 网页（在页面中可直接粘贴或拖入查图）"
+            )
+        else:
+            self.stats_label.setText("已打开 Ascii2d 网页（可在左侧选中图片后点击本按钮自动复制原图）")
+        QDesktopServices.openUrl(QUrl("https://ascii2d.net/"))
 
     def _reveal_selected_file(self) -> None:
         it = self._selected_item()

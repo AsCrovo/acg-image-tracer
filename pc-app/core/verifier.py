@@ -65,13 +65,52 @@ async def _fetch_bytes(client: httpx.AsyncClient, url: str) -> bytes | None:
     return None
 
 
+def _select_verification_candidates(
+    hits: list[EngineHit],
+    max_candidates: int = 6,
+    max_per_engine: int = 2,
+) -> list[EngineHit]:
+    """Select thumbnail verification targets fairly across engines in round-robin order."""
+    by_engine: dict[str, list[EngineHit]] = {}
+    for h in hits:
+        if h.preview_url.strip().startswith(("http://", "https://")) and (
+            (h.similarity is None) or (50.0 <= h.similarity < 85.0)
+        ):
+            by_engine.setdefault(h.engine, []).append(h)
+
+    queues: list[list[EngineHit]] = []
+    for engine_hits in by_engine.values():
+        sorted_group = sorted(
+            engine_hits,
+            key=lambda x: (x.similarity if x.similarity is not None else 0.0, bool(x.source_url.strip())),
+            reverse=True,
+        )[:max_per_engine]
+        if sorted_group:
+            queues.append(sorted_group)
+
+    selected: list[EngineHit] = []
+    idx = 0
+    while len(selected) < max_candidates:
+        added_this_round = False
+        for q in queues:
+            if idx < len(q):
+                selected.append(q[idx])
+                added_this_round = True
+                if len(selected) >= max_candidates:
+                    break
+        if not added_this_round:
+            break
+        idx += 1
+    return selected
+
+
 async def verify_ambiguous_hits(
     orig_dhash: int,
     hits: list[EngineHit],
     proxy_url: str = "",
     max_hamming: int = 12,
     promote_hamming: int = 8,
-    max_candidates: int = 3,
+    max_candidates: int = 6,
 ) -> list[EngineHit]:
     """
     For medium-confidence / ambiguous hits that include `preview_url`, fetch small
@@ -80,12 +119,7 @@ async def verify_ambiguous_hits(
     if orig_dhash == 0 or not hits or _should_skip_verification(hits):
         return hits
 
-    candidates = [
-        h
-        for h in hits
-        if h.preview_url.strip().startswith(("http://", "https://"))
-        and ((h.similarity is None) or (50.0 <= h.similarity < 85.0))
-    ][:max_candidates]
+    candidates = _select_verification_candidates(hits, max_candidates=max_candidates)
     if not candidates:
         return hits
 

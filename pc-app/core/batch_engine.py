@@ -73,6 +73,7 @@ class BatchSearchRunner:
         self._rate_limiters = create_default_rate_limiters()
         self._suspended_engines: set[str] = set()
         self._manual_suspended_engines: set[str] = set()
+        self._engine_notices: dict[str, str] = {}
         self._saucenao_pool: SauceNaoKeyPool | None = None
 
     def set_engine_suspended(self, engine_name: str, suspended: bool) -> None:
@@ -100,6 +101,7 @@ class BatchSearchRunner:
         self._pause_requested = False
         self._cancel_requested = False
         self._suspended_engines.clear()
+        self._engine_notices.clear()
         self._saucenao_pool = SauceNaoKeyPool(
             self.config.resolved_saucenao_api_keys(),
             auto_pause_on_rate_limit=self.config.saucenao_auto_pause_on_rate_limit,
@@ -142,7 +144,13 @@ class BatchSearchRunner:
             elif self._saucenao_pool is not None:
                 sn_alert = self._saucenao_pool.last_event
 
-            resolved_notice = notice or (sn_alert if (sn_exhausted or sn_paused) else "")
+            extra_notice = next(iter(self._engine_notices.values()), "")
+            if notice:
+                resolved_notice = notice
+            elif sn_exhausted or sn_paused:
+                resolved_notice = f"{sn_alert} · {extra_notice}" if extra_notice else sn_alert
+            else:
+                resolved_notice = extra_notice
             on_progress(
                 BatchProgress(
                     stage=stage,
@@ -375,7 +383,7 @@ class BatchSearchRunner:
     async def _run_fast_engines(self, image_path: Path, clue: FilenameClue) -> list[EngineHit]:
         img_bytes = await asyncio.to_thread(prepare_upload_jpeg, image_path, 1280, 86)
         hits: list[EngineHit] = []
-        if clue.matched:
+        if clue.matched and (clue.high_confidence or clue.artist or clue.source_url):
             hits.append(filename_clue_to_hit(clue))
 
         async def _call_engine(
@@ -395,6 +403,8 @@ class BatchSearchRunner:
                 logger.warning("Engine %s rate-limited: %s", name, exc)
                 if getattr(exc, "is_daily_limit", True):
                     self._suspended_engines.add(name)
+                    if name != "saucenao":
+                        self._engine_notices[name] = str(exc)
                 return []
             except Exception as exc:
                 logger.debug("Engine %s failed for %s: %s", name, image_path.name, exc)

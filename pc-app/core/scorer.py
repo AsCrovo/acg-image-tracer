@@ -57,7 +57,7 @@ def _canonical_artwork_key(url: str) -> str:
 
 def _hit_priority_score(hit: EngineHit) -> float:
     if hit.engine == "FilenameParser":
-        return 1000.0
+        return 1000.0 if (hit.similarity or 0.0) >= 95.0 else 10.0
     sim = hit.similarity if hit.similarity is not None else 0.0
     base = sim
     if hit.engine == "SauceNAO":
@@ -126,14 +126,56 @@ def score_image(
 
     sorted_hits = sorted(all_hits, key=_hit_priority_score, reverse=True)
     top = sorted_hits[0]
+    top_key = _canonical_artwork_key(top.source_url or top.post_url)
 
-    # Pick richest artist/work/character/url across top hits
-    best_artist = next((h.artist for h in sorted_hits if h.artist.strip()), "")
-    best_work = next((h.work for h in sorted_hits if h.work.strip()), "")
-    best_char = next((h.character for h in sorted_hits if h.character.strip()), "")
-    best_title = next((h.title for h in sorted_hits if h.title.strip()), "")
-    best_url = next((h.source_url or h.post_url for h in sorted_hits if (h.source_url or h.post_url).strip()), "")
-    best_sim = max((h.similarity for h in sorted_hits if h.similarity is not None), default=None)
+    def _is_trusted_hit(h: EngineHit) -> bool:
+        if h is top:
+            return True
+        if (h.extra or {}).get("thumb_verified") is True:
+            return True
+        ck = _canonical_artwork_key(h.source_url or h.post_url)
+        if top_key and ck == top_key:
+            return True
+        sim = h.similarity or 0.0
+        if h.engine == "FilenameParser" and sim >= 95.0:
+            return True
+        if h.engine == "SauceNAO" and sim >= 80.0:
+            return True
+        if h.engine == "Trace.moe" and sim >= 90.0:
+            return True
+        if h.engine == "Iqdb" and sim >= 85.0:
+            return True
+        if h.engine == "Soutubot" and sim >= 88.0:
+            return True
+        if h.engine == "Ascii2d" and (
+            "pixiv.net/artworks/" in h.source_url
+            or "pixiv.net/member_illust" in h.source_url
+            or "x.com/" in h.source_url
+            or "twitter.com/" in h.source_url
+        ):
+            return True
+        return False
+
+    trusted_for_meta = [h for h in sorted_hits if _is_trusted_hit(h)]
+
+    # Pick richest artist/work/character/url from trusted hits only (never leak unrelated low-sim SauceNAO artist)
+    best_artist = next((h.artist for h in trusted_for_meta if h.artist.strip()), "")
+    best_work = next((h.work for h in trusted_for_meta if h.work.strip()), "")
+    best_char = next((h.character for h in trusted_for_meta if h.character.strip()), "")
+    if not best_work or not best_char:
+        for h in sorted_hits:
+            if h.engine == "AnimeTrace":
+                if not best_work and h.work.strip():
+                    best_work = h.work.strip()
+                if not best_char and h.character.strip():
+                    best_char = h.character.strip()
+    best_title = next((h.title for h in trusted_for_meta if h.title.strip()), "")
+    best_url = next((h.source_url or h.post_url for h in trusted_for_meta if (h.source_url or h.post_url).strip()), "")
+    best_sim = (
+        top.similarity
+        if top.similarity is not None
+        else max((h.similarity for h in trusted_for_meta if h.similarity is not None), default=None)
+    )
 
     # Check multi-engine consensus on canonical artwork key
     key_engines: dict[str, set[str]] = {}
@@ -163,21 +205,28 @@ def score_image(
 
     is_matched = False
     reason = ""
+    matched_hit: EngineHit | None = None
     for h in sorted_hits:
         sim = h.similarity or 0.0
         if h.engine == "SauceNAO" and sim >= 80.0:
-            is_matched, reason = True, f"SauceNAO 高相似度命中 ({sim}%)"
+            is_matched, reason, matched_hit = True, f"SauceNAO 高相似度命中 ({sim}%)", h
             break
         if h.engine == "Trace.moe" and sim >= 90.0:
-            is_matched, reason = True, f"Trace.moe 番剧命中 ({sim}%)"
+            is_matched, reason, matched_hit = True, f"Trace.moe 番剧命中 ({sim}%)", h
             break
-        if h.engine in ("Iqdb", "Soutubot") and sim >= 85.0:
-            is_matched, reason = True, f"{h.engine} 高相似度命中 ({sim}%)"
+        if h.engine == "Iqdb" and sim >= 85.0:
+            is_matched, reason, matched_hit = True, f"Iqdb 高相似度命中 ({sim}%)", h
+            break
+        if h.engine == "Soutubot" and sim >= 88.0:
+            is_matched, reason, matched_hit = True, f"Soutubot 高相似度命中 ({sim}%)", h
             break
         if h.engine == "Ascii2d" and (
-            "pixiv.net/artworks/" in h.source_url or "x.com/" in h.source_url or "twitter.com/" in h.source_url
+            "pixiv.net/artworks/" in h.source_url
+            or "pixiv.net/member_illust" in h.source_url
+            or "x.com/" in h.source_url
+            or "twitter.com/" in h.source_url
         ):
-            is_matched, reason = True, f"Ascii2d 命中原帖 ({h.source_url})"
+            is_matched, reason, matched_hit = True, f"Ascii2d 命中原帖 ({h.source_url})", h
             break
         if h.extra.get("thumb_verified") is True and (
             (h.similarity is not None and h.similarity >= 65.0)
@@ -185,6 +234,7 @@ def score_image(
         ):
             dist = h.extra.get("thumb_dhash_dist")
             is_matched = True
+            matched_hit = h
             reason = f"{h.engine} 命中 + 缩略图视觉复核通过 (dHash dist={dist})"
             break
 
@@ -193,16 +243,17 @@ def score_image(
         reason = "多引擎交叉印证指向同一出处"
 
     if is_matched:
+        chosen = matched_hit or top
         return ScoredImageResult(
             tier="MATCHED",
             reason=reason,
-            best_engine=top.engine,
-            best_similarity=best_sim,
-            best_artist=best_artist,
-            best_work=best_work,
-            best_character=best_char,
-            best_title=best_title,
-            best_source_url=best_url,
+            best_engine=chosen.engine,
+            best_similarity=chosen.similarity if chosen.similarity is not None else best_sim,
+            best_artist=chosen.artist.strip() or best_artist,
+            best_work=chosen.work.strip() or best_work,
+            best_character=chosen.character.strip() or best_char,
+            best_title=chosen.title.strip() or best_title,
+            best_source_url=(chosen.source_url or chosen.post_url).strip() or best_url,
             tags=tags,
         )
 

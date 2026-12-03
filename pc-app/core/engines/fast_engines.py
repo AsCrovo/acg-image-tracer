@@ -612,28 +612,27 @@ async def search_tracemoe(
     return hits
 
 
-async def search_ascii2d(
-    image_bytes: bytes,
-    proxy_url: str = "",
-    limit: int = 5,
-) -> list[EngineHit]:
-    async with _make_client(proxy_url, timeout=20.0) as client:
-        resp = await client.post(
-            "https://ascii2d.net/search/file",
-            files={"file": ("query.jpg", image_bytes, "image/jpeg")},
-        )
-    if resp.status_code in (403, 429, 503):
-        raise EngineRateLimitedError(f"Ascii2d 返回 HTTP {resp.status_code} (可能触发验证)")
-    if resp.status_code >= 400:
-        raise RuntimeError(f"Ascii2d HTTP {resp.status_code}")
+def _is_cloudflare_challenge(resp: httpx.Response) -> bool:
+    cf_mitigated = str(resp.headers.get("cf-mitigated") or "").lower()
+    if cf_mitigated == "challenge":
+        return True
+    head = (resp.text or "")[:1200]
+    return "<title>Just a moment...</title>" in head or "Enable JavaScript and cookies to continue" in head
 
-    soup = BeautifulSoup(resp.text, "html.parser")
+
+def _parse_ascii2d_html(
+    html: str,
+    page_url: str,
+    limit: int = 5,
+    mode: str = "color",
+) -> list[EngineHit]:
+    soup = BeautifulSoup(html, "html.parser")
     hits: list[EngineHit] = []
     for box in soup.select("div.item-box"):
         detail = box.select_one("div.detail-box")
         if detail is None:
             continue
-        links = detail.select("a[href^='http']")
+        links = detail.select("h6 a[href^='http']") or detail.select("a[href^='http']")
         if not links:
             continue
         title = links[0].get_text(" ", strip=True)
@@ -650,13 +649,62 @@ async def search_ascii2d(
                 title=title,
                 artist=artist,
                 source_url=source_url,
-                post_url=str(resp.url),
+                post_url=page_url,
                 preview_url=thumb,
+                extra={"ascii2d_mode": mode},
             )
         )
         if len(hits) >= limit:
             break
     return hits
+
+
+async def search_ascii2d(
+    image_bytes: bytes,
+    proxy_url: str = "",
+    limit: int = 5,
+) -> list[EngineHit]:
+    async with _make_client(proxy_url, timeout=22.0) as client:
+        resp = await client.post(
+            "https://ascii2d.net/search/file",
+            files={"file": ("query.jpg", image_bytes, "image/jpeg")},
+        )
+        if _is_cloudflare_challenge(resp) or resp.status_code in (403, 503):
+            raise EngineRateLimitedError(
+                "Ascii2d 触发 Cloudflare 人机验证，无法自动直连（可点右侧「🌐 Ascii2d 网页」在浏览器中手动查图）",
+                is_daily_limit=True,
+            )
+        if resp.status_code == 429:
+            raise EngineRateLimitedError("Ascii2d 返回 HTTP 429 频次限制", is_daily_limit=False, retry_after_sec=20.0)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Ascii2d HTTP {resp.status_code}")
+
+        color_url = str(resp.url)
+        color_hits = _parse_ascii2d_html(resp.text, color_url, limit=limit, mode="color")
+        merged: list[EngineHit] = []
+        seen_urls: set[str] = set()
+        for hit in color_hits:
+            key = hit.source_url or hit.title
+            if key and key not in seen_urls:
+                seen_urls.add(key)
+                merged.append(hit)
+
+        # Also query Ascii2d's bovw (feature matching) endpoint for cropped/recolored illustrations
+        if "/color/" in color_url and len(merged) < limit:
+            bovw_url = color_url.replace("/color/", "/bovw/")
+            try:
+                bovw_resp = await client.get(bovw_url)
+                if bovw_resp.status_code == 200 and not _is_cloudflare_challenge(bovw_resp):
+                    for hit in _parse_ascii2d_html(bovw_resp.text, str(bovw_resp.url), limit=limit, mode="bovw"):
+                        key = hit.source_url or hit.title
+                        if key and key not in seen_urls:
+                            seen_urls.add(key)
+                            merged.append(hit)
+                            if len(merged) >= limit:
+                                break
+            except Exception as exc:
+                logger.debug("Ascii2d bovw lookup skipped: %s", exc)
+    return merged[:limit]
 
 
 async def search_iqdb(
@@ -755,6 +803,94 @@ async def search_animetrace(
     return hits
 
 
+def _extract_named_tokens(raw_list: Any) -> str:
+    if not isinstance(raw_list, list):
+        return ""
+    names: list[str] = []
+    for entry in raw_list:
+        if isinstance(entry, dict):
+            name = str(entry.get("name") or entry.get("japanese_name") or entry.get("romanized") or "").strip()
+        else:
+            name = str(entry or "").strip()
+        if name and name not in names:
+            names.append(name)
+    return ", ".join(names)
+
+
+def _parse_soutubot_payload(payload: dict[str, Any], limit: int = 4) -> list[EngineHit]:
+    """Parse both Soutubot v4 (`results` + `path_segments`) and legacy flat schemas."""
+    if not isinstance(payload, dict):
+        return []
+    raw_items = payload.get("results") or payload.get("data") or []
+    if not isinstance(raw_items, list):
+        return []
+
+    hits: list[EngineHit] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        segments = item.get("path_segments")
+        if isinstance(segments, list) and segments:
+            seg = next((s for s in segments if isinstance(s, dict)), {})
+            meta = seg.get("metadata") if isinstance(seg.get("metadata"), dict) else {}
+            title_obj = meta.get("title")
+            if isinstance(title_obj, dict):
+                title = str(
+                    title_obj.get("japanese_or_alias")
+                    or title_obj.get("primary")
+                    or title_obj.get("romanized")
+                    or ""
+                ).strip()
+            else:
+                title = str(title_obj or "").strip()
+            if not title and item.get("raw_path"):
+                title = Path(str(item["raw_path"])).parent.name
+
+            src_obj = meta.get("source") if isinstance(meta.get("source"), dict) else {}
+            url = str(src_obj.get("url") or seg.get("page_url") or "").strip()
+            page_url = str(seg.get("page_url") or url).strip()
+            artist = _extract_named_tokens(meta.get("creators"))
+            work = _extract_named_tokens(meta.get("works"))
+            character = _extract_named_tokens(meta.get("characters"))
+            score_val = item.get("score") if item.get("score") is not None else item.get("similarity")
+            sim = round(float(score_val), 1) if score_val is not None else None
+            thumb = str(item.get("previewImageUrl") or item.get("thumb") or "").strip()
+            if not url and not title:
+                continue
+            hits.append(
+                EngineHit(
+                    engine="Soutubot",
+                    title=title or url,
+                    artist=artist,
+                    work=work,
+                    character=character,
+                    similarity=sim,
+                    source_url=url,
+                    post_url=page_url,
+                    preview_url=thumb,
+                )
+            )
+        else:
+            title = str(item.get("title") or item.get("name") or "").strip()
+            url = str(item.get("source") or item.get("url") or "").strip()
+            if not url and not title:
+                continue
+            sim_raw = item.get("similarity")
+            hits.append(
+                EngineHit(
+                    engine="Soutubot",
+                    title=title or url,
+                    similarity=round(float(sim_raw), 1) if sim_raw is not None else None,
+                    source_url=url,
+                    post_url=url,
+                    preview_url=str(item.get("previewImageUrl") or item.get("thumb") or "").strip(),
+                )
+            )
+        if len(hits) >= limit:
+            break
+    return hits
+
+
 async def search_soutubot(
     image_bytes: bytes,
     proxy_url: str = "",
@@ -772,25 +908,7 @@ async def search_soutubot(
         if resp.status_code != 200:
             return []
         payload = resp.json()
-        raw_items = payload.get("data") or payload.get("results") or []
-        hits: list[EngineHit] = []
-        for item in raw_items[:limit]:
-            if not isinstance(item, dict):
-                continue
-            title = str(item.get("title") or item.get("name") or "")
-            url = str(item.get("source") or item.get("url") or "")
-            sim = item.get("similarity")
-            hits.append(
-                EngineHit(
-                    engine="Soutubot",
-                    title=title or "Soutubot Match",
-                    similarity=float(sim) if sim is not None else None,
-                    source_url=url,
-                    post_url=url,
-                    preview_url=str(item.get("previewImageUrl") or item.get("thumb") or ""),
-                )
-            )
-        return hits
+        return _parse_soutubot_payload(payload, limit=limit)
     except Exception as exc:
         logger.debug("Soutubot API skipped: %s", exc)
         return []
