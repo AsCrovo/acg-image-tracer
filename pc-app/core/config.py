@@ -88,7 +88,7 @@ class PcTracerConfig:
     )
     enable_browser_fallback: bool = True
     enabled_browser_engines: list[str] = field(
-        default_factory=lambda: ["google_lens", "yandex"]
+        default_factory=lambda: ["google_lens", "yandex", "ascii2d"]
     )
     browser_headless: bool = True
     max_concurrency: int = 3

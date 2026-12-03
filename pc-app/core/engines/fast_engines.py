@@ -154,6 +154,7 @@ def create_default_rate_limiters() -> dict[str, TokenBucketRateLimiter]:
         "baidu": TokenBucketRateLimiter(min_interval_sec=2.0),
         "google_lens": TokenBucketRateLimiter(min_interval_sec=2.5),
         "yandex": TokenBucketRateLimiter(min_interval_sec=3.0),
+        "browser_ascii2d": TokenBucketRateLimiter(min_interval_sec=6.0),
     }
 
 
@@ -680,7 +681,8 @@ async def search_ascii2d(
             raise RuntimeError(f"Ascii2d HTTP {resp.status_code}")
 
         color_url = str(resp.url)
-        color_hits = _parse_ascii2d_html(resp.text, color_url, limit=limit, mode="color")
+        color_limit = max(2, limit // 2) if "/color/" in color_url else limit
+        color_hits = _parse_ascii2d_html(resp.text, color_url, limit=color_limit, mode="color")
         merged: list[EngineHit] = []
         seen_urls: set[str] = set()
         for hit in color_hits:
@@ -689,8 +691,8 @@ async def search_ascii2d(
                 seen_urls.add(key)
                 merged.append(hit)
 
-        # Also query Ascii2d's bovw (feature matching) endpoint for cropped/recolored illustrations
-        if "/color/" in color_url and len(merged) < limit:
+        # Always query Ascii2d's bovw (feature matching) endpoint when color URL is available
+        if "/color/" in color_url:
             bovw_url = color_url.replace("/color/", "/bovw/")
             try:
                 bovw_resp = await client.get(bovw_url)

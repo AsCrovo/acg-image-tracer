@@ -18,6 +18,7 @@ from PIL.PngImagePlugin import PngInfo
 from core.batch_engine import BatchProgress, BatchSearchRunner
 from core.bundle import generate_handoff_bundle
 from core.config import PcTracerConfig, parse_api_keys, resolve_runtime_paths
+from core.engines.browser_engines import PlaywrightFallbackSearcher, is_human_challenge_html
 from core.engines.fast_engines import (
     EngineHit,
     EngineRateLimitedError,
@@ -947,6 +948,13 @@ def test_gui_live_refresh_sorting_and_horizontal_scroll(tmp_path):
     win._on_table_header_clicked(1)
     assert [win.table.item(r, 1).text() for r in range(3)] == ["MATCHED", "AMBIGUOUS", "UNMATCHED"]
     assert hasattr(win, "btn_open_ascii2d")
+    assert hasattr(win, "btn_rerun_unresolved")
+    assert "ascii2d" in win.browser_engine_checks
+    assert win.human_verify_banner.isHidden()
+    win._on_human_verify_requested("Ascii2d", "请在浏览器完成验证")
+    assert not win.human_verify_banner.isHidden()
+    assert not win.btn_verify_continue.isHidden()
+    assert not win.btn_verify_skip.isHidden()
 
     win.close()
     app.processEvents()
@@ -1121,3 +1129,151 @@ def test_verifier_round_robin_across_engines():
     assert "SauceNAO" in selected_engines
     assert "Iqdb" in selected_engines
     assert "Trace.moe" in selected_engines
+
+
+def test_browser_ascii2d_human_verify_gate_and_bovw():
+    assert is_human_challenge_html("Just a moment...", "<html></html>") is True
+    assert is_human_challenge_html("Ascii2d", '<div class="cf-turnstile"></div>') is True
+    assert is_human_challenge_html("Ascii2d", '<script src="https://challenges.cloudflare.com/v0"></script>') is True
+    assert is_human_challenge_html("二次元画像詳細検索", '<div class="item-box"></div>') is False
+
+    class FakePage:
+        def __init__(self, states):
+            self._states = list(states)
+            self._idx = 0
+            self.brought_to_front = 0
+            self.waits = 0
+
+        async def title(self):
+            return self._states[self._idx][0]
+
+        async def content(self):
+            return self._states[self._idx][1]
+
+        async def bring_to_front(self):
+            self.brought_to_front += 1
+
+        async def wait_for_load_state(self, state, timeout=10000):
+            self.waits += 1
+            if self._idx + 1 < len(self._states):
+                self._idx += 1
+
+    # Case 1: User completes human verification in visible window -> continues cleanly
+    prompts = []
+
+    async def fake_verify_ok(site_name: str, message: str) -> bool:
+        prompts.append((site_name, message))
+        return True
+
+    searcher_ok = PlaywrightFallbackSearcher(headless=False, on_human_verify=fake_verify_ok)
+    page_ok = FakePage(
+        [
+            ("Just a moment...", '<form id="challenge-form"></form>'),
+            ("二次元画像詳細検索", '<div class="item-box"></div>'),
+        ]
+    )
+    asyncio.run(searcher_ok._ensure_human_verified(page_ok, "Ascii2d"))
+    assert page_ok.brought_to_front == 1
+    assert len(prompts) == 1 and prompts[0][0] == "Ascii2d"
+
+    # Case 2: User clicks Skip -> raises EngineRateLimitedError cleanly without blocking
+    async def fake_verify_skip(site_name: str, message: str) -> bool:
+        return False
+
+    searcher_skip = PlaywrightFallbackSearcher(headless=False, on_human_verify=fake_verify_skip)
+    page_skip = FakePage([("Just a moment...", "<title>Just a moment...</title>")])
+    try:
+        asyncio.run(searcher_skip._ensure_human_verified(page_skip, "Ascii2d"))
+        raise AssertionError("Expected EngineRateLimitedError when user skips verification")
+    except EngineRateLimitedError as exc:
+        assert "跳过" in str(exc)
+
+
+def test_rerun_unresolved_only_preserves_matched_and_resets_ambiguous(tmp_path):
+    in_dir = tmp_path / "rerun_in"
+    out_dir = tmp_path / "rerun_out"
+    in_dir.mkdir(parents=True)
+    p_locked = _make_png(in_dir / "001_locked.png", size=(160, 160))
+    p_ambig = in_dir / "002_ambig.png"
+    _make_gradient_image((160, 160), reverse=True).save(p_ambig, format="PNG")
+
+    summary = scan_folders([in_dir])
+    cfg = PcTracerConfig(
+        db_path=str(tmp_path / "rerun.db"),
+        enabled_fast_engines=["iqdb"],
+        enable_browser_fallback=False,
+        enable_thumbnail_dhash_verify=False,
+    )
+    store = PcTracerStore(cfg.db_path)
+    run_id = "run_test_rerun"
+    store.create_or_resume_run(run_id, str(in_dir), str(out_dir), summary.items)
+
+    locked_scored = {
+        "tier": "MATCHED",
+        "reason": "SauceNAO 高相似度命中 (96%)",
+        "best_engine": "SauceNAO",
+        "best_similarity": 96.0,
+        "best_artist": "locked_artist",
+        "best_work": "LockedWork",
+        "best_character": "",
+        "best_title": "",
+        "best_source_url": "https://www.pixiv.net/artworks/100001",
+        "tags": [],
+    }
+    ambig_scored = {
+        "tier": "AMBIGUOUS",
+        "reason": "旧低置信结果",
+        "best_engine": "Trace.moe",
+        "best_similarity": 70.0,
+        "best_artist": "",
+        "best_work": "",
+        "best_character": "",
+        "best_title": "",
+        "best_source_url": "",
+        "tags": [],
+    }
+    p_locked_res = str(p_locked.resolve())
+    p_ambig_res = str(p_ambig.resolve())
+    store.save_item_result(run_id, p_locked_res, "done", [], locked_scored)
+    store.save_cache(
+        next(x.sha256 for x in summary.items if x.file_path == p_locked_res),
+        0,
+        [],
+        locked_scored,
+    )
+    store.save_item_result(run_id, p_ambig_res, "done", [], ambig_scored)
+    store.save_cache(
+        next(x.sha256 for x in summary.items if x.file_path == p_ambig_res),
+        0,
+        [],
+        ambig_scored,
+    )
+
+    calls = 0
+
+    async def fake_iqdb(image_bytes, proxy_url="", limit=5):
+        nonlocal calls
+        calls += 1
+        return [
+            EngineHit(
+                engine="Iqdb",
+                similarity=93.0,
+                source_url="https://danbooru.donmai.us/posts/777777",
+            )
+        ]
+
+    runner = BatchSearchRunner(cfg, store)
+    try:
+        with patch("core.batch_engine.search_iqdb", side_effect=fake_iqdb):
+            _, items = asyncio.run(
+                runner.run([], out_dir, resume_run_id=run_id, rerun_unresolved_only=True)
+            )
+        assert calls == 1
+        by_path = {it.file_path: it for it in items}
+        assert by_path[p_locked_res].scored["tier"] == "MATCHED"
+        assert by_path[p_locked_res].scored["best_artist"] == "locked_artist"
+        assert by_path[p_ambig_res].scored["tier"] == "MATCHED"
+        assert by_path[p_ambig_res].scored["best_engine"] == "Iqdb"
+        assert by_path[p_ambig_res].scored["best_source_url"] == "https://danbooru.donmai.us/posts/777777"
+    finally:
+        store.close()

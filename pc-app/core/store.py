@@ -316,3 +316,59 @@ class PcTracerStore:
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def reset_items_for_rerun(self, run_id: str, file_paths: list[str]) -> int:
+        """Reset specified batch items (and matching duplicates/cache entries) to pending for fresh rerun."""
+        unique_paths = [p for p in dict.fromkeys(file_paths) if p]
+        if not unique_paths:
+            return 0
+        now = int(time.time())
+        with self._lock:
+            shas: list[str] = []
+            for idx in range(0, len(unique_paths), 400):
+                chunk = unique_paths[idx : idx + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"SELECT DISTINCT sha256 FROM batch_items WHERE run_id = ? AND file_path IN ({placeholders})",
+                    (run_id, *chunk),
+                ).fetchall()
+                shas.extend(str(r["sha256"]) for r in rows if r["sha256"])
+            unique_shas = list(dict.fromkeys(shas))
+
+            reset_count = 0
+            for idx in range(0, len(unique_paths), 400):
+                chunk = unique_paths[idx : idx + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"""
+                    UPDATE batch_items
+                    SET status = 'pending', engine_hits_json = '[]', scored_json = '{{}}', updated_at = ?
+                    WHERE run_id = ? AND file_path IN ({placeholders})
+                    """,
+                    (now, run_id, *chunk),
+                )
+                reset_count += max(0, cur.rowcount or 0)
+
+            for idx in range(0, len(unique_shas), 400):
+                chunk = unique_shas[idx : idx + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                cur_dup = self._conn.execute(
+                    f"""
+                    UPDATE batch_items
+                    SET status = 'pending', engine_hits_json = '[]', scored_json = '{{}}', updated_at = ?
+                    WHERE run_id = ? AND duplicate_of IN ({placeholders}) AND status != 'pending'
+                    """,
+                    (now, run_id, *chunk),
+                )
+                reset_count += max(0, cur_dup.rowcount or 0)
+                self._conn.execute(
+                    f"DELETE FROM image_cache WHERE sha256 IN ({placeholders})",
+                    tuple(chunk),
+                )
+
+            self._conn.execute(
+                "UPDATE batch_runs SET status = 'running', updated_at = ? WHERE run_id = ?",
+                (now, run_id),
+            )
+            self._conn.commit()
+        return reset_count

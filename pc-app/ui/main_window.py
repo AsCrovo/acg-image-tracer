@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -230,6 +231,16 @@ QLabel#quotaAlertLabel {
     color: #FFD7B5;
     font-weight: 600;
 }
+QFrame#humanVerifyBanner {
+    background-color: #1D2542;
+    border: 1px solid #6C7BFF;
+    border-radius: 10px;
+    padding: 4px;
+}
+QLabel#humanVerifyLabel {
+    color: #DCE3FF;
+    font-weight: 600;
+}
 QScrollBar:horizontal {
     height: 12px;
     background: #141822;
@@ -300,19 +311,36 @@ class _ContrastCheckBox(QCheckBox):
 
 class BatchWorkerThread(QThread):
     progress_signal = Signal(object)
+    human_verify_signal = Signal(str, str)
     finished_signal = Signal(str, list, object)
     error_signal = Signal(str)
 
-    def __init__(self, config: PcTracerConfig, inputs: list[Path], output_dir: Path) -> None:
+    def __init__(
+        self,
+        config: PcTracerConfig,
+        inputs: list[Path],
+        output_dir: Path,
+        resume_run_id: str | None = None,
+        rerun_unresolved_only: bool = False,
+    ) -> None:
         super().__init__()
         self.config = config
         self.inputs = inputs
         self.output_dir = output_dir
+        self.resume_run_id = resume_run_id
+        self.rerun_unresolved_only = rerun_unresolved_only
         self._runner: BatchSearchRunner | None = None
+        self._verify_event = threading.Event()
+        self._verify_continue = False
+
+    def resolve_human_verify(self, should_continue: bool) -> None:
+        self._verify_continue = bool(should_continue)
+        self._verify_event.set()
 
     def request_pause(self) -> None:
         if self._runner is not None:
             self._runner.request_pause()
+        self.resolve_human_verify(False)
 
     def set_saucenao_paused(self, paused: bool) -> None:
         if self._runner is not None:
@@ -321,12 +349,23 @@ class BatchWorkerThread(QThread):
     def run(self) -> None:
         store = PcTracerStore(self.config.db_path)
         self._runner = BatchSearchRunner(self.config, store)
+
+        async def _await_human_verify(site_name: str, message: str) -> bool:
+            self._verify_continue = False
+            self._verify_event.clear()
+            self.human_verify_signal.emit(site_name, message)
+            await asyncio.to_thread(self._verify_event.wait)
+            return self._verify_continue
+
         try:
             run_id, items = asyncio.run(
                 self._runner.run(
                     self.inputs,
                     self.output_dir,
                     on_progress=lambda p: self.progress_signal.emit(p),
+                    resume_run_id=self.resume_run_id,
+                    on_human_verify=_await_human_verify,
+                    rerun_unresolved_only=self.rerun_unresolved_only,
                 )
             )
             bundle = generate_handoff_bundle(run_id, items, self.output_dir)
@@ -470,6 +509,8 @@ class AcgTracerPcWindow(QMainWindow):
             self._refresh_orca_environment()
 
     def closeEvent(self, event) -> None:
+        if self._batch_worker is not None and self._batch_worker.isRunning():
+            self._batch_worker.request_pause()
         for w in (self._batch_worker, self._orca_refresh_worker, self._orca_dispatch_worker, self._hd_worker):
             if w is not None and w.isRunning():
                 w.wait(2000)
@@ -566,6 +607,26 @@ class AcgTracerPcWindow(QMainWindow):
         self.quota_alert_banner.hide()
         main_layout.addWidget(self.quota_alert_banner)
 
+        # Interactive human-verification prompt banner (hidden until Ascii2d challenge appears)
+        self.human_verify_banner = QFrame()
+        self.human_verify_banner.setObjectName("humanVerifyBanner")
+        hv_layout = QHBoxLayout(self.human_verify_banner)
+        hv_layout.setContentsMargins(12, 8, 12, 8)
+        hv_layout.setSpacing(10)
+        self.human_verify_label = QLabel("")
+        self.human_verify_label.setObjectName("humanVerifyLabel")
+        self.human_verify_label.setWordWrap(True)
+        self.btn_verify_continue = QPushButton("✅ 我已完成验证，继续")
+        self.btn_verify_continue.setObjectName("primaryBtn")
+        self.btn_verify_continue.clicked.connect(self._on_verify_continue)
+        self.btn_verify_skip = QPushButton("⏭ 跳过 Ascii2d")
+        self.btn_verify_skip.clicked.connect(self._on_verify_skip)
+        hv_layout.addWidget(self.human_verify_label, 1)
+        hv_layout.addWidget(self.btn_verify_continue)
+        hv_layout.addWidget(self.btn_verify_skip)
+        self.human_verify_banner.hide()
+        main_layout.addWidget(self.human_verify_banner)
+
         # 2. Main Tabs
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_results_tab(), "1. 批量结果与单图审阅")
@@ -643,6 +704,11 @@ class AcgTracerPcWindow(QMainWindow):
         self.btn_toggle_saucenao.setToolTip("当 SauceNAO 频次受限或较慢时，可手动在本批中暂停/恢复 SauceNAO，不影响其他引擎")
         self.btn_toggle_saucenao.clicked.connect(self._toggle_saucenao_pause)
         sort_row.addWidget(self.btn_toggle_saucenao)
+
+        self.btn_rerun_unresolved = QPushButton("🔄 重跑疑似/未找到")
+        self.btn_rerun_unresolved.setToolTip("保留已确定条目缓存，仅清空并重跑 AMBIGUOUS / UNMATCHED 项（含启用 Ascii2d 浏览器补搜）")
+        self.btn_rerun_unresolved.clicked.connect(self._rerun_unresolved_batch)
+        sort_row.addWidget(self.btn_rerun_unresolved)
 
         sort_row.addStretch(1)
         self.table_count_label = QLabel("当前显示: 0 / 0 项")
@@ -920,7 +986,11 @@ class AcgTracerPcWindow(QMainWindow):
         self.chk_browser_fallback = _ContrastCheckBox("启用 Playwright 浏览器补搜")
         self.chk_browser_fallback.setChecked(self.config.enable_browser_fallback)
         self.browser_engine_checks: dict[str, QCheckBox] = {}
-        for eid, label in [("google_lens", "Google Lens"), ("yandex", "Yandex Images")]:
+        for eid, label in [
+            ("google_lens", "Google Lens"),
+            ("yandex", "Yandex Images"),
+            ("ascii2d", "Ascii2d (可见窗口·遇验证等手动点击)"),
+        ]:
             cb = _ContrastCheckBox(label)
             cb.setChecked(eid in self.config.enabled_browser_engines)
             self.browser_engine_checks[eid] = cb
@@ -1073,6 +1143,61 @@ class AcgTracerPcWindow(QMainWindow):
         elif not self._saucenao_exhausted_in_run:
             self.quota_alert_banner.hide()
 
+    def _on_human_verify_requested(self, site_name: str, message: str) -> None:
+        self.human_verify_label.setText(f"🔐 {message}")
+        self.human_verify_banner.show()
+        self.stats_label.setText(f"等待人工验证 [{site_name}]：请在弹出的浏览器窗口中点击验证后点下方「继续」")
+        QApplication.beep()
+        QApplication.alert(self)
+
+    def _on_verify_continue(self) -> None:
+        self.human_verify_banner.hide()
+        if self._batch_worker is not None:
+            self._batch_worker.resolve_human_verify(True)
+
+    def _on_verify_skip(self) -> None:
+        self.human_verify_banner.hide()
+        if self._batch_worker is not None:
+            self._batch_worker.resolve_human_verify(False)
+
+    def _launch_batch_worker(
+        self,
+        *,
+        out_dir: Path,
+        resume_run_id: str | None = None,
+        rerun_unresolved_only: bool = False,
+        initial_status: str = "正在扫描文件夹与计算感知哈希...",
+    ) -> None:
+        self._saucenao_exhausted_in_run = False
+        self._saucenao_manual_paused = False
+        self._alert_dismissed_state = ""
+        self._items_by_path.clear()
+        self.current_items = []
+        self.current_bundle = None
+        self._reload_table()
+        self._sync_saucenao_toggle_buttons()
+        self.quota_alert_banner.hide()
+        self.human_verify_banner.hide()
+
+        self.btn_start.setEnabled(False)
+        self.btn_rerun_unresolved.setEnabled(False)
+        self.btn_pause.setEnabled(True)
+        self.progress_bar.setValue(0)
+        self.stats_label.setText(initial_status)
+
+        self._batch_worker = BatchWorkerThread(
+            self.config,
+            list(self.input_paths),
+            out_dir,
+            resume_run_id=resume_run_id,
+            rerun_unresolved_only=rerun_unresolved_only,
+        )
+        self._batch_worker.progress_signal.connect(self._on_batch_progress)
+        self._batch_worker.human_verify_signal.connect(self._on_human_verify_requested)
+        self._batch_worker.finished_signal.connect(self._on_batch_finished)
+        self._batch_worker.error_signal.connect(self._on_batch_error)
+        self._batch_worker.start()
+
     def _start_batch(self) -> None:
         if not self.input_paths and self.input_edit.text().strip():
             self.input_paths = [Path(x.strip()) for x in self.input_edit.text().split(";") if x.strip()]
@@ -1081,28 +1206,40 @@ class AcgTracerPcWindow(QMainWindow):
             return
 
         self._sync_settings_to_config(include_orca=False)
-        self._saucenao_exhausted_in_run = False
-        self._saucenao_manual_paused = False
-        self._alert_dismissed_state = ""
-        self._items_by_path.clear()
-        self.current_items = []
         self.current_run_id = ""
-        self.current_bundle = None
-        self._reload_table()
-        self._sync_saucenao_toggle_buttons()
-        self.quota_alert_banner.hide()
+        self._launch_batch_worker(out_dir=self._resolved_output_dir())
 
-        out_dir = self._resolved_output_dir()
-        self.btn_start.setEnabled(False)
-        self.btn_pause.setEnabled(True)
-        self.progress_bar.setValue(0)
-        self.stats_label.setText("正在扫描文件夹与计算感知哈希...")
+    def _rerun_unresolved_batch(self) -> None:
+        if self._batch_worker is not None and self._batch_worker.isRunning():
+            return
+        if not self.input_paths and self.input_edit.text().strip():
+            self.input_paths = [Path(x.strip()) for x in self.input_edit.text().split(";") if x.strip()]
+        target_run_id = self.current_run_id.strip()
+        if not target_run_id and not self.input_paths:
+            store = PcTracerStore(self.config.db_path)
+            try:
+                recent = store.list_recent_runs(limit=1)
+            finally:
+                store.close()
+            if recent:
+                target_run_id = str(recent[0].get("run_id") or "")
+                in_sum = str(recent[0].get("input_summary") or "").strip()
+                out_str = str(recent[0].get("output_dir") or "").strip()
+                if in_sum and not self.input_edit.text().strip():
+                    self.input_edit.setText(in_sum)
+                if out_str and not self.output_edit.text().strip():
+                    self.output_edit.setText(out_str)
+        if not target_run_id and not self.input_paths:
+            QMessageBox.warning(self, "暂无可重跑批次", "请先拖入文件夹或先执行一次批量溯源。")
+            return
 
-        self._batch_worker = BatchWorkerThread(self.config, self.input_paths, out_dir)
-        self._batch_worker.progress_signal.connect(self._on_batch_progress)
-        self._batch_worker.finished_signal.connect(self._on_batch_finished)
-        self._batch_worker.error_signal.connect(self._on_batch_error)
-        self._batch_worker.start()
+        self._sync_settings_to_config(include_orca=False)
+        self._launch_batch_worker(
+            out_dir=self._resolved_output_dir(),
+            resume_run_id=target_run_id or None,
+            rerun_unresolved_only=True,
+            initial_status="正在准备仅重跑疑似/未找到条目...",
+        )
 
     def _pause_batch(self) -> None:
         if self._batch_worker is not None:
@@ -1163,7 +1300,9 @@ class AcgTracerPcWindow(QMainWindow):
         self.current_items = items
         self._items_by_path = {it.file_path: it for it in items}
         self.current_bundle = bundle
+        self.human_verify_banner.hide()
         self.btn_start.setEnabled(True)
+        self.btn_rerun_unresolved.setEnabled(True)
         self.btn_pause.setEnabled(False)
         self._reload_table()
         self._on_preset_changed()
@@ -1175,7 +1314,9 @@ class AcgTracerPcWindow(QMainWindow):
     def _on_batch_error(self, err: str) -> None:
         if self._live_refresh_timer.isActive():
             self._live_refresh_timer.stop()
+        self.human_verify_banner.hide()
         self.btn_start.setEnabled(True)
+        self.btn_rerun_unresolved.setEnabled(True)
         self.btn_pause.setEnabled(False)
         QMessageBox.critical(self, "批量处理失败", err)
 

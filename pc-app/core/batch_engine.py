@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import PcTracerConfig
-from .engines.browser_engines import PlaywrightFallbackSearcher
+from .engines.browser_engines import HumanVerifyCallback, PlaywrightFallbackSearcher
 from .engines.fast_engines import (
     EngineHit,
     EngineRateLimitedError,
@@ -97,6 +97,8 @@ class BatchSearchRunner:
         output_dir: Path,
         on_progress: ProgressCallback | None = None,
         resume_run_id: str | None = None,
+        on_human_verify: HumanVerifyCallback | None = None,
+        rerun_unresolved_only: bool = False,
     ) -> tuple[str, list[StoredBatchItem]]:
         self._pause_requested = False
         self._cancel_requested = False
@@ -171,11 +173,29 @@ class BatchSearchRunner:
                 )
             )
 
-        summary: ScanSummary = await asyncio.to_thread(scan_folders, inputs)
-        input_label = ", ".join(str(p) for p in inputs)
-        self.store.create_or_resume_run(run_id, input_label, str(output_dir), summary.items)
+        if inputs:
+            summary: ScanSummary = await asyncio.to_thread(scan_folders, inputs)
+            input_label = ", ".join(str(p) for p in inputs)
+            self.store.create_or_resume_run(run_id, input_label, str(output_dir), summary.items)
+            scan_notice = f"共 {len(summary.items)} 张图（去重后 {summary.unique_count} 组，本地AI元数据 {summary.ai_local_count} 张）"
+        else:
+            if not resume_run_id:
+                raise ValueError("必须提供输入路径或历史 run_id")
+            scan_notice = "已加载历史批次记录"
 
         items = self.store.list_run_items(run_id)
+        if rerun_unresolved_only:
+            unresolved_paths = [
+                it.file_path
+                for it in items
+                if it.duplicate_of is None
+                and (it.status != "done" or (it.scored or {}).get("tier") in ("AMBIGUOUS", "UNMATCHED"))
+            ]
+            if unresolved_paths:
+                self.store.reset_items_for_rerun(run_id, unresolved_paths)
+                items = self.store.list_run_items(run_id)
+            scan_notice = f"仅重跑疑似/未找到 {len(unresolved_paths)} 组（已确定条目保留不动）"
+
         items_by_path: dict[str, StoredBatchItem] = {it.file_path: it for it in items}
         dups_by_sha: dict[str, list[str]] = {}
         for it in items:
@@ -186,7 +206,7 @@ class BatchSearchRunner:
         emit(
             "扫描完成",
             items,
-            notice=f"共 {len(summary.items)} 张图（去重后 {summary.unique_count} 组，本地AI元数据 {summary.ai_local_count} 张）",
+            notice=scan_notice,
             updated_items=already_done or None,
         )
 
@@ -321,11 +341,22 @@ class BatchSearchRunner:
                 and (it.scored or {}).get("tier") in ("UNMATCHED", "AMBIGUOUS")
             ]
             if fallback_targets:
-                emit("浏览器补充搜图中 (Google/Yandex)", items, notice=f"仅补搜未锁定项 {len(fallback_targets)} 张")
+                enabled_br = set(self.config.enabled_browser_engines)
+                use_ascii2d = "ascii2d" in enabled_br
+                effective_headless = False if use_ascii2d else self.config.browser_headless
+                br_names = [
+                    lbl
+                    for key, lbl in [("google_lens", "Google"), ("yandex", "Yandex"), ("ascii2d", "Ascii2d")]
+                    if key in enabled_br
+                ]
+                br_stage = f"浏览器补充搜图中 ({'/'.join(br_names)})" if br_names else "浏览器补充搜图中"
+                emit(br_stage, items, notice=f"仅补搜未锁定项 {len(fallback_targets)} 张")
+                ascii2d_browser_skipped = False
                 try:
                     async with PlaywrightFallbackSearcher(
                         proxy_url=self.config.proxy_url,
-                        headless=self.config.browser_headless,
+                        headless=effective_headless,
+                        on_human_verify=on_human_verify,
                     ) as browser:
                         for it in fallback_targets:
                             if self._pause_requested or self._cancel_requested:
@@ -333,24 +364,40 @@ class BatchSearchRunner:
                             existing_hits = [EngineHit.from_dict(d) for d in it.engine_hits]
                             extra_hits: list[EngineHit] = []
                             p = Path(it.file_path)
-                            if "google_lens" in self.config.enabled_browser_engines:
+                            if "google_lens" in enabled_br:
                                 await self._rate_limiters["google_lens"].acquire()
                                 extra_hits.extend(await browser.search_google_lens(p))
-                            if "yandex" in self.config.enabled_browser_engines:
+                            if "yandex" in enabled_br:
                                 await self._rate_limiters["yandex"].acquire()
                                 extra_hits.extend(await browser.search_yandex(p))
+                            if use_ascii2d and not ascii2d_browser_skipped and not (
+                                self._pause_requested or self._cancel_requested
+                            ):
+                                await self._rate_limiters["browser_ascii2d"].acquire()
+                                try:
+                                    extra_hits.extend(await browser.search_ascii2d(p))
+                                except EngineRateLimitedError as exc:
+                                    ascii2d_browser_skipped = True
+                                    self._engine_notices["browser_ascii2d"] = str(exc)
 
                             if extra_hits:
                                 combined = existing_hits + extra_hits
+                                dhash_int = int(it.dhash_hex, 16) if it.dhash_hex else 0
+                                if self.config.enable_thumbnail_dhash_verify and dhash_int != 0:
+                                    combined = await verify_ambiguous_hits(
+                                        dhash_int,
+                                        combined,
+                                        proxy_url=self.config.proxy_url,
+                                        max_hamming=self.config.thumbnail_max_hamming,
+                                    )
                                 clue = FilenameClue.from_dict(it.filename_clue)
                                 scored = score_image(combined, it.ai_local_note, clue)
                                 hits_dicts = [h.to_dict() for h in combined]
                                 scored_dict = scored.to_dict()
-                                dhash_int = int(it.dhash_hex, 16) if it.dhash_hex else 0
                                 self.store.save_cache(it.sha256, dhash_int, hits_dicts, scored_dict)
                                 newly_updated = _commit_rep_and_dups(it, hits_dicts, scored_dict)
                                 emit(
-                                    "浏览器补充搜图中",
+                                    br_stage,
                                     list(items_by_path.values()),
                                     current=it.file_name,
                                     updated_items=newly_updated,
