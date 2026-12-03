@@ -46,6 +46,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import com.ascrovo.acgtracer.network.OriginalImageDownloader
 import com.ascrovo.acgtracer.util.FilenameClue
 import com.ascrovo.acgtracer.util.PreparedSearchImage
 
@@ -57,6 +58,9 @@ fun FilenameMatchPrimaryView(
     enabledSiteCount: Int,
     onContinueWebSearch: () -> Unit,
     onOpenCrop: () -> Unit,
+    onDownloadOriginal: ((sourceUrl: String, artist: String) -> Unit)? = null,
+    onFavoriteArtist: ((artist: String, platform: String, url: String) -> Unit)? = null,
+    isArtistFavorited: Boolean = false,
 ) {
     val context = LocalContext.current
 
@@ -333,6 +337,71 @@ fun FilenameMatchPrimaryView(
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+        }
+
+        val hdUrl = clue.sourceUrl.ifBlank { clue.postUrl }
+        val supportsHd = hdUrl.isNotBlank() && OriginalImageDownloader.parseHdTargetUrl(hdUrl) != null
+        val canFavArtist = clue.artist.isNotBlank() && onFavoriteArtist != null
+        if ((supportsHd && onDownloadOriginal != null) || canFavArtist) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Min),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (supportsHd && onDownloadOriginal != null) {
+                    FilledTonalButton(
+                        onClick = { onDownloadOriginal(hdUrl, clue.artist) },
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                    ) {
+                        Icon(
+                            imageVector = TracerIcons.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "下载高清原图",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (canFavArtist) {
+                    OutlinedButton(
+                        onClick = {
+                            onFavoriteArtist?.invoke(
+                                clue.artist,
+                                clue.platform,
+                                clue.primaryUrl,
+                            )
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                    ) {
+                        Icon(
+                            imageVector = if (isArtistFavorited) TracerIcons.Star else TracerIcons.StarOutline,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (isArtistFavorited) "已藏画师" else "收藏画师",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
             }
         }
 

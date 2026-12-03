@@ -132,6 +132,9 @@ def create_default_rate_limiters() -> dict[str, TokenBucketRateLimiter]:
         "iqdb": TokenBucketRateLimiter(min_interval_sec=2.0),
         "soutubot": TokenBucketRateLimiter(min_interval_sec=2.0),
         "animetrace": TokenBucketRateLimiter(min_interval_sec=1.5),
+        "ehentai": TokenBucketRateLimiter(min_interval_sec=4.0),
+        "copyseeker": TokenBucketRateLimiter(min_interval_sec=2.0),
+        "baidu": TokenBucketRateLimiter(min_interval_sec=2.0),
         "google_lens": TokenBucketRateLimiter(min_interval_sec=2.5),
         "yandex": TokenBucketRateLimiter(min_interval_sec=3.0),
     }

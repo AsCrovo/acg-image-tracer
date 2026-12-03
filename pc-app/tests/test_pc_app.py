@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import piexif
 from PIL import Image, ImageDraw
 from PIL.PngImagePlugin import PngInfo
 
@@ -20,12 +23,21 @@ from core.engines.fast_engines import (
     SauceNaoKeyPool,
     SauceNaoQuotaInfo,
 )
+from core.engines.picimagesearch_adapter import (
+    _normalize_baidu_items,
+    _normalize_copyseeker_items,
+    _normalize_ehentai_items,
+)
 from core.filename_parser import parse_filename_clue
+from core.hd_fetcher import HdImageCandidate, download_hd_image, parse_hd_target
+from core.metadata_writer import ImageProvenanceMetadata, write_image_metadata
 from core.orca_bridge import OrcaBridge
 from core.organizer import apply_organize_plan, sanitize_path_segment
-from core.scanner import scan_folders
+from core.scanner import compute_dhash_from_image, scan_folders
 from core.scorer import score_image
 from core.store import PcTracerStore
+from core.verifier import classify_thumbnail_match
+from core.win_integration import resolve_launch_command
 from pc_cli import main as pc_cli_main
 
 
@@ -396,6 +408,14 @@ def test_pyside6_gui_offscreen_smoke(tmp_path):
     )
     assert not win.quota_alert_banner.isHidden()
     assert "额度已用尽" in win.quota_alert_label.text()
+    assert len(win.fast_engine_checks) == 9
+    assert {"ehentai", "copyseeker", "baidu"}.issubset(set(win.fast_engine_checks.keys()))
+    assert hasattr(win, "chk_thumb_verify")
+    assert hasattr(win, "chk_write_meta")
+    assert hasattr(win, "btn_download_hd")
+    assert hasattr(win, "btn_paste_clipboard")
+    assert hasattr(win, "ehentai_cookies_edit")
+    assert hasattr(win, "ctx_menu_status_label")
     win.close()
     app.processEvents()
 
@@ -436,3 +456,299 @@ def test_resolve_runtime_paths_frozen_and_source(tmp_path):
     assert s_data == s_res
     assert s_pc_cli.name == "pc_cli.py"
     assert s_srv_cli.name == "tracer_cli.py"
+
+
+def _make_gradient_image(size: tuple[int, int] = (128, 128), reverse: bool = False) -> Image.Image:
+    img = Image.new("RGB", size)
+    px = img.load()
+    w, h = size
+    for y in range(h):
+        for x in range(w):
+            v = int((x / max(1, w - 1)) * 255)
+            if reverse:
+                v = 255 - v
+            px[x, y] = (v, (v + y) % 256, 255 - v)
+    return img
+
+
+def test_verifier_and_scorer_visual_promotion_and_rejection():
+    img_a = _make_gradient_image((128, 128), reverse=False)
+    img_b = _make_gradient_image((128, 128), reverse=True)
+    orig_dhash = compute_dhash_from_image(img_a)
+    assert orig_dhash != 0
+
+    buf_a = io.BytesIO()
+    img_a.resize((64, 64)).save(buf_a, format="PNG")
+    res_a = classify_thumbnail_match(orig_dhash, buf_a.getvalue())
+    assert res_a is not None
+    dist_a, verified_a, rejected_a = res_a
+    assert dist_a <= 8
+    assert verified_a is True
+    assert rejected_a is False
+
+    buf_b = io.BytesIO()
+    img_b.resize((64, 64)).save(buf_b, format="PNG")
+    res_b = classify_thumbnail_match(orig_dhash, buf_b.getvalue())
+    assert res_b is not None
+    dist_b, verified_b, rejected_b = res_b
+    assert dist_b > 12
+    assert verified_b is False
+    assert rejected_b is True
+
+    promoted = score_image(
+        [
+            EngineHit(
+                engine="SauceNAO",
+                similarity=71.0,
+                artist="alice",
+                source_url="https://www.pixiv.net/artworks/1001",
+                extra={"thumb_verified": True, "thumb_dhash_dist": dist_a},
+            )
+        ]
+    )
+    assert promoted.tier == "MATCHED"
+    assert promoted.best_artist == "alice"
+
+    rejected = score_image(
+        [
+            EngineHit(
+                engine="SauceNAO",
+                similarity=71.0,
+                artist="wrong_artist",
+                source_url="https://www.pixiv.net/artworks/1002",
+                extra={"visual_rejected": True, "thumb_dhash_dist": dist_b},
+            )
+        ]
+    )
+    assert rejected.tier == "UNMATCHED"
+    assert "视觉复核" in rejected.reason
+
+    for ext_engine in ("EHentai", "Copyseeker", "Baidu"):
+        ext_scored = score_image(
+            [
+                EngineHit(
+                    engine=ext_engine,
+                    title=f"{ext_engine} artwork",
+                    source_url=f"https://example.org/{ext_engine.lower()}/1",
+                    extra={"thumb_verified": True, "thumb_dhash_dist": 2},
+                )
+            ]
+        )
+        assert ext_scored.tier == "MATCHED"
+        assert ext_scored.best_engine == ext_engine
+
+
+def test_picimagesearch_normalizers():
+    eh_hits = _normalize_ehentai_items(
+        [
+            SimpleNamespace(
+                url="https://e-hentai.org/g/12345/abcdef/",
+                title="[Artist] Artbook",
+                type="Doujinshi",
+                thumbnail="https://ehgt.org/thumb.jpg",
+                tags=["artist:demo", "full color"],
+                date="2026-01-01",
+            )
+        ]
+    )
+    assert len(eh_hits) == 1
+    assert eh_hits[0].engine == "EHentai"
+    assert eh_hits[0].work == "Doujinshi"
+
+    cs_resp = SimpleNamespace(
+        best_guess_label="Anime Illustration",
+        url="https://copyseeker.net/res/1",
+        raw=[
+            SimpleNamespace(
+                url="https://danbooru.donmai.us/posts/998877",
+                title="Danbooru #998877",
+                thumbnail="https://cdn.example/thumb.jpg",
+            )
+        ],
+    )
+    cs_hits = _normalize_copyseeker_items(cs_resp)
+    assert len(cs_hits) == 1
+    assert cs_hits[0].engine == "Copyseeker"
+    assert cs_hits[0].work == "Anime Illustration"
+
+    bd_resp = SimpleNamespace(
+        url="https://graph.baidu.com/s/1",
+        exact_matches=[
+            SimpleNamespace(
+                url="https://www.pixiv.net/artworks/55555",
+                title="Pixiv #55555",
+                thumbnail="https://img.example/p.jpg",
+            )
+        ],
+        raw=[
+            SimpleNamespace(
+                url="https://www.pixiv.net/artworks/55555",
+                title="Duplicate Item",
+                thumbnail="https://img.example/p.jpg",
+            ),
+            SimpleNamespace(
+                url="https://weibo.com/u/123",
+                title="Weibo Source",
+                thumbnail="https://img.example/w.jpg",
+            ),
+        ],
+    )
+    bd_hits = _normalize_baidu_items(bd_resp)
+    assert len(bd_hits) == 2
+    assert bd_hits[0].engine == "Baidu"
+
+
+def test_lossless_metadata_writer_png_jpeg_webp_and_organizer(tmp_path):
+    base_img = _make_gradient_image((96, 96), reverse=False)
+    png_path = tmp_path / "sample.png"
+    jpg_path = tmp_path / "sample.jpg"
+    webp_path = tmp_path / "sample.webp"
+
+    base_img.save(png_path, format="PNG")
+    base_img.save(jpg_path, format="JPEG", quality=92)
+    base_img.save(webp_path, format="WEBP", lossless=True)
+
+    with Image.open(png_path) as im:
+        png_pixels_before = im.tobytes()
+    with Image.open(jpg_path) as im:
+        jpg_pixels_before = im.tobytes()
+    with Image.open(webp_path) as im:
+        webp_pixels_before = im.tobytes()
+
+    meta = ImageProvenanceMetadata(
+        title="Star Night",
+        artist="MikaPikazo",
+        work="Original",
+        character="Luna",
+        source_url="https://www.pixiv.net/artworks/151703767",
+        tags=["blue_hair", "starry_sky"],
+        note="Verified test provenance",
+    )
+
+    assert write_image_metadata(png_path, meta) is True
+    with Image.open(png_path) as im:
+        assert im.tobytes() == png_pixels_before
+        assert im.info.get("Author") == "MikaPikazo"
+        assert "https://www.pixiv.net/artworks/151703767" in im.info.get("XML:com.adobe.xmp", "")
+
+    assert write_image_metadata(jpg_path, meta) is True
+    with Image.open(jpg_path) as im:
+        assert im.size == (96, 96)
+        assert im.tobytes() == jpg_pixels_before
+    jpg_raw = jpg_path.read_bytes()
+    assert b"http://ns.adobe.com/xap/1.0/\x00" in jpg_raw
+    assert b"MikaPikazo" in jpg_raw
+    loaded_exif = piexif.load(str(jpg_path))
+    assert loaded_exif["0th"][piexif.ImageIFD.Artist] == b"MikaPikazo"
+
+    assert write_image_metadata(webp_path, meta) is True
+    with Image.open(webp_path) as im:
+        assert im.tobytes() == webp_pixels_before
+        assert im.info.get("exif")
+        assert b"MikaPikazo" in (im.info.get("xmp") or b"")
+
+    out_dir = tmp_path / "organized"
+    org_res = apply_organize_plan(
+        items=[
+            {
+                "file_path": str(png_path),
+                "tier": "MATCHED",
+                "best_artist": "MikaPikazo",
+                "best_work": "Original",
+                "best_title": "Star Night",
+                "best_source_url": "https://www.pixiv.net/artworks/151703767",
+                "tags": ["starry_sky"],
+            }
+        ],
+        output_dir=out_dir,
+        mode="copy",
+        write_metadata=True,
+    )
+    assert org_res.processed_count == 1
+    assert org_res.metadata_written_count == 1
+    copied_file = Path(org_res.copied_or_moved[0]["dest"])
+    assert copied_file.is_file()
+    with Image.open(copied_file) as im:
+        assert "https://www.pixiv.net/artworks/151703767" in im.info.get("XML:com.adobe.xmp", "")
+
+
+def test_hd_fetcher_target_parsing_and_safe_backup_replace(tmp_path):
+    assert parse_hd_target("https://danbooru.donmai.us/posts/7654321") == (
+        "danbooru",
+        "7654321",
+        "https://danbooru.donmai.us",
+    )
+    assert parse_hd_target("https://safebooru.donmai.us/posts/9988") == (
+        "safebooru",
+        "9988",
+        "https://safebooru.donmai.us",
+    ) or parse_hd_target("https://safebooru.donmai.us/posts/9988") == (
+        "danbooru",
+        "9988",
+        "https://safebooru.donmai.us",
+    )
+    assert parse_hd_target("https://yande.re/post/show/1122334") == ("yandere", "1122334", "https://yande.re")
+    assert parse_hd_target("https://konachan.com/post/show/445566") == ("konachan", "445566", "https://konachan.com")
+    assert parse_hd_target("https://gelbooru.com/index.php?page=post&s=view&id=332211") == (
+        "gelbooru",
+        "332211",
+        "https://gelbooru.com",
+    )
+    assert parse_hd_target("https://www.pixiv.net/artworks/151703767") == (
+        "pixiv",
+        "151703767",
+        "https://www.pixiv.net",
+    )
+    assert parse_hd_target(md5="0123456789abcdef0123456789abcdef") == (
+        "danbooru_md5",
+        "0123456789abcdef0123456789abcdef",
+        "https://safebooru.donmai.us",
+    )
+
+    local_path = _make_png(tmp_path / "blurry.png", size=(100, 100))
+    hd_buf = io.BytesIO()
+    _make_gradient_image((400, 400)).save(hd_buf, format="PNG")
+    hd_bytes = hd_buf.getvalue()
+
+    class FakeAsyncClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url):
+            return SimpleNamespace(status_code=200, content=hd_bytes)
+
+    cand = HdImageCandidate(
+        platform="Pixiv",
+        image_url="https://i.pximg.net/img-original/img/151703767_p0.png",
+        referer="https://www.pixiv.net/",
+        width=400,
+        height=400,
+        suggested_name="151703767_p0.png",
+    )
+    with patch("core.hd_fetcher.httpx.AsyncClient", FakeAsyncClient):
+        result = asyncio.run(
+            download_hd_image(
+                cand,
+                local_path=local_path,
+                dest_dir=tmp_path,
+                replace_original=True,
+            )
+        )
+    assert result.ok is True
+    assert result.replaced is True
+    assert result.remote_width == 400
+    assert Path(result.backup_path).is_file()
+    assert Path(result.undo_script_path).is_file()
+    assert "Move-Item" in Path(result.undo_script_path).read_text(encoding="utf-8-sig")
+
+
+def test_win_integration_resolve_launch_command():
+    cmd_prefix, _ = resolve_launch_command()
+    assert cmd_prefix.strip()
+    assert cmd_prefix.startswith('"')

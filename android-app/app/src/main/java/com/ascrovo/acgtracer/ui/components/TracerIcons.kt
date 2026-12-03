@@ -336,6 +336,116 @@ object TracerIcons {
         }
     }
 
+    val Download: ImageVector by lazy {
+        vectorIcon("Download") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(12f, 4f)
+                verticalLineTo(15f)
+                moveTo(7.5f, 10.5f)
+                lineTo(12f, 15.5f)
+                lineTo(16.5f, 10.5f)
+                moveTo(4.5f, 19.5f)
+                horizontalLineTo(19.5f)
+            }
+        }
+    }
+
+    val History: ImageVector by lazy {
+        vectorIcon("History") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.85f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(3.5f, 12f)
+                arcTo(8.5f, 8.5f, 0f, isMoreThanHalf = true, isPositiveArc = true, 6.2f, 18.2f)
+                moveTo(3.5f, 7.5f)
+                verticalLineTo(12f)
+                horizontalLineTo(8f)
+                moveTo(12f, 7.5f)
+                verticalLineTo(12.2f)
+                lineTo(15.2f, 14f)
+            }
+        }
+    }
+
+    val Star: ImageVector by lazy {
+        vectorIcon("Star") {
+            path(
+                fill = SolidColor(Color.Black),
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.5f,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(12f, 3.2f)
+                lineTo(14.7f, 8.6f)
+                lineTo(20.6f, 9.5f)
+                lineTo(16.3f, 13.7f)
+                lineTo(17.3f, 19.6f)
+                lineTo(12f, 16.8f)
+                lineTo(6.7f, 19.6f)
+                lineTo(7.7f, 13.7f)
+                lineTo(3.4f, 9.5f)
+                lineTo(9.3f, 8.6f)
+                close()
+            }
+        }
+    }
+
+    val StarOutline: ImageVector by lazy {
+        vectorIcon("StarOutline") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.8f,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(12f, 3.2f)
+                lineTo(14.7f, 8.6f)
+                lineTo(20.6f, 9.5f)
+                lineTo(16.3f, 13.7f)
+                lineTo(17.3f, 19.6f)
+                lineTo(12f, 16.8f)
+                lineTo(6.7f, 19.6f)
+                lineTo(7.7f, 13.7f)
+                lineTo(3.4f, 9.5f)
+                lineTo(9.3f, 8.6f)
+                close()
+            }
+        }
+    }
+
+    val Delete: ImageVector by lazy {
+        vectorIcon("Delete") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.8f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(4.5f, 6.5f)
+                horizontalLineTo(19.5f)
+                moveTo(9f, 6.5f)
+                verticalLineTo(4.5f)
+                horizontalLineTo(15f)
+                verticalLineTo(6.5f)
+                moveTo(7f, 6.5f)
+                lineTo(8f, 19.5f)
+                horizontalLineTo(16f)
+                lineTo(17f, 6.5f)
+                moveTo(10.5f, 10.5f)
+                verticalLineTo(16f)
+                moveTo(13.5f, 10.5f)
+                verticalLineTo(16f)
+            }
+        }
+    }
+
     private fun vectorIcon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector =
         ImageVector.Builder(
             name = name,

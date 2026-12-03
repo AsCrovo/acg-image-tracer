@@ -24,10 +24,12 @@ from .engines.fast_engines import (
     search_soutubot,
     search_tracemoe,
 )
+from .engines.picimagesearch_adapter import search_baidu, search_copyseeker, search_ehentai
 from .filename_parser import FilenameClue, enrich_filename_clue
 from .scanner import ScanSummary, ScannedImage, scan_folders
 from .scorer import ScoredImageResult, filename_clue_to_hit, score_image
 from .store import PcTracerStore, StoredBatchItem
+from .verifier import verify_ambiguous_hits
 
 logger = logging.getLogger(__name__)
 
@@ -180,8 +182,15 @@ class BatchSearchRunner:
                     )
                     return
 
-                # Tier-1 HTTP/API concurrent engines
+                # Tier-1 HTTP/API concurrent engines + thumbnail dHash secondary verification
                 hits = await self._run_fast_engines(Path(item.file_path), clue)
+                if self.config.enable_thumbnail_dhash_verify and dhash_int != 0:
+                    hits = await verify_ambiguous_hits(
+                        dhash_int,
+                        hits,
+                        proxy_url=self.config.proxy_url,
+                        max_hamming=self.config.thumbnail_max_hamming,
+                    )
                 scored = score_image(hits, item.ai_local_note, clue)
                 hits_dicts = [h.to_dict() for h in hits]
                 scored_dict = scored.to_dict()
@@ -322,6 +331,17 @@ class BatchSearchRunner:
             tasks.append(_call_engine("animetrace", lambda: search_animetrace(img_bytes, self.config.proxy_url)))
         if "soutubot" in enabled:
             tasks.append(_call_engine("soutubot", lambda: search_soutubot(img_bytes, self.config.proxy_url)))
+        if "ehentai" in enabled:
+            tasks.append(
+                _call_engine(
+                    "ehentai",
+                    lambda: search_ehentai(img_bytes, self.config.proxy_url, self.config.ehentai_cookies),
+                )
+            )
+        if "copyseeker" in enabled:
+            tasks.append(_call_engine("copyseeker", lambda: search_copyseeker(img_bytes, self.config.proxy_url)))
+        if "baidu" in enabled:
+            tasks.append(_call_engine("baidu", lambda: search_baidu(img_bytes, self.config.proxy_url)))
 
         if tasks:
             gathered = await asyncio.gather(*tasks, return_exceptions=True)

@@ -45,6 +45,11 @@ def main(argv: list[str] | None = None) -> int:
     p_apply.add_argument("--manifest", required=True, help="Path to batch_manifest.json or revised final_plan.json")
     p_apply.add_argument("--output", required=True, help="Target output root directory")
     p_apply.add_argument("--mode", choices=["copy", "move", "report_only"], default="copy")
+    p_apply.add_argument(
+        "--write-metadata",
+        action="store_true",
+        help="Write lossless XMP/EXIF/PNG provenance tags into copied/moved images",
+    )
 
     p_orca = sub.add_parser("orca-dispatch", help="Launch or handoff a batch bundle to a custom Orca agent")
     p_orca.add_argument("--manifest", required=True, help="Path to batch_manifest.json")
@@ -114,13 +119,14 @@ def main(argv: list[str] | None = None) -> int:
         manifest_path = Path(args.manifest).resolve()
         out_dir = Path(args.output).resolve()
         items = _load_manifest_items(manifest_path)
-        res = apply_organize_plan(items, out_dir, mode=args.mode)
+        res = apply_organize_plan(items, out_dir, mode=args.mode, write_metadata=args.write_metadata)
         print(
             json.dumps(
                 {
                     "mode": res.mode,
                     "output_dir": res.output_dir,
                     "processed_count": res.processed_count,
+                    "metadata_written_count": res.metadata_written_count,
                     "undo_script_path": res.undo_script_path,
                     "report_path": res.report_path,
                 },

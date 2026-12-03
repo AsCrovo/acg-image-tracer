@@ -21,6 +21,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -32,6 +33,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import com.ascrovo.acgtracer.data.TraceHistoryLogic
+import com.ascrovo.acgtracer.network.OriginalImageDownloader
 import com.ascrovo.acgtracer.network.ProxyRelayResponse
 
 @Composable
@@ -43,6 +46,9 @@ fun RelayResultsSheet(
     onDismiss: () -> Unit,
     onRunRelaySearch: () -> Unit,
     onDisableRelay: () -> Unit,
+    onDownloadOriginal: ((sourceUrl: String, artist: String) -> Unit)? = null,
+    onFavoriteArtist: ((artist: String, platform: String, url: String) -> Unit)? = null,
+    favoriteArtistKeys: Set<String> = emptySet(),
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -177,6 +183,43 @@ fun RelayResultsSheet(
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                             )
+                                        }
+                                        val supportsHd = targetUrl.isNotBlank() &&
+                                            OriginalImageDownloader.parseHdTargetUrl(targetUrl) != null &&
+                                            onDownloadOriginal != null
+                                        val canFav = item.author.isNotBlank() && onFavoriteArtist != null
+                                        if (supportsHd || canFav) {
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                if (supportsHd && onDownloadOriginal != null) {
+                                                    TextButton(
+                                                        onClick = { onDownloadOriginal(targetUrl, item.author) },
+                                                    ) {
+                                                        Text("下载原图", maxLines = 1, softWrap = false)
+                                                    }
+                                                }
+                                                if (canFav && onFavoriteArtist != null) {
+                                                    val isFav = TraceHistoryLogic.normalizeArtistKey(item.author) in
+                                                        favoriteArtistKeys
+                                                    TextButton(
+                                                        onClick = {
+                                                            onFavoriteArtist(
+                                                                item.author,
+                                                                engineResult.engine,
+                                                                targetUrl,
+                                                            )
+                                                        },
+                                                    ) {
+                                                        Text(
+                                                            text = if (isFav) "已藏画师" else "收藏画师",
+                                                            maxLines = 1,
+                                                            softWrap = false,
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }

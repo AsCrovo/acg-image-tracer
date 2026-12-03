@@ -14,6 +14,7 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
+from PySide6.QtCore import QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -64,6 +65,8 @@ def main() -> int:
         cli_paths = [Path(arg) for arg in args if not arg.startswith("-") and Path(arg).exists()]
         if cli_paths:
             win._set_inputs(cli_paths)
+            if "--auto-start" in args:
+                QTimer.singleShot(250, win._start_batch)
         win.show()
         return app.exec()
     except Exception:

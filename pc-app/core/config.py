@@ -80,6 +80,8 @@ class PcTracerConfig:
             "iqdb",
             "soutubot",
             "animetrace",
+            "copyseeker",
+            "baidu",
         ]
     )
     enable_browser_fallback: bool = True
@@ -90,6 +92,10 @@ class PcTracerConfig:
     max_concurrency: int = 3
     skip_reverse_search_on_filename_match: bool = True
     enrich_filename_metadata: bool = True
+    enable_thumbnail_dhash_verify: bool = True
+    thumbnail_max_hamming: int = 12
+    ehentai_cookies: str = ""
+    write_metadata_on_organize: bool = True
     organize_mode: str = "copy"  # "copy" | "move" | "report_only"
     default_output_dir: str = ""
     db_path: str = str(APP_DIR / "pc_tracer.db")

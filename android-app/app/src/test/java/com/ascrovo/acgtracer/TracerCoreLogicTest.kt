@@ -3,8 +3,11 @@ package com.ascrovo.acgtracer
 import com.ascrovo.acgtracer.data.DefaultSearchSites
 import com.ascrovo.acgtracer.data.RelaySafetyPolicy
 import com.ascrovo.acgtracer.data.SearchSiteConfig
+import com.ascrovo.acgtracer.data.TraceHistoryEntry
+import com.ascrovo.acgtracer.data.TraceHistoryLogic
 import com.ascrovo.acgtracer.data.UploadStrategy
 import com.ascrovo.acgtracer.network.FilenameMetadataEnricher
+import com.ascrovo.acgtracer.network.OriginalImageDownloader
 import com.ascrovo.acgtracer.ui.webview.WebViewUploadScripts
 import com.ascrovo.acgtracer.util.FilenameSourceParser
 import com.ascrovo.acgtracer.util.ShareImageIngestor
@@ -56,13 +59,19 @@ class TracerCoreLogicTest {
         )
         val merged = DefaultSearchSites.mergeWithBuiltIns(listOf(custom, staleGoogle))
         assertEquals("custom_1", merged.first().id)
-        assertEquals(11, merged.size)
+        assertEquals(14, merged.size)
         val upgradedGoogle = merged.first { it.id == "google_lens" }
         assertFalse(upgradedGoogle.enabled)
         assertEquals(5, upgradedGoogle.order)
         assertEquals(UploadStrategy.DIRECT_MULTIPART_POST, upgradedGoogle.uploadStrategy)
         assertEquals("https://lens.google.com/v3/upload?hl=zh-CN", upgradedGoogle.postActionUrl)
         assertEquals("encoded_image", upgradedGoogle.fileFieldName)
+
+        listOf("ehentai", "copyseeker", "baidu_image").forEach { extId ->
+            val extSite = merged.first { it.id == extId }
+            assertFalse(extSite.enabled)
+            assertTrue(extSite.lazyOnSelect)
+        }
     }
 
     @Test
@@ -232,5 +241,87 @@ class TracerCoreLogicTest {
             "clean.png",
             ShareImageIngestor.extractFileNameFromPath("/storage/emulated/0/Pictures/clean.png\r\n"),
         )
+    }
+
+    @Test
+    fun originalImageDownloaderParsesTargetsAndJsonPayloads() {
+        val danbooru = OriginalImageDownloader.parseHdTargetUrl("https://danbooru.donmai.us/posts/7654321")
+        assertNotNull(danbooru)
+        assertEquals("danbooru", danbooru!!.platform)
+        assertEquals("https://danbooru.donmai.us/posts/7654321.json", danbooru.apiUrl)
+
+        val safebooru = OriginalImageDownloader.parseHdTargetUrl("https://safebooru.donmai.us/posts/9988")
+        assertNotNull(safebooru)
+        assertEquals("safebooru", safebooru!!.platform)
+
+        val yandere = OriginalImageDownloader.parseHdTargetUrl("https://yande.re/post/show/1122334")
+        assertNotNull(yandere)
+        assertEquals("yandere", yandere!!.platform)
+
+        val konachan = OriginalImageDownloader.parseHdTargetUrl("https://konachan.com/post/show/445566")
+        assertNotNull(konachan)
+        assertEquals("konachan", konachan!!.platform)
+
+        val gelbooru = OriginalImageDownloader.parseHdTargetUrl("https://gelbooru.com/index.php?page=post&s=view&id=332211")
+        assertNotNull(gelbooru)
+        assertEquals("gelbooru", gelbooru!!.platform)
+
+        val pixiv = OriginalImageDownloader.parseHdTargetUrl("https://www.pixiv.net/artworks/151703767")
+        assertNotNull(pixiv)
+        assertEquals("pixiv", pixiv!!.platform)
+        assertEquals(0, pixiv.pageIndex)
+
+        val pixivLegacy = OriginalImageDownloader.parseHdTargetUrl(
+            "https://www.pixiv.net/member_illust.php?mode=medium&illust_id=151703767",
+            pageIndex = 2,
+        )
+        assertNotNull(pixivLegacy)
+        assertEquals("pixiv", pixivLegacy!!.platform)
+        assertEquals(2, pixivLegacy.pageIndex)
+
+        val dParsed = OriginalImageDownloader.extractDanbooruFileUrl(
+            """{"file_url":"https://cdn.donmai.us/original/demo.png","tag_string_artist":"ask_(askzy)"}""",
+        )
+        assertEquals("https://cdn.donmai.us/original/demo.png" to "ask_(askzy)", dParsed)
+
+        val mParsed = OriginalImageDownloader.extractMoebooruFileUrl(
+            """[{"file_url":"https://files.yande.re/image/demo.jpg","author":"wlop"}]""",
+        )
+        assertEquals("https://files.yande.re/image/demo.jpg" to "wlop", mParsed)
+
+        val gParsed = OriginalImageDownloader.extractGelbooruFileUrl(
+            """{"post":[{"file_url":"https://img3.gelbooru.com/images/demo.png"}]}""",
+        )
+        assertEquals("https://img3.gelbooru.com/images/demo.png" to "", gParsed)
+
+        val pParsed = OriginalImageDownloader.extractPixivOriginalUrl(
+            """{"body":[{"urls":{"original":"https://i.pximg.net/img-original/img/151703767_p0.png"}},{"urls":{"original":"https://i.pximg.net/img-original/img/151703767_p1.png"}}]}""",
+            pageIndex = 1,
+        )
+        assertEquals("https://i.pximg.net/img-original/img/151703767_p1.png", pParsed)
+    }
+
+    @Test
+    fun traceHistoryLogicEvictsUnstarredAndFiltersAndNormalizes() {
+        assertEquals("mika pikazo", TraceHistoryLogic.normalizeArtistKey("  Mika   Pikazo "))
+
+        val entries = listOf(
+            TraceHistoryEntry(id = 1L, imageKey = "k1", displayName = "old_unstarred.png", artist = "Alpha", createdAtMs = 100L, starred = false),
+            TraceHistoryEntry(id = 2L, imageKey = "k2", displayName = "old_starred.png", artist = "Beta", platform = "Pixiv", createdAtMs = 150L, starred = true),
+            TraceHistoryEntry(id = 3L, imageKey = "k3", displayName = "mid_unstarred.png", artist = "Gamma", createdAtMs = 200L, starred = false),
+            TraceHistoryEntry(id = 4L, imageKey = "k4", displayName = "new_unstarred.png", artist = "Delta", platform = "Danbooru", createdAtMs = 300L, starred = false),
+        )
+
+        val evicted = TraceHistoryLogic.computeEvictableHistoryIds(entries, maxUnstarred = 2)
+        assertEquals(listOf(1L), evicted)
+
+        val starredOnly = TraceHistoryLogic.filterHistoryEntries(entries, starredOnly = true)
+        assertEquals(listOf(2L), starredOnly.map { it.id })
+
+        val filteredByQuery = TraceHistoryLogic.filterHistoryEntries(entries, query = "danbooru")
+        assertEquals(listOf(4L), filteredByQuery.map { it.id })
+
+        val profileUrl = TraceHistoryLogic.guessArtistProfileUrl("ask_(askzy)", "Danbooru")
+        assertTrue(profileUrl.contains("danbooru.donmai.us/posts?tags="))
     }
 }

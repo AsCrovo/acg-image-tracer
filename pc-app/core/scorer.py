@@ -66,14 +66,18 @@ def _hit_priority_score(hit: EngineHit) -> float:
         base += 12.0
     elif hit.engine == "Iqdb":
         base += 10.0
+    elif hit.engine == "EHentai":
+        base += 55.0
     elif hit.engine == "Ascii2d" and (
         "pixiv.net" in hit.source_url or "x.com/" in hit.source_url or "twitter.com/" in hit.source_url
     ):
         base += 72.0
-    elif hit.engine in ("GoogleLens", "Yandex"):
+    elif hit.engine in ("GoogleLens", "Yandex", "Copyseeker"):
         base += 45.0
-    elif hit.engine == "AnimeTrace":
+    elif hit.engine in ("AnimeTrace", "Baidu"):
         base += 40.0
+    if hit.extra.get("thumb_verified") is True:
+        base += 20.0
     if hit.source_url:
         base += 5.0
     return base
@@ -99,7 +103,7 @@ def score_image(
     filename_clue: FilenameClue | None = None,
 ) -> ScoredImageResult:
     """Classify an image into MATCHED / AMBIGUOUS / AI_LOCAL / UNMATCHED."""
-    all_hits = list(hits)
+    all_hits = [h for h in hits if not h.extra.get("visual_rejected")]
     if filename_clue and filename_clue.matched and filename_clue.high_confidence:
         if not any(h.engine == "FilenameParser" for h in all_hits):
             all_hits.insert(0, filename_clue_to_hit(filename_clue))
@@ -112,7 +116,13 @@ def score_image(
                 best_engine="Metadata",
                 best_work="AI生成图",
             )
-        return ScoredImageResult(tier="UNMATCHED", reason="各引擎均未返回候选结果")
+        rejected_count = sum(1 for h in hits if h.extra.get("visual_rejected"))
+        reason = (
+            f"已有 {rejected_count} 条低置信度候选但缩略图视觉复核不符，已自动过滤"
+            if rejected_count > 0
+            else "各引擎均未返回候选结果"
+        )
+        return ScoredImageResult(tier="UNMATCHED", reason=reason)
 
     sorted_hits = sorted(all_hits, key=_hit_priority_score, reverse=True)
     top = sorted_hits[0]
@@ -168,6 +178,14 @@ def score_image(
             "pixiv.net/artworks/" in h.source_url or "x.com/" in h.source_url or "twitter.com/" in h.source_url
         ):
             is_matched, reason = True, f"Ascii2d 命中原帖 ({h.source_url})"
+            break
+        if h.extra.get("thumb_verified") is True and (
+            (h.similarity is not None and h.similarity >= 65.0)
+            or h.engine in ("Ascii2d", "GoogleLens", "Yandex", "EHentai", "Copyseeker", "Baidu")
+        ):
+            dist = h.extra.get("thumb_dhash_dist")
+            is_matched = True
+            reason = f"{h.engine} 命中 + 缩略图视觉复核通过 (dHash dist={dist})"
             break
 
     if not is_matched and has_consensus:

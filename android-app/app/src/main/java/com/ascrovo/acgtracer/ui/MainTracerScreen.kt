@@ -1,5 +1,7 @@
 package com.ascrovo.acgtracer.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.net.Uri
 import android.view.ViewGroup
 import android.webkit.ValueCallback
@@ -81,19 +83,23 @@ import com.ascrovo.acgtracer.data.RelaySafetyPolicy
 import com.ascrovo.acgtracer.data.RelaySettings
 import com.ascrovo.acgtracer.data.SearchSiteConfig
 import com.ascrovo.acgtracer.data.ServerConnectionSettings
+import com.ascrovo.acgtracer.data.TraceHistoryLogic
 import com.ascrovo.acgtracer.network.FilenameMetadataEnricher
+import com.ascrovo.acgtracer.network.OriginalImageDownloader
 import com.ascrovo.acgtracer.network.ProxyRelayResponse
 import com.ascrovo.acgtracer.network.Stage1Result
 import com.ascrovo.acgtracer.network.Stage2Result
 import com.ascrovo.acgtracer.ui.components.AiAssistBottomSheet
 import com.ascrovo.acgtracer.ui.components.FilenameMatchCompactBanner
 import com.ascrovo.acgtracer.ui.components.FilenameMatchPrimaryView
+import com.ascrovo.acgtracer.ui.components.HistoryFavoritesSheet
 import com.ascrovo.acgtracer.ui.components.ImageCropDialog
 import com.ascrovo.acgtracer.ui.components.RelayResultsSheet
 import com.ascrovo.acgtracer.ui.components.ServerSettingsSheet
 import com.ascrovo.acgtracer.ui.components.SiteManagerSheet
 import com.ascrovo.acgtracer.ui.components.TracerIcons
 import com.ascrovo.acgtracer.ui.components.formatTrafficSize
+import com.ascrovo.acgtracer.ui.components.openExternalUrl
 import com.ascrovo.acgtracer.ui.webview.ParallelWebViewPool
 import com.ascrovo.acgtracer.ui.webview.SiteLoadStatus
 import com.ascrovo.acgtracer.ui.webview.WebViewUploadScripts
@@ -101,6 +107,7 @@ import com.ascrovo.acgtracer.util.FilenameClue
 import com.ascrovo.acgtracer.util.PreparedSearchImage
 import com.ascrovo.acgtracer.util.ShareImageIngestor
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 @Composable
 fun MainTracerScreen(
@@ -130,6 +137,11 @@ fun MainTracerScreen(
     )
     val proxyVpnStatus by app.proxyVpnDetector.status.collectAsState()
     val tunnelStatus by app.sshTunnel.status.collectAsState()
+    val historyEntries by app.historyRepository.historyFlow.collectAsState()
+    val favoriteArtists by app.historyRepository.favoriteArtistsFlow.collectAsState()
+    val favoriteArtistKeys = remember(favoriteArtists) {
+        favoriteArtists.map { it.artistKey }.toHashSet()
+    }
 
     val enabledSites = remember(sites) { sites.filter { it.enabled }.sortedBy { it.order } }
     var activeTabIndex by remember { mutableIntStateOf(0) }
@@ -143,6 +155,7 @@ fun MainTracerScreen(
     var enrichingImageId by remember { mutableStateOf<String?>(null) }
     var enrichTriggerNonce by remember { mutableIntStateOf(0) }
     var pendingKeywordSearch by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var recordedFilenameHistoryIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     val effectiveClue = currentImage?.let { enrichedCluesByImageId[it.id] ?: it.filenameClue }
     // Keep pause decision bound to ingest-time confidence so background MD5 confirmation doesn't reset live WebViews.
@@ -181,19 +194,47 @@ fun MainTracerScreen(
 
     LaunchedEffect(currentImage?.id, filenameMatchPrefs.enrichMetadataOnline, enrichTriggerNonce) {
         val img = currentImage
-        if (img != null &&
-            img.filenameClue.matched &&
-            filenameMatchPrefs.enrichMetadataOnline &&
-            img.id !in enrichedCluesByImageId
-        ) {
-            enrichingImageId = img.id
-            try {
-                val enriched = FilenameMetadataEnricher.enrich(img.filenameClue)
-                enrichedCluesByImageId = enrichedCluesByImageId + (img.id to enriched)
-            } finally {
-                if (enrichingImageId == img.id) {
-                    enrichingImageId = null
+        if (img != null && img.filenameClue.matched) {
+            if (filenameMatchPrefs.enrichMetadataOnline && img.id !in enrichedCluesByImageId) {
+                enrichingImageId = img.id
+                var clueToRecord = img.filenameClue
+                try {
+                    val enriched = FilenameMetadataEnricher.enrich(img.filenameClue)
+                    enrichedCluesByImageId = enrichedCluesByImageId + (img.id to enriched)
+                    clueToRecord = enriched
+                } finally {
+                    if (enrichingImageId == img.id) {
+                        enrichingImageId = null
+                    }
                 }
+                if (img.id !in recordedFilenameHistoryIds) {
+                    recordedFilenameHistoryIds = recordedFilenameHistoryIds + img.id
+                    app.historyRepository.recordTrace(
+                        displayName = img.displayName,
+                        imageFile = img.webSearchFile,
+                        artist = clueToRecord.artist,
+                        platform = clueToRecord.platform,
+                        sourceUrl = clueToRecord.primaryUrl,
+                        title = clueToRecord.title.ifBlank { clueToRecord.work },
+                        sourceMethod = "filename",
+                        similarity = if (clueToRecord.highConfidence) 100 else 80,
+                        stableSeed = "${img.displayName}_${img.originalFile.length()}",
+                    )
+                }
+            } else if (img.id !in recordedFilenameHistoryIds) {
+                val c = enrichedCluesByImageId[img.id] ?: img.filenameClue
+                recordedFilenameHistoryIds = recordedFilenameHistoryIds + img.id
+                app.historyRepository.recordTrace(
+                    displayName = img.displayName,
+                    imageFile = img.webSearchFile,
+                    artist = c.artist,
+                    platform = c.platform,
+                    sourceUrl = c.primaryUrl,
+                    title = c.title.ifBlank { c.work },
+                    sourceMethod = "filename",
+                    similarity = if (c.highConfidence) 100 else 80,
+                    stableSeed = "${img.displayName}_${img.originalFile.length()}",
+                )
             }
         }
     }
@@ -218,6 +259,7 @@ fun MainTracerScreen(
     var showServerSettings by remember { mutableStateOf(false) }
     var showAiSheet by remember { mutableStateOf(false) }
     var showRelayResultsSheet by remember { mutableStateOf(false) }
+    var showHistorySheet by remember { mutableStateOf(false) }
 
     var aiStage1Loading by remember { mutableStateOf(false) }
     var aiStage1Result by remember(currentImage?.id) { mutableStateOf<Stage1Result?>(null) }
@@ -256,6 +298,81 @@ fun MainTracerScreen(
         onSetServerRelayEnabled(enable)
     }
 
+    fun triggerDownloadOriginal(sourceUrl: String, artist: String = "") {
+        scope.launch {
+            snackbarHostState.showSnackbar("正在解析并下载高清原图...")
+            val result = OriginalImageDownloader.downloadToGallery(
+                context = context,
+                sourceUrl = sourceUrl,
+                preferredArtist = artist,
+            )
+            val msg = if (result.success) {
+                "已保存原图到相册：${result.savedDisplayPath}"
+            } else {
+                "原图下载失败：${result.errorMessage}"
+            }
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    fun triggerToggleFavoriteArtist(artist: String, platform: String, url: String) {
+        val clean = artist.trim()
+        if (clean.isEmpty()) return
+        scope.launch {
+            val nowFav = app.historyRepository.toggleFavoriteArtist(
+                artistName = clean,
+                platform = platform,
+                profileUrl = url,
+            )
+            snackbarHostState.showSnackbar(
+                if (nowFav) "已收藏画师：$clean" else "已取消收藏画师：$clean",
+            )
+        }
+    }
+
+    fun bookmarkCurrentTrace() {
+        val img = currentImage ?: return
+        val activeUrl = activeSite?.let { tabStates[it.id]?.currentUrl }.orEmpty()
+        val clue = effectiveClue
+        val topRelay = relayResult?.results
+            ?.flatMap { eng -> eng.items.map { eng.engine to it } }
+            ?.firstOrNull()
+        val resolvedUrl = activeUrl.ifBlank {
+            clue?.primaryUrl.orEmpty().ifBlank {
+                topRelay?.second?.let { it.urls.firstOrNull().orEmpty().ifBlank { it.sourceUrl } }.orEmpty()
+            }
+        }
+        val resolvedArtist = clue?.artist.orEmpty().ifBlank { topRelay?.second?.author.orEmpty() }
+        val resolvedPlatform = clue?.platform.orEmpty().ifBlank {
+            activeSite?.name.orEmpty().ifBlank { topRelay?.first.orEmpty() }
+        }
+        val resolvedTitle = clue?.title.orEmpty().ifBlank {
+            topRelay?.second?.title.orEmpty().ifBlank { img.displayName }
+        }
+        scope.launch {
+            app.historyRepository.recordTrace(
+                displayName = img.displayName,
+                imageFile = img.webSearchFile,
+                artist = resolvedArtist,
+                platform = resolvedPlatform,
+                sourceUrl = resolvedUrl,
+                title = resolvedTitle,
+                sourceMethod = "bookmark",
+                starred = true,
+                stableSeed = "${img.displayName}_${img.originalFile.length()}",
+            )
+            snackbarHostState.showSnackbar("已加星保存到本地溯源记录")
+        }
+    }
+
+    fun copyToClipboardWithNotice(label: String, value: String) {
+        val clipboard = context.getSystemService(ClipboardManager::class.java)
+        clipboard?.setPrimaryClip(ClipData.newPlainText(label, value))
+        scope.launch {
+            snackbarHostState.showSnackbar("已复制$label：$value")
+        }
+    }
+
     fun runRelaySearch() {
         val img = currentImage ?: return
         scope.launch {
@@ -270,6 +387,25 @@ fun MainTracerScreen(
                 relayResult = resp.data
                 onAddSessionTraffic(resp.trafficBytes)
                 app.settingsRepository.addTrafficBytes(resp.trafficBytes)
+                val firstHit = resp.data.results
+                    .filter { it.ok && it.items.isNotEmpty() }
+                    .flatMap { eng -> eng.items.map { eng.engine to it } }
+                    .firstOrNull()
+                if (firstHit != null) {
+                    val (engName, item) = firstHit
+                    val url = item.urls.firstOrNull().orEmpty().ifBlank { item.sourceUrl }
+                    app.historyRepository.recordTrace(
+                        displayName = img.displayName,
+                        imageFile = img.webSearchFile,
+                        artist = item.author,
+                        platform = engName,
+                        sourceUrl = url,
+                        title = item.title,
+                        sourceMethod = "relay",
+                        similarity = (item.similarity ?: 0.0).roundToInt(),
+                        stableSeed = "${img.displayName}_${img.originalFile.length()}",
+                    )
+                }
             } catch (e: Exception) {
                 relayError = e.message ?: "中转请求失败"
             } finally {
@@ -413,26 +549,56 @@ fun MainTracerScreen(
 
                         if (currentImage != null) {
                             IconButton(
+                                onClick = { bookmarkCurrentTrace() },
+                                modifier = Modifier.size(29.dp),
+                            ) {
+                                Icon(
+                                    imageVector = TracerIcons.StarOutline,
+                                    contentDescription = "加星收藏当前记录",
+                                    modifier = Modifier.size(17.dp),
+                                )
+                            }
+                            IconButton(
+                                onClick = { showHistorySheet = true },
+                                modifier = Modifier.size(29.dp),
+                            ) {
+                                Icon(
+                                    imageVector = TracerIcons.History,
+                                    contentDescription = "溯源历史与画师收藏",
+                                    modifier = Modifier.size(17.dp),
+                                )
+                            }
+                            IconButton(
                                 onClick = { showSiteManager = true },
-                                modifier = Modifier.size(32.dp),
+                                modifier = Modifier.size(29.dp),
                             ) {
                                 Icon(
                                     imageVector = TracerIcons.Globe,
                                     contentDescription = "网站管理",
-                                    modifier = Modifier.size(18.dp),
+                                    modifier = Modifier.size(17.dp),
                                 )
                             }
                             IconButton(
                                 onClick = { showServerSettings = true },
-                                modifier = Modifier.size(32.dp),
+                                modifier = Modifier.size(29.dp),
                             ) {
                                 Icon(
                                     imageVector = TracerIcons.Settings,
                                     contentDescription = "服务器设置",
-                                    modifier = Modifier.size(18.dp),
+                                    modifier = Modifier.size(17.dp),
                                 )
                             }
                         } else {
+                            IconButton(
+                                onClick = { showHistorySheet = true },
+                                modifier = Modifier.size(34.dp),
+                            ) {
+                                Icon(
+                                    imageVector = TracerIcons.History,
+                                    contentDescription = "溯源历史与画师收藏",
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
                             TextButton(
                                 onClick = { showSiteManager = true },
                                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
@@ -667,15 +833,23 @@ fun MainTracerScreen(
                     onOpenServerSettings = { showServerSettings = true },
                 )
             } else if (shouldPauseWebSearch) {
+                val activeClueForCard = effectiveClue ?: currentImage.filenameClue
+                val artistFav = activeClueForCard.artist.isNotBlank() &&
+                    TraceHistoryLogic.normalizeArtistKey(activeClueForCard.artist) in favoriteArtistKeys
                 FilenameMatchPrimaryView(
                     image = currentImage,
-                    clue = effectiveClue ?: currentImage.filenameClue,
+                    clue = activeClueForCard,
                     isEnriching = enrichingImageId == currentImage.id,
                     enabledSiteCount = enabledSites.size,
                     onContinueWebSearch = {
                         webSearchBypassedImageIds = webSearchBypassedImageIds + currentImage.id
                     },
                     onOpenCrop = { showCropDialog = true },
+                    onDownloadOriginal = { url, artist -> triggerDownloadOriginal(url, artist) },
+                    onFavoriteArtist = { artist, platform, url ->
+                        triggerToggleFavoriteArtist(artist, platform, url)
+                    },
+                    isArtistFavorited = artistFav,
                 )
             } else {
                 Column(modifier = Modifier.fillMaxSize()) {
@@ -868,6 +1042,29 @@ fun MainTracerScreen(
                         aiStage1Result = resp.data
                         onAddSessionTraffic(resp.trafficBytes)
                         app.settingsRepository.addTrafficBytes(resp.trafficBytes)
+                        val firstBooru = resp.data.booruMatches.firstOrNull()
+                        val firstAnime = resp.data.animeMatches.firstOrNull()
+                        val firstChar = resp.data.characters.firstOrNull()
+                        if (firstBooru != null || firstAnime != null || firstChar != null) {
+                            app.historyRepository.recordTrace(
+                                displayName = currentImage.displayName,
+                                imageFile = currentImage.webSearchFile,
+                                artist = firstBooru?.artist.orEmpty().ifBlank {
+                                    resp.data.ocrClues.artistSignatures.firstOrNull().orEmpty()
+                                },
+                                platform = firstBooru?.engine.orEmpty().ifBlank { firstAnime?.engine.orEmpty() },
+                                sourceUrl = firstBooru?.sourceUrl.orEmpty().ifBlank {
+                                    firstBooru?.postUrl.orEmpty().ifBlank { firstAnime?.sourceUrl.orEmpty() }
+                                },
+                                title = firstAnime?.title.orEmpty().ifBlank {
+                                    firstChar?.let { "${it.nameZh.ifBlank { it.nameJa }} (${it.workTitle})" }
+                                        .orEmpty()
+                                },
+                                sourceMethod = "ai_stage1",
+                                similarity = firstAnime?.similarity?.roundToInt() ?: 0,
+                                stableSeed = "${currentImage.displayName}_${currentImage.originalFile.length()}",
+                            )
+                        }
                     } catch (e: Exception) {
                         aiStage1Error = e.message ?: "AI 快筛失败"
                     } finally {
@@ -895,6 +1092,18 @@ fun MainTracerScreen(
                         aiStage2Result = resp.data
                         onAddSessionTraffic(resp.trafficBytes)
                         app.settingsRepository.addTrafficBytes(resp.trafficBytes)
+                        val firstVerified = resp.data.verifiedSources.firstOrNull()
+                        if (firstVerified != null) {
+                            app.historyRepository.recordTrace(
+                                displayName = currentImage.displayName,
+                                imageFile = currentImage.webSearchFile,
+                                platform = "AI深搜",
+                                sourceUrl = firstVerified.url,
+                                title = firstVerified.title,
+                                sourceMethod = "ai_stage2",
+                                stableSeed = "${currentImage.displayName}_${currentImage.originalFile.length()}",
+                            )
+                        }
                     } catch (e: Exception) {
                         aiStage2Error = e.message ?: "Pro 联网深搜失败"
                     } finally {
@@ -936,8 +1145,38 @@ fun MainTracerScreen(
             onDismiss = { showRelayResultsSheet = false },
             onRunRelaySearch = { runRelaySearch() },
             onDisableRelay = { triggerRelayToggle(false) },
+            onDownloadOriginal = { url, artist -> triggerDownloadOriginal(url, artist) },
+            onFavoriteArtist = { artist, platform, url ->
+                triggerToggleFavoriteArtist(artist, platform, url)
+            },
+            favoriteArtistKeys = favoriteArtistKeys,
         )
     }
+
+    HistoryFavoritesSheet(
+        visible = showHistorySheet,
+        historyEntries = historyEntries,
+        favoriteArtists = favoriteArtists,
+        onDismiss = { showHistorySheet = false },
+        onToggleHistoryStar = { id -> scope.launch { app.historyRepository.toggleHistoryStar(id) } },
+        onDeleteHistory = { id -> scope.launch { app.historyRepository.deleteHistory(id) } },
+        onClearUnstarredHistory = {
+            scope.launch {
+                app.historyRepository.clearUnstarredHistory()
+                snackbarHostState.showSnackbar("已清理未星标的历史记录")
+            }
+        },
+        onOpenUrl = { url -> openExternalUrl(context, url) },
+        onCopyText = { label, value -> copyToClipboardWithNotice(label, value) },
+        onSaveFavoriteArtist = { artist, platform, url ->
+            scope.launch {
+                app.historyRepository.saveFavoriteArtist(artist, platform, url)
+                snackbarHostState.showSnackbar("已收藏画师：$artist")
+            }
+        },
+        onRemoveFavoriteArtist = { id -> scope.launch { app.historyRepository.removeFavoriteArtist(id) } },
+        onDownloadOriginal = { url, artist -> triggerDownloadOriginal(url, artist) },
+    )
 }
 
 @Composable

@@ -6,11 +6,23 @@ import asyncio
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import (
+    QColor,
+    QDesktopServices,
+    QDragEnterEvent,
+    QDropEvent,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -18,6 +30,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -44,15 +57,18 @@ from PySide6.QtWidgets import (
 from core.batch_engine import BatchProgress, BatchSearchRunner
 from core.bundle import BundlePaths, generate_handoff_bundle
 from core.config import (
+    APP_DIR,
     DEFAULT_CONFIG_PATH,
     PC_CLI_PATH as _CONFIG_PC_CLI_PATH,
     SERVER_CLI_PATH as _CONFIG_SERVER_CLI_PATH,
     PcTracerConfig,
     parse_api_keys,
 )
+from core.hd_fetcher import HdDownloadResult, download_hd_image, resolve_hd_image_info
 from core.orca_bridge import OrcaBridge, OrcaDispatchResult, OrcaInstalledAgent, OrcaSessionInfo, OrcaWorktreeInfo
 from core.organizer import apply_organize_plan
 from core.store import PcTracerStore, StoredBatchItem
+from core.win_integration import install_context_menu, is_context_menu_installed, uninstall_context_menu
 from presets.agent_presets import list_all_presets, render_prompt_template
 
 PC_CLI_PATH = str(_CONFIG_PC_CLI_PATH)
@@ -312,6 +328,65 @@ class OrcaDispatchThread(QThread):
             self.done_signal.emit(OrcaDispatchResult(ok=False, mode="launch", detail=str(exc)))
 
 
+class HdDownloadThread(QThread):
+    done_signal = Signal(object)
+
+    def __init__(
+        self,
+        *,
+        source_urls: list[tuple[str, str]],
+        md5: str,
+        pid: str,
+        page_index: int | None,
+        local_path: Path,
+        dest_dir: Path,
+        proxy_url: str,
+        replace_original: bool,
+    ) -> None:
+        super().__init__()
+        self._source_urls = source_urls
+        self._md5 = md5
+        self._pid = pid
+        self._page_index = page_index
+        self._local_path = local_path
+        self._dest_dir = dest_dir
+        self._proxy_url = proxy_url
+        self._replace_original = replace_original
+
+    def run(self) -> None:
+        async def _work() -> HdDownloadResult:
+            candidate = None
+            for src_url, post_url in self._source_urls:
+                candidate = await resolve_hd_image_info(
+                    source_url=src_url,
+                    post_url=post_url,
+                    md5=self._md5,
+                    pid=self._pid,
+                    page_index=self._page_index,
+                    proxy_url=self._proxy_url,
+                )
+                if candidate is not None:
+                    break
+            if candidate is None:
+                return HdDownloadResult(
+                    ok=False,
+                    message="当前条目的出处链接暂不支持自动提取高清原图（仅支持 Pixiv / Danbooru / Safebooru / Yande.re / Konachan / Gelbooru）。",
+                )
+            return await download_hd_image(
+                candidate=candidate,
+                local_path=self._local_path,
+                dest_dir=self._dest_dir,
+                proxy_url=self._proxy_url,
+                replace_original=self._replace_original,
+            )
+
+        try:
+            res = asyncio.run(_work())
+            self.done_signal.emit(res)
+        except Exception as exc:
+            self.done_signal.emit(HdDownloadResult(ok=False, message=f"原图下载异常: {exc}"))
+
+
 class AcgTracerPcWindow(QMainWindow):
     """Main PySide6 desktop window for batch anime image tracing & Orca agent coordination."""
 
@@ -331,6 +406,7 @@ class AcgTracerPcWindow(QMainWindow):
         self._batch_worker: BatchWorkerThread | None = None
         self._orca_refresh_worker: OrcaRefreshThread | None = None
         self._orca_dispatch_worker: OrcaDispatchThread | None = None
+        self._hd_worker: HdDownloadThread | None = None
 
         self.setWindowTitle("ACG Image Tracer PC — 批量二次元图片溯源与 Orca Agent 协同")
         self.resize(1240, 820)
@@ -338,12 +414,15 @@ class AcgTracerPcWindow(QMainWindow):
         self.setStyleSheet(DARK_STYLE)
 
         self._build_ui()
+        paste_shortcut = QShortcut(QKeySequence.StandardKey.Paste, self)
+        paste_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        paste_shortcut.activated.connect(self._on_paste_shortcut)
         self._refresh_preset_combo()
         if auto_refresh_orca:
             self._refresh_orca_environment()
 
     def closeEvent(self, event) -> None:
-        for w in (self._batch_worker, self._orca_refresh_worker, self._orca_dispatch_worker):
+        for w in (self._batch_worker, self._orca_refresh_worker, self._orca_dispatch_worker, self._hd_worker):
             if w is not None and w.isRunning():
                 w.wait(2000)
         super().closeEvent(event)
@@ -361,15 +440,18 @@ class AcgTracerPcWindow(QMainWindow):
 
         row1 = QHBoxLayout()
         self.input_edit = QLineEdit()
-        self.input_edit.setPlaceholderText("请拖入文件夹/图片，或点击右侧按钮选择...")
+        self.input_edit.setPlaceholderText("请拖入文件夹/图片、Ctrl+V 粘贴截图，或点击右侧按钮选择...")
         btn_pick_dir = QPushButton("选择文件夹")
         btn_pick_dir.clicked.connect(self._pick_folder)
         btn_pick_files = QPushButton("选择图片")
         btn_pick_files.clicked.connect(self._pick_files)
+        self.btn_paste_clipboard = QPushButton("📋 粘贴图片")
+        self.btn_paste_clipboard.clicked.connect(self._paste_clipboard_image)
         row1.addWidget(QLabel("输入路径:"))
         row1.addWidget(self.input_edit, 1)
         row1.addWidget(btn_pick_dir)
         row1.addWidget(btn_pick_files)
+        row1.addWidget(self.btn_paste_clipboard)
         top_layout.addLayout(row1)
 
         row2 = QHBoxLayout()
@@ -502,10 +584,13 @@ class AcgTracerPcWindow(QMainWindow):
         btn_mark_matched.clicked.connect(lambda: self._override_selected_tier("MATCHED"))
         btn_mark_unmatched = QPushButton("标为未找到")
         btn_mark_unmatched.clicked.connect(lambda: self._override_selected_tier("UNMATCHED"))
+        self.btn_download_hd = QPushButton("⬇ 下载高清原图")
+        self.btn_download_hd.clicked.connect(self._download_selected_hd)
         btn_open_folder = QPushButton("打开所在文件夹")
         btn_open_folder.clicked.connect(self._reveal_selected_file)
         action_row.addWidget(btn_mark_matched)
         action_row.addWidget(btn_mark_unmatched)
+        action_row.addWidget(self.btn_download_hd)
         action_row.addWidget(btn_open_folder)
         detail_layout.addLayout(action_row)
 
@@ -676,6 +761,14 @@ class AcgTracerPcWindow(QMainWindow):
         self.chk_fn_skip.setChecked(self.config.skip_reverse_search_on_filename_match)
         self.chk_fn_enrich = _ContrastCheckBox("自动联网补全文件名 PID / 32位MD5 的画师名、角色与作品（不耗识图额度）")
         self.chk_fn_enrich.setChecked(self.config.enrich_filename_metadata)
+        self.chk_thumb_verify = _ContrastCheckBox("启用疑似结果缩略图 dHash 二次视觉复核（过滤同角色构图不符误判）")
+        self.chk_thumb_verify.setChecked(self.config.enable_thumbnail_dhash_verify)
+        self.chk_write_meta = _ContrastCheckBox("复制/移动归档时无损写回 XMP/EXIF/PNG 元数据（画师 / 出处 / 标签）")
+        self.chk_write_meta.setChecked(self.config.write_metadata_on_organize)
+
+        self.ehentai_cookies_edit = QLineEdit(self.config.ehentai_cookies)
+        self.ehentai_cookies_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ehentai_cookies_edit.setPlaceholderText("可选：E-Hentai Cookie (ipb_member_id=...; ipb_pass_hash=...)")
 
         self.concurrency_spin = QSpinBox()
         self.concurrency_spin.setRange(1, 8)
@@ -683,26 +776,33 @@ class AcgTracerPcWindow(QMainWindow):
 
         net_form.addRow("本机代理地址:", self.proxy_edit)
         net_form.addRow("SauceNAO API Keys:", keys_panel)
+        net_form.addRow("E-Hentai Cookie:", self.ehentai_cookies_edit)
         net_form.addRow("快速引擎并发数:", self.concurrency_spin)
         net_form.addRow("", self.chk_fn_skip)
         net_form.addRow("", self.chk_fn_enrich)
+        net_form.addRow("", self.chk_thumb_verify)
+        net_form.addRow("", self.chk_write_meta)
         layout.addWidget(net_box)
 
         eng_box = QGroupBox("第一阶段：快速 HTTP/API 引擎池")
-        eng_layout = QHBoxLayout(eng_box)
+        eng_grid = QGridLayout(eng_box)
         self.fast_engine_checks: dict[str, QCheckBox] = {}
-        for eid, label in [
+        fast_defs = [
             ("saucenao", "SauceNAO"),
             ("tracemoe", "Trace.moe"),
             ("ascii2d", "Ascii2d"),
             ("iqdb", "Iqdb"),
             ("soutubot", "搜图Bot"),
             ("animetrace", "AnimeTrace"),
-        ]:
+            ("copyseeker", "Copyseeker"),
+            ("baidu", "百度识图"),
+            ("ehentai", "E-Hentai (本子/画集)"),
+        ]
+        for idx, (eid, label) in enumerate(fast_defs):
             cb = _ContrastCheckBox(label)
             cb.setChecked(eid in self.config.enabled_fast_engines)
             self.fast_engine_checks[eid] = cb
-            eng_layout.addWidget(cb)
+            eng_grid.addWidget(cb, idx // 5, idx % 5)
         layout.addWidget(eng_box)
 
         br_box = QGroupBox("第二阶段：重度网页引擎补搜（仅针对第一阶段未命中/疑似图片）")
@@ -720,6 +820,19 @@ class AcgTracerPcWindow(QMainWindow):
         br_layout.addWidget(self.chk_headless)
         br_layout.addStretch(1)
         layout.addWidget(br_box)
+
+        sys_box = QGroupBox("Windows 资源管理器右键菜单集成（无需管理员权限）")
+        sys_row = QHBoxLayout(sys_box)
+        self.ctx_menu_status_label = QLabel()
+        self._refresh_context_menu_status()
+        btn_install_ctx = QPushButton("安装到右键菜单")
+        btn_install_ctx.clicked.connect(self._on_install_context_menu)
+        btn_uninstall_ctx = QPushButton("从右键菜单卸载")
+        btn_uninstall_ctx.clicked.connect(self._on_uninstall_context_menu)
+        sys_row.addWidget(self.ctx_menu_status_label, 1)
+        sys_row.addWidget(btn_install_ctx)
+        sys_row.addWidget(btn_uninstall_ctx)
+        layout.addWidget(sys_box)
 
         btn_save_cfg = QPushButton("💾 保存设置")
         btn_save_cfg.setObjectName("primaryBtn")
@@ -795,9 +908,12 @@ class AcgTracerPcWindow(QMainWindow):
         self.config.proxy_url = self.proxy_edit.text().strip()
         self.config.saucenao_api_keys = keys
         self.config.saucenao_api_key = keys[0] if keys else ""
+        self.config.ehentai_cookies = self.ehentai_cookies_edit.text().strip()
         self.config.max_concurrency = int(self.concurrency_spin.value())
         self.config.skip_reverse_search_on_filename_match = self.chk_fn_skip.isChecked()
         self.config.enrich_filename_metadata = self.chk_fn_enrich.isChecked()
+        self.config.enable_thumbnail_dhash_verify = self.chk_thumb_verify.isChecked()
+        self.config.write_metadata_on_organize = self.chk_write_meta.isChecked()
         self.config.enabled_fast_engines = [k for k, cb in self.fast_engine_checks.items() if cb.isChecked()]
         self.config.enable_browser_fallback = self.chk_browser_fallback.isChecked()
         self.config.enabled_browser_engines = [k for k, cb in self.browser_engine_checks.items() if cb.isChecked()]
@@ -959,10 +1075,16 @@ class AcgTracerPcWindow(QMainWindow):
             url = h.get("source_url") or h.get("post_url") or ""
             sim = f" ({h['similarity']}%)" if h.get("similarity") is not None else ""
             title = h.get("title") or h.get("artist") or url or "匹配条目"
+            extra = h.get("extra") or {}
+            verify_badge = ""
+            if extra.get("thumb_verified"):
+                verify_badge = f" <span style='color:#6EE7B7;'>✓ 视觉一致(dist={extra.get('thumb_dhash_dist')})</span>"
+            elif extra.get("visual_rejected"):
+                verify_badge = f" <span style='color:#FCA5A5;'>✗ 构图差异大(dist={extra.get('thumb_dhash_dist')})</span>"
             if url:
-                lines.append(f'<li><b>[{h.get("engine")}]</b>{sim} {title} — <a href="{url}">{url}</a></li>')
+                lines.append(f'<li><b>[{h.get("engine")}]</b>{sim}{verify_badge} {title} — <a href="{url}">{url}</a></li>')
             else:
-                lines.append(f'<li><b>[{h.get("engine")}]</b>{sim} {title}</li>')
+                lines.append(f'<li><b>[{h.get("engine")}]</b>{sim}{verify_badge} {title}</li>')
         lines.append("</ul>")
         self.detail_browser.setHtml("\n".join(lines))
 
@@ -986,6 +1108,129 @@ class AcgTracerPcWindow(QMainWindow):
         self._reload_table()
         self._on_table_selection_changed()
 
+    def _on_paste_shortcut(self) -> None:
+        fw = QApplication.focusWidget()
+        cb = QApplication.clipboard()
+        md = cb.mimeData() if cb is not None else None
+        if isinstance(fw, (QLineEdit, QPlainTextEdit)) and md is not None and md.hasText() and not md.hasImage():
+            fw.paste()
+            return
+        self._paste_clipboard_image()
+
+    def _paste_clipboard_image(self) -> None:
+        cb = QApplication.clipboard()
+        if cb is None:
+            return
+        md = cb.mimeData()
+        if md is not None and md.hasImage():
+            qimg = cb.image()
+            if qimg.isNull():
+                QMessageBox.warning(self, "剪贴板为空", "未读取到有效的剪贴板图片。")
+                return
+            cache_dir = APP_DIR / "clipboard_cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            for stale in sorted(cache_dir.glob("clip_*.png"), key=lambda p: p.stat().st_mtime, reverse=True)[50:]:
+                stale.unlink(missing_ok=True)
+            clip_path = cache_dir / f"clip_{int(time.time() * 1000)}.png"
+            qimg.save(str(clip_path), "PNG")
+            self._set_inputs([clip_path])
+            if self.btn_start.isEnabled():
+                self._start_batch()
+            return
+
+        if md is not None and md.hasUrls():
+            paths = [Path(u.toLocalFile()) for u in md.urls() if u.isLocalFile() and Path(u.toLocalFile()).exists()]
+            if paths:
+                self._set_inputs(paths)
+                if len(paths) == 1 and paths[0].is_file() and self.btn_start.isEnabled():
+                    self._start_batch()
+                return
+
+        QMessageBox.information(self, "剪贴板无图片", "请先截图或复制图片文件，然后再按 Ctrl+V。")
+
+    def _refresh_context_menu_status(self) -> None:
+        installed = is_context_menu_installed()
+        self.ctx_menu_status_label.setText(
+            "状态：🟢 已注册右键菜单（右键图片或文件夹可直接启动溯源）"
+            if installed
+            else "状态：⚪ 未注册（点击右侧按钮可添加到系统右键菜单）"
+        )
+
+    def _on_install_context_menu(self) -> None:
+        ok, msg = install_context_menu()
+        self._refresh_context_menu_status()
+        if ok:
+            QMessageBox.information(self, "右键菜单已安装", msg)
+        else:
+            QMessageBox.warning(self, "安装失败", msg)
+
+    def _on_uninstall_context_menu(self) -> None:
+        ok, msg = uninstall_context_menu()
+        self._refresh_context_menu_status()
+        if ok:
+            QMessageBox.information(self, "已移除", msg)
+        else:
+            QMessageBox.warning(self, "移除失败", msg)
+
+    def _download_selected_hd(self) -> None:
+        it = self._selected_item()
+        if it is None:
+            QMessageBox.information(self, "请先选择图片", "请先在左侧结果列表选中一张图片。")
+            return
+        if self._hd_worker is not None and self._hd_worker.isRunning():
+            QMessageBox.information(self, "正在下载", "当前已有原图下载任务进行中，请稍候。")
+            return
+
+        scored = it.scored or {}
+        clue = it.filename_clue or {}
+        url_pairs: list[tuple[str, str]] = []
+        best_url = str(scored.get("best_source_url") or "").strip()
+        if best_url:
+            url_pairs.append((best_url, str(clue.get("post_url") or best_url)))
+        for h in it.engine_hits:
+            su = str(h.get("source_url") or "").strip()
+            pu = str(h.get("post_url") or su).strip()
+            if su or pu:
+                url_pairs.append((su, pu))
+        if not url_pairs and not clue.get("md5") and not clue.get("pid"):
+            QMessageBox.warning(self, "无可用出处链接", "当前图片尚未命中可用于拉取高清原图的出处链接。")
+            return
+
+        box = QMessageBox(self)
+        box.setWindowTitle("下载高清原图")
+        box.setText(f"准备从出处拉取「{it.file_name}」的高清原图：")
+        box.setInformativeText("“安全替换原文件”会在原分辨率更低时，先把旧图备份到 _replaced_backup 并生成还原脚本。")
+        btn_copy = box.addButton("另存为高清副本", QMessageBox.ButtonRole.AcceptRole)
+        btn_replace = box.addButton("安全替换原文件", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked not in (btn_copy, btn_replace):
+            return
+
+        self.btn_download_hd.setEnabled(False)
+        self.btn_download_hd.setText("下载原图中...")
+        self._hd_worker = HdDownloadThread(
+            source_urls=url_pairs,
+            md5=str(clue.get("md5") or ""),
+            pid=str(clue.get("pid") or ""),
+            page_index=clue.get("page_index"),
+            local_path=Path(it.file_path),
+            dest_dir=self._resolved_output_dir(),
+            proxy_url=self.proxy_edit.text().strip(),
+            replace_original=(clicked == btn_replace),
+        )
+        self._hd_worker.done_signal.connect(self._on_hd_download_done)
+        self._hd_worker.start()
+
+    def _on_hd_download_done(self, res: HdDownloadResult) -> None:
+        self.btn_download_hd.setEnabled(True)
+        self.btn_download_hd.setText("⬇ 下载高清原图")
+        if res.ok:
+            QMessageBox.information(self, "高清原图完成", res.message)
+        else:
+            QMessageBox.warning(self, "未能下载原图", res.message)
+
     def _reveal_selected_file(self) -> None:
         it = self._selected_item()
         if it is None:
@@ -998,16 +1243,23 @@ class AcgTracerPcWindow(QMainWindow):
         if not self.current_items:
             QMessageBox.information(self, "暂无结果", "请先运行批量溯源。")
             return
+        self._sync_settings_to_config(include_orca=False)
         mode = str(self.mode_combo.currentData() or "copy")
         out_dir = self._resolved_output_dir()
         if self.current_bundle is None:
             self.current_bundle = generate_handoff_bundle(self.current_run_id or "manual", self.current_items, out_dir)
         manifest = json.loads(self.current_bundle.manifest_path.read_text(encoding="utf-8"))
-        res = apply_organize_plan(manifest.get("items") or [], out_dir, mode=mode)
+        res = apply_organize_plan(
+            manifest.get("items") or [],
+            out_dir,
+            mode=mode,
+            write_metadata=self.config.write_metadata_on_organize,
+        )
+        meta_line = f"\n已无损写入 XMP/EXIF 元数据：{res.metadata_written_count} 张" if res.metadata_written_count else ""
         QMessageBox.information(
             self,
             "归档完成",
-            f"模式：{res.mode}\n已处理 {res.processed_count} 张图片\n报告：{res.report_path}\n"
+            f"模式：{res.mode}\n已处理 {res.processed_count} 张图片{meta_line}\n报告：{res.report_path}\n"
             + (f"一键撤销脚本：{res.undo_script_path}" if res.undo_script_path else ""),
         )
 

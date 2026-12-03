@@ -15,14 +15,17 @@
 ### 1. Android 端（[`android-app/`](android-app)）
 - **通用系统分享与文档直选**：支持系统相册 / 截屏悬浮窗分享直达（`ACTION_SEND` / `ACTION_SEND_MULTIPLE`），以及内置 `OpenMultipleDocuments` 文件/相册选图（保留原始文件名）。
 - **文件名极速识别 + 轻量元数据补全**：自动识别 `151703767_p0.png`、`pid_`、`drawn_by_`、`yande.re`、`Konachan`、`danbooru`、`gelbooru`、`safebooru`、`twitter/x` 及 32 位 MD5；命中高置信度文件名时优先展示出处卡片并暂停网页搜图以省电省流，同时后台轻量补全画师/作品/角色信息（可在设置关闭）。
-- **7 路并行 WebView 搜图**：SauceNAO、Ascii2d、Google 识图、Yandex、Trace.moe、搜图Bot、AnimeTrace 后台真并行加载与表单自动提交，内置区域裁剪重搜与 SauceNAO 限额耗尽提示。
+- **13 个内置搜索引擎站源**：默认开启 7 路后台并行 WebView（SauceNAO、Ascii2d、Google 识图、Yandex、Trace.moe、搜图Bot、AnimeTrace），并按需提供 E-Hentai、Copyseeker、百度识图、IQDB、3D IQDB 与必应识图懒加载切换；内置区域裁剪重搜与 SauceNAO 限额耗尽提示。
+- **高清原图直下与本地历史 / 画师收藏**：支持直接解析并下载 Danbooru / Safebooru / Yande.re / Konachan / Gelbooru / Pixiv 原图至系统相册 `Pictures/AcgImageTracer`；自动将溯源结果（含 360px 缩略图与星标保留）保存至本地 SQLite，并支持一键收藏画师与检索过滤。
 - **可选远程 AI 考据与按需 SSH 隧道**：平时 0 后台连接；点击「AI 溯源」后按需通过内置 SSH 隧道（或直连/本地转发端口）唤醒服务端 Flash 快筛 / Pro 联网深搜；内置 VPN/本地代理检测，防止开梯子时误走服务器中转流量。
 
 ### 2. PC 端（[`pc-app/`](pc-app)）
-- **四级加速管道**：文件名直出 + 轻量元数据补全 → PNG/WebP 本地 AI 生成参数识别 → SHA-256 / dHash 感知哈希相似图去重与 SQLite 断点缓存 → 两阶段批搜（HTTP/API 并发引擎 + 未命中项 Playwright 浏览器补搜）。
+- **四级加速管道与 9 路快速引擎**：文件名直出 + 轻量元数据补全 → PNG/WebP 本地 AI 生成参数识别 → SHA-256 / dHash 感知哈希相似图去重与 SQLite 断点缓存 → 两阶段批搜（SauceNAO / Ascii2d / Trace.moe / IQDB / Google Lens / Yandex 及基于 `PicImageSearch` 集成的 E-Hentai / Copyseeker / 百度识图 + Playwright 浏览器补搜）。
+- **缩略图 dHash 二次视觉复核**：对中低置信度或泛化结果自动拉取缩略图计算感知 dHash，视觉一致自动提权命中，构图不符自动过滤误判。
 - **SauceNAO 多 API Key 轮换与耗尽告警**：支持配置多个 SauceNAO API Key，自动区分 30 秒短限（冷却切换）与 24 小时日限（自动切换下一 Key），全数用尽后顶部弹出高对比警告横幅并由其他引擎无缝补位。
-- **安全确定性归档**：按来源作品/画师归类，支持「复制 / 移动（自动生成 PowerShell 一键撤销脚本）/ 仅生成文档报告」，并生成离线 HTML 画廊与 Markdown/CSV 清单。
-- **Orca CLI 自定义 Agent 协同与 `.exe` 打包**：支持直接调用本机 Orca Agent 进行二次考据与目录整编；提供 `build_exe.py` 一键打包无黑框终端的 `AcgImageTracerPC.exe`。
+- **Ctrl+V 剪贴板粘贴与 Windows 右键菜单**：支持 `Ctrl+V` / 按钮粘贴剪贴板截图或图片直链立即搜图；设置页支持一键安装/卸载当前用户（HKCU，免管理员权限）Windows 资源管理器右键菜单，单图右键 `--auto-start` 自动开搜。
+- **高清原图安全替换与标准元数据无损写回**：支持解析下载各站原图，并可选将低清原图备份至 `_replaced_backup/` + 生成 `undo_replace.ps1` 后安全替换；归档时可选将画师、标题、作品/角色与出处链接无损写入标准 PNG `iTXt`/`XMP`、JPEG `EXIF+XMP`、WebP `RIFF EXIF+XMP`（仅标准通用元数据，不绑定专有图库格式）。
+- **安全确定性归档与 Orca CLI 协同**：按来源作品/画师归类，支持「复制 / 移动（自动生成 PowerShell 一键撤销脚本）/ 仅生成文档报告」，生成离线 HTML 画廊与 Markdown/CSV 清单，支持调用本机 Orca Agent 并提供 `build_exe.py` 打包独立 `AcgImageTracerPC.exe`。
 
 ### 3. 自建 AI 服务端（[`server/`](server)）
 - FastAPI + SQLite dHash 相似缓存 + Flash 结构化快筛（OCR/角色）+ Danbooru/Trace.moe 确定性反查 + Pro Search-Grounding 深搜 + 多 Key SauceNAO 应急中转。

@@ -22,6 +22,7 @@ pc-app/*.db
 pc-app/*.sqlite
 pc-app/pc_config.json
 pc-app/pc_app_error.log
+pc-app/clipboard_cache/
 pc-app/build/
 pc-app/dist/
 pc-app/*.spec

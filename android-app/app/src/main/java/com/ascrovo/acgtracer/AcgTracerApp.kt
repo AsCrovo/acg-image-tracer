@@ -2,6 +2,7 @@ package com.ascrovo.acgtracer
 
 import android.app.Application
 import com.ascrovo.acgtracer.data.SettingsRepository
+import com.ascrovo.acgtracer.data.TraceHistoryRepository
 import com.ascrovo.acgtracer.network.OnDemandSshTunnel
 import com.ascrovo.acgtracer.network.ProxyVpnDetector
 import com.ascrovo.acgtracer.network.TracerServerClient
@@ -11,6 +12,8 @@ import java.security.Security
 class AcgTracerApp : Application() {
 
     lateinit var settingsRepository: SettingsRepository
+        private set
+    lateinit var historyRepository: TraceHistoryRepository
         private set
     lateinit var proxyVpnDetector: ProxyVpnDetector
         private set
@@ -28,6 +31,7 @@ class AcgTracerApp : Application() {
         }
 
         settingsRepository = SettingsRepository(this)
+        historyRepository = TraceHistoryRepository(this)
         proxyVpnDetector = ProxyVpnDetector(this)
         sshTunnel = OnDemandSshTunnel()
         serverClient = TracerServerClient(sshTunnel)

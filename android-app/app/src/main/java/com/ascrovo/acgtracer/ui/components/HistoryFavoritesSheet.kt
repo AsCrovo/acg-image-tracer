@@ -1,0 +1,584 @@
+package com.ascrovo.acgtracer.ui.components
+
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.ascrovo.acgtracer.data.FavoriteArtistEntry
+import com.ascrovo.acgtracer.data.TraceHistoryEntry
+import com.ascrovo.acgtracer.data.TraceHistoryLogic
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HistoryFavoritesSheet(
+    visible: Boolean,
+    historyEntries: List<TraceHistoryEntry>,
+    favoriteArtists: List<FavoriteArtistEntry>,
+    onDismiss: () -> Unit,
+    onToggleHistoryStar: (Long) -> Unit,
+    onDeleteHistory: (Long) -> Unit,
+    onClearUnstarredHistory: () -> Unit,
+    onOpenUrl: (String) -> Unit,
+    onCopyText: (label: String, value: String) -> Unit,
+    onSaveFavoriteArtist: (artist: String, platform: String, url: String) -> Unit,
+    onRemoveFavoriteArtist: (Long) -> Unit,
+    onDownloadOriginal: ((sourceUrl: String, artist: String) -> Unit)? = null,
+) {
+    if (!visible) return
+
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var selectedTab by remember { mutableIntStateOf(0) }
+    var searchQuery by remember { mutableStateOf("") }
+    var starredOnly by remember { mutableStateOf(false) }
+    var showAddArtistDialog by remember { mutableStateOf(false) }
+
+    val favoriteArtistKeys = remember(favoriteArtists) {
+        favoriteArtists.map { it.artistKey }.toHashSet()
+    }
+
+    val filteredHistory = remember(historyEntries, searchQuery, starredOnly) {
+        TraceHistoryLogic.filterHistoryEntries(historyEntries, searchQuery, starredOnly)
+    }
+
+    val filteredArtists = remember(favoriteArtists, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) favoriteArtists
+        else favoriteArtists.filter {
+            it.artistName.lowercase().contains(q) ||
+                it.platform.lowercase().contains(q) ||
+                it.note.lowercase().contains(q)
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 640.dp)
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "溯源记录与画师收藏",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+                TextButton(onClick = onDismiss) {
+                    Text("关闭")
+                }
+            }
+
+            TabRow(selectedTabIndex = selectedTab) {
+                Tab(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    text = {
+                        Text(
+                            text = "历史 (${historyEntries.size})",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    },
+                )
+                Tab(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    text = {
+                        Text(
+                            text = "画师收藏 (${favoriteArtists.size})",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    },
+                )
+            }
+
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                placeholder = {
+                    Text(
+                        text = if (selectedTab == 0) "按画师、文件名或平台筛选..." else "筛选画师名、平台或备注...",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+            )
+
+            if (selectedTab == 0) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    FilterChip(
+                        selected = starredOnly,
+                        onClick = { starredOnly = !starredOnly },
+                        label = { Text("仅看星标") },
+                    )
+                    TextButton(
+                        onClick = onClearUnstarredHistory,
+                        enabled = historyEntries.any { !it.starred },
+                    ) {
+                        Text("清理未星标")
+                    }
+                }
+
+                if (filteredHistory.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 36.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (historyEntries.isEmpty()) "暂无本地溯源记录" else "没有匹配的溯源记录",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(filteredHistory, key = { it.id }) { entry ->
+                            HistoryItemCard(
+                                entry = entry,
+                                isArtistFavorited = entry.artist.isNotBlank() &&
+                                    TraceHistoryLogic.normalizeArtistKey(entry.artist) in favoriteArtistKeys,
+                                onToggleStar = { onToggleHistoryStar(entry.id) },
+                                onDelete = { onDeleteHistory(entry.id) },
+                                onOpenUrl = onOpenUrl,
+                                onCopyText = onCopyText,
+                                onSaveArtist = {
+                                    onSaveFavoriteArtist(
+                                        entry.artist,
+                                        entry.platform,
+                                        TraceHistoryLogic.guessArtistProfileUrl(
+                                            entry.artist,
+                                            entry.platform,
+                                            entry.sourceUrl,
+                                        ),
+                                    )
+                                },
+                                onDownloadOriginal = onDownloadOriginal,
+                            )
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    OutlinedButton(onClick = { showAddArtistDialog = true }) {
+                        Text("手动添加画师")
+                    }
+                }
+
+                if (filteredArtists.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 36.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (favoriteArtists.isEmpty()) "暂未收藏画师" else "没有匹配的收藏画师",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(filteredArtists, key = { it.id }) { artist ->
+                            FavoriteArtistCard(
+                                entry = artist,
+                                onOpenUrl = onOpenUrl,
+                                onCopyName = { onCopyText("画师名称", artist.artistName) },
+                                onRemove = { onRemoveFavoriteArtist(artist.id) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAddArtistDialog) {
+        AddFavoriteArtistDialog(
+            onDismiss = { showAddArtistDialog = false },
+            onConfirm = { name, platform, url ->
+                onSaveFavoriteArtist(name, platform, url)
+                showAddArtistDialog = false
+            },
+        )
+    }
+}
+
+@Composable
+private fun HistoryItemCard(
+    entry: TraceHistoryEntry,
+    isArtistFavorited: Boolean,
+    onToggleStar: () -> Unit,
+    onDelete: () -> Unit,
+    onOpenUrl: (String) -> Unit,
+    onCopyText: (String, String) -> Unit,
+    onSaveArtist: () -> Unit,
+    onDownloadOriginal: ((String, String) -> Unit)?,
+) {
+    val thumbBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = entry.thumbPath) {
+        value = if (entry.thumbPath.isNotBlank()) {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val file = File(entry.thumbPath)
+                    if (file.exists()) BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap() else null
+                }.getOrNull()
+            }
+        } else {
+            null
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(64.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val bmp = thumbBitmap
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp,
+                            contentDescription = entry.displayName,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.matchParentSize(),
+                        )
+                    } else {
+                        Text(
+                            text = entry.platform.ifBlank { "图" }.take(4),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = entry.title.ifBlank { entry.displayName },
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (entry.artist.isNotBlank()) {
+                        Text(
+                            text = "画师：${entry.artist}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    val subtitle = buildString {
+                        if (entry.platform.isNotBlank()) append(entry.platform)
+                        if (entry.similarity > 0) {
+                            if (isNotEmpty()) append(" · ")
+                            append("${entry.similarity}%")
+                        }
+                        if (entry.sourceMethod.isNotBlank()) {
+                            if (isNotEmpty()) append(" · ")
+                            append(
+                                when (entry.sourceMethod) {
+                                    "filename" -> "文件名直达"
+                                    "relay" -> "AI溯源"
+                                    "bookmark" -> "网页收藏"
+                                    else -> entry.sourceMethod
+                                },
+                            )
+                        }
+                        if (isNotEmpty()) append(" · ")
+                        append(formatTimestamp(entry.createdAtMs))
+                    }
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onToggleStar, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = if (entry.starred) TracerIcons.Star else TracerIcons.StarOutline,
+                            contentDescription = if (entry.starred) "取消星标" else "加星保留",
+                            tint = if (entry.starred) Color(0xFFFFC107) else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = TracerIcons.Delete,
+                            contentDescription = "删除记录",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+
+            if (entry.sourceUrl.isNotBlank() || entry.artist.isNotBlank()) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (entry.sourceUrl.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = { onOpenUrl(entry.sourceUrl) },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("打开出处", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    if (onDownloadOriginal != null && entry.sourceUrl.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = { onDownloadOriginal(entry.sourceUrl, entry.artist) },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("存原图", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    if (entry.artist.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = {
+                                if (isArtistFavorited) {
+                                    onCopyText("画师名称", entry.artist)
+                                } else {
+                                    onSaveArtist()
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                text = if (isArtistFavorited) "已藏(复制)" else "收藏画师",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FavoriteArtistCard(
+    entry: FavoriteArtistEntry,
+    onOpenUrl: (String) -> Unit,
+    onCopyName: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = entry.artistName,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val meta = buildString {
+                    if (entry.platform.isNotBlank()) append(entry.platform)
+                    if (entry.note.isNotBlank()) {
+                        if (isNotEmpty()) append(" · ")
+                        append(entry.note)
+                    }
+                }.ifBlank { "已收藏画师" }
+                Text(
+                    text = meta,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (entry.profileUrl.isNotBlank()) {
+                TextButton(onClick = { onOpenUrl(entry.profileUrl) }) {
+                    Text("主页", maxLines = 1, softWrap = false)
+                }
+            }
+            TextButton(onClick = onCopyName) {
+                Text("复制", maxLines = 1, softWrap = false)
+            }
+            IconButton(onClick = onRemove, modifier = Modifier.size(32.dp)) {
+                Icon(
+                    imageVector = TracerIcons.Delete,
+                    contentDescription = "取消收藏",
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddFavoriteArtistDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (name: String, platform: String, url: String) -> Unit,
+) {
+    var name by remember { mutableStateOf("") }
+    var platform by remember { mutableStateOf("Pixiv") }
+    var url by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("添加收藏画师") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("画师名称 / ID *") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = platform,
+                    onValueChange = { platform = it },
+                    label = { Text("平台 (Pixiv / Danbooru / X)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = { url = it },
+                    label = { Text("主页链接 (留空自动生成搜索页)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(name.trim(), platform.trim(), url.trim()) },
+                enabled = name.trim().isNotEmpty(),
+            ) {
+                Text("保存")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
+}
+
+private fun formatTimestamp(ms: Long): String {
+    if (ms <= 0L) return ""
+    return SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(ms))
+}

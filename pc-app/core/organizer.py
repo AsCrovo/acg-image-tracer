@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .metadata_writer import metadata_from_item, write_image_metadata
+
 _WIN_ILLEGAL_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
@@ -37,6 +39,7 @@ class OrganizeResult:
     mode: str
     output_dir: str
     processed_count: int = 0
+    metadata_written_count: int = 0
     copied_or_moved: list[dict[str, str]] = field(default_factory=list)
     undo_script_path: str = ""
     report_path: str = ""
@@ -46,6 +49,7 @@ def apply_organize_plan(
     items: list[dict[str, Any]],
     output_dir: Path,
     mode: str = "copy",
+    write_metadata: bool = False,
 ) -> OrganizeResult:
     """
     Safely organize images according to manifest/plan items.
@@ -63,6 +67,7 @@ def apply_organize_plan(
         "$ErrorActionPreference = 'Stop'",
     ]
     operations: list[dict[str, str]] = []
+    metadata_written_count = 0
     report_lines = [
         "# 图片归类整理结果报告",
         "",
@@ -107,6 +112,10 @@ def apply_organize_plan(
                 undo_lines.append(
                     f'if (Test-Path "{dest_path}") {{ New-Item -ItemType Directory -Force -Path "{src.parent}" | Out-Null; Move-Item -Force "{dest_path}" "{src}" }}'
                 )
+            if write_metadata:
+                meta = metadata_from_item(item)
+                if write_image_metadata(dest_path, meta):
+                    metadata_written_count += 1
             dest_display = str(dest_path)
             operations.append({"src": str(src), "dest": str(dest_path), "tier": tier})
 
@@ -126,6 +135,7 @@ def apply_organize_plan(
         mode=mode,
         output_dir=str(output_dir),
         processed_count=len(operations) if mode != "report_only" else len(items),
+        metadata_written_count=metadata_written_count,
         copied_or_moved=operations,
         undo_script_path=str(undo_path) if mode != "report_only" else "",
         report_path=str(report_path),
