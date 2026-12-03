@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QThread, QUrl, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
@@ -24,6 +24,7 @@ from PySide6.QtGui import (
     QShortcut,
 )
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -229,6 +230,40 @@ QLabel#quotaAlertLabel {
     color: #FFD7B5;
     font-weight: 600;
 }
+QScrollBar:horizontal {
+    height: 12px;
+    background: #141822;
+    border-top: 1px solid #2A3044;
+}
+QScrollBar::handle:horizontal {
+    background: #465070;
+    min-width: 36px;
+    border-radius: 5px;
+    margin: 2px;
+}
+QScrollBar::handle:horizontal:hover {
+    background: #5B6EE1;
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    width: 0px;
+}
+QScrollBar:vertical {
+    width: 12px;
+    background: #141822;
+    border-left: 1px solid #2A3044;
+}
+QScrollBar::handle:vertical {
+    background: #465070;
+    min-height: 36px;
+    border-radius: 5px;
+    margin: 2px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #5B6EE1;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+}
 """
 
 
@@ -278,6 +313,10 @@ class BatchWorkerThread(QThread):
     def request_pause(self) -> None:
         if self._runner is not None:
             self._runner.request_pause()
+
+    def set_saucenao_paused(self, paused: bool) -> None:
+        if self._runner is not None:
+            self._runner.set_engine_suspended("saucenao", paused)
 
     def run(self) -> None:
         store = PcTracerStore(self.config.db_path)
@@ -398,15 +437,24 @@ class AcgTracerPcWindow(QMainWindow):
         self.input_paths: list[Path] = []
         self.current_run_id: str = ""
         self.current_items: list[StoredBatchItem] = []
+        self._items_by_path: dict[str, StoredBatchItem] = {}
         self.current_bundle: BundlePaths | None = None
         self.current_filter: str = "ALL"
+        self.sort_column: int = -1
+        self.sort_order: Qt.SortOrder = Qt.SortOrder.AscendingOrder
         self.last_session_handle: str = ""
         self._saucenao_exhausted_in_run: bool = False
+        self._saucenao_manual_paused: bool = False
+        self._alert_dismissed_state: str = ""
 
         self._batch_worker: BatchWorkerThread | None = None
         self._orca_refresh_worker: OrcaRefreshThread | None = None
         self._orca_dispatch_worker: OrcaDispatchThread | None = None
         self._hd_worker: HdDownloadThread | None = None
+        self._live_refresh_timer = QTimer(self)
+        self._live_refresh_timer.setSingleShot(True)
+        self._live_refresh_timer.setInterval(150)
+        self._live_refresh_timer.timeout.connect(self._reload_table)
 
         self.setWindowTitle("ACG Image Tracer PC — 批量二次元图片溯源与 Orca Agent 协同")
         self.resize(1240, 820)
@@ -506,9 +554,13 @@ class AcgTracerPcWindow(QMainWindow):
         self.quota_alert_label.setWordWrap(True)
         btn_open_keys = QPushButton("去设置补充 Key")
         btn_open_keys.clicked.connect(self._focus_saucenao_keys_tab)
+        self.btn_banner_toggle_saucenao = QPushButton("恢复 SauceNAO")
+        self.btn_banner_toggle_saucenao.clicked.connect(self._toggle_saucenao_pause)
+        self.btn_banner_toggle_saucenao.hide()
         btn_dismiss_alert = QPushButton("忽略")
-        btn_dismiss_alert.clicked.connect(self.quota_alert_banner.hide)
+        btn_dismiss_alert.clicked.connect(self._dismiss_quota_alert)
         alert_layout.addWidget(self.quota_alert_label, 1)
+        alert_layout.addWidget(self.btn_banner_toggle_saucenao)
         alert_layout.addWidget(btn_open_keys)
         alert_layout.addWidget(btn_dismiss_alert)
         self.quota_alert_banner.hide()
@@ -562,14 +614,63 @@ class AcgTracerPcWindow(QMainWindow):
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
+        left_panel = QWidget()
+        left_layout = QVBoxLayout(left_panel)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(6)
+
+        sort_row = QHBoxLayout()
+        sort_row.setContentsMargins(0, 0, 0, 0)
+        sort_row.setSpacing(8)
+        sort_row.addWidget(QLabel("排序:"))
+        self.sort_combo = QComboBox()
+        for label, col, order in [
+            ("默认顺序", -1, Qt.SortOrder.AscendingOrder),
+            ("相似度：高 → 低", 3, Qt.SortOrder.DescendingOrder),
+            ("相似度：低 → 高", 3, Qt.SortOrder.AscendingOrder),
+            ("分级优先 (已确定 → 未找到)", 1, Qt.SortOrder.AscendingOrder),
+            ("最佳引擎 (A → Z)", 2, Qt.SortOrder.AscendingOrder),
+            ("画师名 (A → Z)", 4, Qt.SortOrder.AscendingOrder),
+            ("文件名 (A → Z)", 0, Qt.SortOrder.AscendingOrder),
+            ("文件名 (Z → A)", 0, Qt.SortOrder.DescendingOrder),
+        ]:
+            self.sort_combo.addItem(label, (col, int(order.value)))
+        self.sort_combo.currentIndexChanged.connect(self._on_sort_combo_changed)
+        sort_row.addWidget(self.sort_combo)
+
+        self.btn_toggle_saucenao = QPushButton("⏸ 停用 SauceNAO")
+        self.btn_toggle_saucenao.setCheckable(True)
+        self.btn_toggle_saucenao.setToolTip("当 SauceNAO 频次受限或较慢时，可手动在本批中暂停/恢复 SauceNAO，不影响其他引擎")
+        self.btn_toggle_saucenao.clicked.connect(self._toggle_saucenao_pause)
+        sort_row.addWidget(self.btn_toggle_saucenao)
+
+        sort_row.addStretch(1)
+        self.table_count_label = QLabel("当前显示: 0 / 0 项")
+        self.table_count_label.setStyleSheet("color: #9AA4C4; font-size: 12px;")
+        sort_row.addWidget(self.table_count_label)
+        left_layout.addLayout(sort_row)
+
         self.table = QTableWidget(0, 7)
         self.table.setHorizontalHeaderLabels(["文件名", "分级", "最佳引擎", "相似度", "画师", "作品/角色", "判定说明"])
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.table.setWordWrap(False)
+
+        header = self.table.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setSectionsClickable(True)
+        header.setSortIndicatorShown(True)
+        header.sectionClicked.connect(self._on_table_header_clicked)
+        for col_idx, init_width in enumerate([165, 96, 108, 76, 128, 170, 340]):
+            header.setSectionResizeMode(col_idx, QHeaderView.ResizeMode.Interactive)
+            self.table.setColumnWidth(col_idx, init_width)
+
         self.table.itemSelectionChanged.connect(self._on_table_selection_changed)
-        splitter.addWidget(self.table)
+        left_layout.addWidget(self.table, 1)
+        splitter.addWidget(left_panel)
 
         detail_panel = QWidget()
         detail_layout = QVBoxLayout(detail_panel)
@@ -765,6 +866,10 @@ class AcgTracerPcWindow(QMainWindow):
         self.chk_thumb_verify.setChecked(self.config.enable_thumbnail_dhash_verify)
         self.chk_write_meta = _ContrastCheckBox("复制/移动归档时无损写回 XMP/EXIF/PNG 元数据（画师 / 出处 / 标签）")
         self.chk_write_meta.setChecked(self.config.write_metadata_on_organize)
+        self.chk_saucenao_auto_pause = _ContrastCheckBox(
+            "遇到 SauceNAO 速率限制时立即暂时停用 SauceNAO（不阻塞等待，冷却后自动恢复）"
+        )
+        self.chk_saucenao_auto_pause.setChecked(self.config.saucenao_auto_pause_on_rate_limit)
 
         self.ehentai_cookies_edit = QLineEdit(self.config.ehentai_cookies)
         self.ehentai_cookies_edit.setEchoMode(QLineEdit.EchoMode.Password)
@@ -782,6 +887,7 @@ class AcgTracerPcWindow(QMainWindow):
         net_form.addRow("", self.chk_fn_enrich)
         net_form.addRow("", self.chk_thumb_verify)
         net_form.addRow("", self.chk_write_meta)
+        net_form.addRow("", self.chk_saucenao_auto_pause)
         layout.addWidget(net_box)
 
         eng_box = QGroupBox("第一阶段：快速 HTTP/API 引擎池")
@@ -914,6 +1020,7 @@ class AcgTracerPcWindow(QMainWindow):
         self.config.enrich_filename_metadata = self.chk_fn_enrich.isChecked()
         self.config.enable_thumbnail_dhash_verify = self.chk_thumb_verify.isChecked()
         self.config.write_metadata_on_organize = self.chk_write_meta.isChecked()
+        self.config.saucenao_auto_pause_on_rate_limit = self.chk_saucenao_auto_pause.isChecked()
         self.config.enabled_fast_engines = [k for k, cb in self.fast_engine_checks.items() if cb.isChecked()]
         self.config.enable_browser_fallback = self.chk_browser_fallback.isChecked()
         self.config.enabled_browser_engines = [k for k, cb in self.browser_engine_checks.items() if cb.isChecked()]
@@ -932,6 +1039,36 @@ class AcgTracerPcWindow(QMainWindow):
         self.config.save(DEFAULT_CONFIG_PATH)
         QMessageBox.information(self, "设置已保存", f"配置已保存至 {DEFAULT_CONFIG_PATH}")
 
+    def _dismiss_quota_alert(self) -> None:
+        if self._saucenao_exhausted_in_run:
+            self._alert_dismissed_state = "exhausted"
+        else:
+            self._alert_dismissed_state = "paused"
+        self.quota_alert_banner.hide()
+
+    def _sync_saucenao_toggle_buttons(self) -> None:
+        self.btn_toggle_saucenao.blockSignals(True)
+        self.btn_toggle_saucenao.setChecked(self._saucenao_manual_paused)
+        self.btn_toggle_saucenao.setText("▶ 恢复 SauceNAO" if self._saucenao_manual_paused else "⏸ 停用 SauceNAO")
+        self.btn_toggle_saucenao.blockSignals(False)
+        if self._saucenao_exhausted_in_run:
+            self.btn_banner_toggle_saucenao.hide()
+        else:
+            self.btn_banner_toggle_saucenao.setText("恢复启用 SauceNAO" if self._saucenao_manual_paused else "本批停用 SauceNAO")
+            self.btn_banner_toggle_saucenao.show()
+
+    def _toggle_saucenao_pause(self) -> None:
+        self._saucenao_manual_paused = not self._saucenao_manual_paused
+        self._alert_dismissed_state = ""
+        if self._batch_worker is not None and self._batch_worker.isRunning():
+            self._batch_worker.set_saucenao_paused(self._saucenao_manual_paused)
+        self._sync_saucenao_toggle_buttons()
+        if self._saucenao_manual_paused:
+            self.quota_alert_label.setText("⏸ 已手动停用本批 SauceNAO，其余引擎继续加速运行（可随时点恢复）。")
+            self.quota_alert_banner.show()
+        elif not self._saucenao_exhausted_in_run:
+            self.quota_alert_banner.hide()
+
     def _start_batch(self) -> None:
         if not self.input_paths and self.input_edit.text().strip():
             self.input_paths = [Path(x.strip()) for x in self.input_edit.text().split(";") if x.strip()]
@@ -941,6 +1078,14 @@ class AcgTracerPcWindow(QMainWindow):
 
         self._sync_settings_to_config(include_orca=False)
         self._saucenao_exhausted_in_run = False
+        self._saucenao_manual_paused = False
+        self._alert_dismissed_state = ""
+        self._items_by_path.clear()
+        self.current_items = []
+        self.current_run_id = ""
+        self.current_bundle = None
+        self._reload_table()
+        self._sync_saucenao_toggle_buttons()
         self.quota_alert_banner.hide()
 
         out_dir = self._resolved_output_dir()
@@ -962,19 +1107,45 @@ class AcgTracerPcWindow(QMainWindow):
             self.stats_label.setText("正在保存断点并暂停...")
 
     def _on_batch_progress(self, prog: BatchProgress) -> None:
+        if prog.run_id:
+            self.current_run_id = prog.run_id
         if prog.total > 0:
             self.progress_bar.setMaximum(prog.total)
             self.progress_bar.setValue(prog.completed)
+        if prog.updated_items:
+            for item in prog.updated_items:
+                self._items_by_path[item.file_path] = item
+            self.current_items = list(self._items_by_path.values())
+            if len(self.current_items) <= 40:
+                self._reload_table()
+            elif not self._live_refresh_timer.isActive():
+                self._live_refresh_timer.start()
+
         if prog.saucenao_exhausted:
             first_hit = not self._saucenao_exhausted_in_run
             self._saucenao_exhausted_in_run = True
+            self._sync_saucenao_toggle_buttons()
             self.quota_alert_label.setText(
                 prog.saucenao_alert or "⚠️ SauceNAO 所有可用额度均已用尽，本批次剩余图片已自动由其他引擎接管。"
             )
-            self.quota_alert_banner.show()
+            if self._alert_dismissed_state != "exhausted":
+                self.quota_alert_banner.show()
             if first_hit:
                 QApplication.beep()
-        alert_note = prog.notice or (prog.saucenao_alert if not prog.saucenao_exhausted else "")
+        elif prog.saucenao_paused:
+            self._sync_saucenao_toggle_buttons()
+            self.quota_alert_label.setText(
+                prog.saucenao_alert or "⏸ SauceNAO 已暂时停用，其余引擎继续运行。"
+            )
+            if self._alert_dismissed_state != "paused":
+                self.quota_alert_banner.show()
+        else:
+            if self._alert_dismissed_state == "paused":
+                self._alert_dismissed_state = ""
+            if not self._saucenao_exhausted_in_run and not self._saucenao_manual_paused:
+                self.quota_alert_banner.hide()
+
+        alert_note = prog.notice or (prog.saucenao_alert if not (prog.saucenao_exhausted or prog.saucenao_paused) else "")
         note = f" · {alert_note}" if alert_note else ""
         cur = f" [{prog.current_file}]" if prog.current_file else ""
         self.stats_label.setText(
@@ -982,8 +1153,11 @@ class AcgTracerPcWindow(QMainWindow):
         )
 
     def _on_batch_finished(self, run_id: str, items: list[StoredBatchItem], bundle: BundlePaths) -> None:
+        if self._live_refresh_timer.isActive():
+            self._live_refresh_timer.stop()
         self.current_run_id = run_id
         self.current_items = items
+        self._items_by_path = {it.file_path: it for it in items}
         self.current_bundle = bundle
         self.btn_start.setEnabled(True)
         self.btn_pause.setEnabled(False)
@@ -995,6 +1169,8 @@ class AcgTracerPcWindow(QMainWindow):
         )
 
     def _on_batch_error(self, err: str) -> None:
+        if self._live_refresh_timer.isActive():
+            self._live_refresh_timer.stop()
         self.btn_start.setEnabled(True)
         self.btn_pause.setEnabled(False)
         QMessageBox.critical(self, "批量处理失败", err)
@@ -1005,22 +1181,116 @@ class AcgTracerPcWindow(QMainWindow):
             btn.setChecked(k == key)
         self._reload_table()
 
+    def _on_sort_combo_changed(self) -> None:
+        data = self.sort_combo.currentData()
+        if not isinstance(data, tuple) or len(data) != 2:
+            return
+        col, order_val = data
+        self.sort_column = int(col)
+        self.sort_order = Qt.SortOrder(order_val)
+        header = self.table.horizontalHeader()
+        if self.sort_column >= 0:
+            header.setSortIndicator(self.sort_column, self.sort_order)
+        else:
+            header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        self._reload_table()
+
+    def _on_table_header_clicked(self, col: int) -> None:
+        if self.sort_column == col:
+            self.sort_order = (
+                Qt.SortOrder.DescendingOrder
+                if self.sort_order == Qt.SortOrder.AscendingOrder
+                else Qt.SortOrder.AscendingOrder
+            )
+        else:
+            self.sort_column = col
+            self.sort_order = (
+                Qt.SortOrder.DescendingOrder if col == 3 else Qt.SortOrder.AscendingOrder
+            )
+        header = self.table.horizontalHeader()
+        header.setSortIndicator(self.sort_column, self.sort_order)
+        self._sync_sort_combo_from_state()
+        self._reload_table()
+
+    def _sync_sort_combo_from_state(self) -> None:
+        target = (self.sort_column, int(self.sort_order.value))
+        self.sort_combo.blockSignals(True)
+        idx = self.sort_combo.findData(target)
+        if idx >= 0:
+            self.sort_combo.setCurrentIndex(idx)
+        self.sort_combo.blockSignals(False)
+
+    def _sort_items(self, rows: list[StoredBatchItem]) -> list[StoredBatchItem]:
+        if self.sort_column < 0:
+            return rows
+        col = self.sort_column
+        reverse = self.sort_order == Qt.SortOrder.DescendingOrder
+        tier_rank = {"MATCHED": 0, "AMBIGUOUS": 1, "AI_LOCAL": 2, "UNMATCHED": 3}
+
+        def _sim_num(item: StoredBatchItem) -> float | None:
+            val = (item.scored or {}).get("best_similarity")
+            if val is None:
+                return None
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                return None
+
+        def _key(item: StoredBatchItem):
+            scored = item.scored or {}
+            if col == 0:
+                return item.file_name.lower()
+            if col == 1:
+                rank = tier_rank.get(str(scored.get("tier") or "UNMATCHED"), 9)
+                sim = _sim_num(item)
+                return (rank, -(sim if sim is not None else -1.0), item.file_name.lower())
+            if col == 2:
+                return (str(scored.get("best_engine") or "").lower(), item.file_name.lower())
+            if col == 3:
+                sim = _sim_num(item)
+                if reverse:
+                    return -1.0 if sim is None else sim
+                return (1, 0.0) if sim is None else (0, sim)
+            if col == 4:
+                return (str(scored.get("best_artist") or "").lower(), item.file_name.lower())
+            if col == 5:
+                wc = " / ".join(
+                    x for x in (scored.get("best_work", ""), scored.get("best_character", "")) if x
+                )
+                return (wc.lower(), item.file_name.lower())
+            return (str(scored.get("reason") or "").lower(), item.file_name.lower())
+
+        return sorted(rows, key=_key, reverse=reverse)
+
     def _filtered_items(self) -> list[StoredBatchItem]:
         if self.current_filter == "ALL":
-            return self.current_items
-        if self.current_filter == "FILENAME":
-            return [
+            rows = list(self.current_items)
+        elif self.current_filter == "FILENAME":
+            rows = [
                 x
                 for x in self.current_items
                 if (x.scored or {}).get("best_engine") == "FilenameParser"
                 or bool((x.filename_clue or {}).get("matched"))
             ]
-        return [x for x in self.current_items if (x.scored or {}).get("tier") == self.current_filter]
+        else:
+            rows = [x for x in self.current_items if (x.scored or {}).get("tier") == self.current_filter]
+        return self._sort_items(rows)
 
     def _reload_table(self) -> None:
+        selected_path: str | None = None
+        sel = self.table.selectedItems()
+        if sel:
+            selected_path = sel[0].data(Qt.ItemDataRole.UserRole)
+        v_scroll = self.table.verticalScrollBar().value()
+        h_scroll = self.table.horizontalScrollBar().value()
+
         rows = self._filtered_items()
+        self.table.blockSignals(True)
         self.table.setRowCount(len(rows))
+        restore_row: int | None = None
         for r_idx, it in enumerate(rows):
+            if selected_path is not None and it.file_path == selected_path:
+                restore_row = r_idx
             scored = it.scored or {}
             tier = scored.get("tier") or "UNMATCHED"
             sim = scored.get("best_similarity")
@@ -1036,16 +1306,24 @@ class AcgTracerPcWindow(QMainWindow):
                 scored.get("reason", "") or "-",
             ]
             for c_idx, val in enumerate(vals):
-                cell = QTableWidgetItem(str(val))
+                text = str(val)
+                cell = QTableWidgetItem(text)
                 cell.setData(Qt.ItemDataRole.UserRole, it.file_path)
+                cell.setToolTip(text)
                 self.table.setItem(r_idx, c_idx, cell)
+        if restore_row is not None:
+            self.table.selectRow(restore_row)
+        self.table.blockSignals(False)
+        self.table.verticalScrollBar().setValue(v_scroll)
+        self.table.horizontalScrollBar().setValue(h_scroll)
+        self.table_count_label.setText(f"当前显示: {len(rows)} / {len(self.current_items)} 项")
 
     def _selected_item(self) -> StoredBatchItem | None:
         sel = self.table.selectedItems()
         if not sel:
             return None
         path = sel[0].data(Qt.ItemDataRole.UserRole)
-        return next((x for x in self.current_items if x.file_path == path), None)
+        return self._items_by_path.get(path) or next((x for x in self.current_items if x.file_path == path), None)
 
     def _on_table_selection_changed(self) -> None:
         it = self._selected_item()
@@ -1059,10 +1337,12 @@ class AcgTracerPcWindow(QMainWindow):
             self.preview_label.setText("无法预览该图片")
 
         scored = it.scored or {}
+        reason_text = scored.get("reason") or "-"
         lines = [
             f"<h3>{it.file_name}</h3>",
             f"<p><b>路径:</b> {it.file_path}<br/>",
-            f"<b>尺寸:</b> {it.width}x{it.height} | <b>分级:</b> {scored.get('tier', 'UNMATCHED')}</p>",
+            f"<b>尺寸:</b> {it.width}x{it.height} | <b>分级:</b> {scored.get('tier', 'UNMATCHED')}<br/>",
+            f"<b>判定说明:</b> {reason_text}</p>",
         ]
         if it.ai_local_note:
             lines.append(f"<p><b>本地 AI 元数据:</b> {it.ai_local_note}</p>")

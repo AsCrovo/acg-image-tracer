@@ -22,7 +22,7 @@
 ### 2. PC 端（[`pc-app/`](pc-app)）
 - **四级加速管道与 9 路快速引擎**：文件名直出 + 轻量元数据补全 → PNG/WebP 本地 AI 生成参数识别 → SHA-256 / dHash 感知哈希相似图去重与 SQLite 断点缓存 → 两阶段批搜（SauceNAO / Ascii2d / Trace.moe / IQDB / Google Lens / Yandex 及基于 `PicImageSearch` 集成的 E-Hentai / Copyseeker / 百度识图 + Playwright 浏览器补搜）。
 - **缩略图 dHash 二次视觉复核**：对中低置信度或泛化结果自动拉取缩略图计算感知 dHash，视觉一致自动提权命中，构图不符自动过滤误判。
-- **SauceNAO 多 API Key 轮换与耗尽告警**：支持配置多个 SauceNAO API Key，自动区分 30 秒短限（冷却切换）与 24 小时日限（自动切换下一 Key），全数用尽后顶部弹出高对比警告横幅并由其他引擎无缝补位。
+- **SauceNAO 多 API Key 轮换、限流暂歇与耗尽告警**：支持配置多个 SauceNAO API Key，自动区分 30 秒短限与 24 小时日限；遇到速率限制立即暂时停用 SauceNAO（冷却后自动恢复，也可在界面一键手动暂停/恢复本批 SauceNAO），不阻塞其他引擎并支持实时逐张流式刷新、多维度排序与横向滚动审阅。
 - **Ctrl+V 剪贴板粘贴与 Windows 右键菜单**：支持 `Ctrl+V` / 按钮粘贴剪贴板截图或图片直链立即搜图；设置页支持一键安装/卸载当前用户（HKCU，免管理员权限）Windows 资源管理器右键菜单，单图右键 `--auto-start` 自动开搜。
 - **高清原图安全替换与标准元数据无损写回**：支持解析下载各站原图，并可选将低清原图备份至 `_replaced_backup/` + 生成 `undo_replace.ps1` 后安全替换；归档时可选将画师、标题、作品/角色与出处链接无损写入标准 PNG `iTXt`/`XMP`、JPEG `EXIF+XMP`、WebP `RIFF EXIF+XMP`（仅标准通用元数据，不绑定专有图库格式）。
 - **安全确定性归档与 Orca CLI 协同**：按来源作品/画师归类，支持「复制 / 移动（自动生成 PowerShell 一键撤销脚本）/ 仅生成文档报告」，生成离线 HTML 画廊与 Markdown/CSV 清单，支持调用本机 Orca Agent 并提供 `build_exe.py` 打包独立 `AcgImageTracerPC.exe`。

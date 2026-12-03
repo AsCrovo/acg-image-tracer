@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -35,7 +36,7 @@ from core.orca_bridge import OrcaBridge
 from core.organizer import apply_organize_plan, sanitize_path_segment
 from core.scanner import compute_dhash_from_image, scan_folders
 from core.scorer import score_image
-from core.store import PcTracerStore
+from core.store import PcTracerStore, StoredBatchItem
 from core.verifier import classify_thumbnail_match
 from core.win_integration import resolve_launch_command
 from pc_cli import main as pc_cli_main
@@ -752,3 +753,196 @@ def test_win_integration_resolve_launch_command():
     cmd_prefix, _ = resolve_launch_command()
     assert cmd_prefix.strip()
     assert cmd_prefix.startswith('"')
+
+
+def test_saucenao_auto_pause_on_rate_limit_nonblocking(tmp_path):
+    async def run_pool_pause():
+        pool = SauceNaoKeyPool(
+            ["k1"],
+            auto_pause_on_rate_limit=True,
+            rate_limit_cooldown_sec=35.0,
+        )
+        calls = 0
+
+        async def fake_short_limit(image_bytes, proxy_url="", api_key="", limit=5):
+            nonlocal calls
+            calls += 1
+            raise EngineRateLimitedError(
+                "Search Rate Too High (30 seconds)",
+                is_daily_limit=False,
+                retry_after_sec=31.0,
+            )
+
+        t0 = time.monotonic()
+        with patch("core.engines.fast_engines.search_saucenao_with_quota", side_effect=fake_short_limit):
+            try:
+                await pool.search(b"jpg1")
+                raise AssertionError("Expected EngineRateLimitedError on first limit")
+            except EngineRateLimitedError as exc:
+                assert exc.is_daily_limit is False
+            assert calls == 1
+            assert pool.is_temporarily_paused is True
+            assert pool.pause_remaining_sec > 0.0
+
+            # Second immediate call skips SauceNAO without waiting or invoking HTTP again
+            try:
+                await pool.search(b"jpg2")
+                raise AssertionError("Expected immediate skip while SauceNAO is paused")
+            except EngineRateLimitedError as exc:
+                assert exc.is_daily_limit is False
+        elapsed = time.monotonic() - t0
+        return calls, elapsed, pool
+
+    calls, elapsed, pool = asyncio.run(run_pool_pause())
+    assert calls == 1
+    assert elapsed < 0.8
+    assert not pool.all_exhausted
+
+    # BatchSearchRunner continues non-blockingly via other engines and streams updated_items
+    in_dir = tmp_path / "pause_batch_in"
+    out_dir = tmp_path / "pause_batch_out"
+    in_dir.mkdir(parents=True)
+    _make_png(in_dir / "001_a.png", size=(160, 160))
+    _make_gradient_image((160, 160), reverse=True).save(in_dir / "002_b.png", format="PNG")
+
+    cfg = PcTracerConfig(
+        db_path=str(tmp_path / "pause_batch.db"),
+        saucenao_api_keys=["k1"],
+        saucenao_auto_pause_on_rate_limit=True,
+        saucenao_rate_limit_cooldown_sec=35.0,
+        enabled_fast_engines=["saucenao", "ascii2d"],
+        enable_browser_fallback=False,
+        max_concurrency=2,
+    )
+    store = PcTracerStore(cfg.db_path)
+    runner = BatchSearchRunner(cfg, store)
+    events: list[BatchProgress] = []
+
+    async def fake_short_once(image_bytes, proxy_url="", api_key="", limit=5):
+        raise EngineRateLimitedError(
+            "Search Rate Too High (30 seconds)",
+            is_daily_limit=False,
+            retry_after_sec=31.0,
+        )
+
+    async def fake_ascii(image_bytes, proxy_url="", limit=5):
+        return [EngineHit(engine="Ascii2d", artist="ok_artist", source_url="https://www.pixiv.net/artworks/999")]
+
+    try:
+        with (
+            patch("core.engines.fast_engines.search_saucenao_with_quota", side_effect=fake_short_once),
+            patch("core.batch_engine.search_ascii2d", side_effect=fake_ascii),
+        ):
+            _, items = asyncio.run(runner.run([in_dir], out_dir, on_progress=events.append))
+        assert len(items) == 2
+        assert all(it.scored["best_engine"] == "Ascii2d" for it in items)
+        assert any(ev.saucenao_paused and not ev.saucenao_exhausted for ev in events)
+        streaming_updates = [ev for ev in events if ev.stage == "快速引擎批搜中" and ev.updated_items]
+        assert len(streaming_updates) == 2
+    finally:
+        store.close()
+
+
+def test_gui_live_refresh_sorting_and_horizontal_scroll(tmp_path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication, QHeaderView
+    from ui.main_window import AcgTracerPcWindow
+
+    app = QApplication.instance() or QApplication([])
+    cfg = PcTracerConfig(db_path=str(tmp_path / "gui_live_sort.db"))
+    win = AcgTracerPcWindow(config=cfg, auto_refresh_orca=False)
+
+    assert hasattr(win, "chk_saucenao_auto_pause")
+    assert hasattr(win, "btn_toggle_saucenao")
+    assert hasattr(win, "sort_combo")
+    assert win.table.horizontalHeader().stretchLastSection() is False
+    assert win.table.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
+    for col in range(7):
+        assert win.table.horizontalHeader().sectionResizeMode(col) == QHeaderView.ResizeMode.Interactive
+
+    def _make_item(name: str, tier: str, engine: str, sim, artist: str, reason: str) -> StoredBatchItem:
+        return StoredBatchItem(
+            run_id="run1",
+            file_path=str(tmp_path / name),
+            file_name=name,
+            file_size=1024,
+            width=100,
+            height=100,
+            sha256=f"sha_{name}",
+            dhash_hex="1234",
+            duplicate_of=None,
+            ai_local_note="",
+            filename_clue={},
+            status="done",
+            engine_hits=[],
+            scored={
+                "tier": tier,
+                "best_engine": engine,
+                "best_similarity": sim,
+                "best_artist": artist,
+                "best_work": "WorkA",
+                "best_character": "CharB",
+                "reason": reason,
+            },
+        )
+
+    item_low = _make_item("a_low.png", "AMBIGUOUS", "Trace.moe", 9.5, "alpha", "较低相似度测试说明" * 4)
+    item_high = _make_item("b_high.png", "MATCHED", "SauceNAO", 97.0, "zeta", "高相似度确定命中")
+    item_none = _make_item("c_none.png", "UNMATCHED", "-", None, "", "未找到候选结果")
+
+    # 1. Live streaming before finished_signal immediately populates table & preserves selection
+    win._on_batch_progress(
+        BatchProgress(
+            stage="快速引擎批搜中",
+            completed=1,
+            total=3,
+            matched=0,
+            ambiguous=1,
+            ai_local=0,
+            unmatched=0,
+            current_file="a_low.png",
+            saucenao_paused=True,
+            saucenao_pause_remaining_sec=28,
+            saucenao_alert="⏸ SauceNAO 触发速率限制，已暂时停用",
+            run_id="run1",
+            updated_items=[item_low],
+        )
+    )
+    assert win.table.rowCount() == 1
+    assert not win.quota_alert_banner.isHidden()
+    win.table.selectRow(0)
+    assert win.table.item(0, 6).toolTip() == item_low.scored["reason"]
+
+    win._on_batch_progress(
+        BatchProgress(
+            stage="快速引擎批搜中",
+            completed=3,
+            total=3,
+            matched=1,
+            ambiguous=1,
+            ai_local=0,
+            unmatched=1,
+            current_file="c_none.png",
+            run_id="run1",
+            updated_items=[item_high, item_none],
+        )
+    )
+    assert win.table.rowCount() == 3
+    selected = win._selected_item()
+    assert selected is not None and selected.file_name == "a_low.png"
+
+    # 2. Numeric similarity descending sort: 97.0% -> 9.5% -> -
+    win._on_table_header_clicked(3)
+    assert [win.table.item(r, 0).text() for r in range(3)] == ["b_high.png", "a_low.png", "c_none.png"]
+
+    # Toggle header click to ascending: 9.5% -> 97.0% -> -
+    win._on_table_header_clicked(3)
+    assert [win.table.item(r, 0).text() for r in range(3)] == ["a_low.png", "b_high.png", "c_none.png"]
+
+    # 3. Tier priority ascending sort: MATCHED -> AMBIGUOUS -> UNMATCHED
+    win._on_table_header_clicked(1)
+    assert [win.table.item(r, 1).text() for r in range(3)] == ["MATCHED", "AMBIGUOUS", "UNMATCHED"]
+
+    win.close()
+    app.processEvents()

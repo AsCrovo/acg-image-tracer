@@ -6,6 +6,7 @@ import asyncio
 import base64
 import io
 import logging
+import math
 import time
 from collections import deque
 from dataclasses import asdict, dataclass, field
@@ -95,29 +96,45 @@ class TokenBucketRateLimiter:
         self._timestamps: deque[float] = deque()
         self._last_call: float = 0.0
 
+    def _compute_wait_locked(self, now: float) -> float:
+        wait_for = 0.0
+        if self._last_call > 0.0:
+            elapsed = now - self._last_call
+            if elapsed < self.min_interval_sec:
+                wait_for = max(wait_for, self.min_interval_sec - elapsed)
+
+        if self.max_per_window > 0:
+            while self._timestamps and now - self._timestamps[0] >= self.window_sec:
+                self._timestamps.popleft()
+            if len(self._timestamps) >= self.max_per_window:
+                oldest = self._timestamps[0]
+                wait_for = max(wait_for, (oldest + self.window_sec) - now + 0.1)
+        return wait_for
+
+    def _record_locked(self) -> None:
+        stamp = time.monotonic()
+        self._last_call = stamp
+        if self.max_per_window > 0:
+            self._timestamps.append(stamp)
+
+    async def peek_wait(self) -> float:
+        async with self._lock:
+            return self._compute_wait_locked(time.monotonic())
+
+    async def try_acquire(self) -> tuple[bool, float]:
+        async with self._lock:
+            wait_for = self._compute_wait_locked(time.monotonic())
+            if wait_for <= 0.0:
+                self._record_locked()
+                return True, 0.0
+            return False, wait_for
+
     async def acquire(self) -> None:
         async with self._lock:
             while True:
-                now = time.monotonic()
-                wait_for = 0.0
-
-                if self._last_call > 0.0:
-                    elapsed = now - self._last_call
-                    if elapsed < self.min_interval_sec:
-                        wait_for = max(wait_for, self.min_interval_sec - elapsed)
-
-                if self.max_per_window > 0:
-                    while self._timestamps and now - self._timestamps[0] >= self.window_sec:
-                        self._timestamps.popleft()
-                    if len(self._timestamps) >= self.max_per_window:
-                        oldest = self._timestamps[0]
-                        wait_for = max(wait_for, (oldest + self.window_sec) - now + 0.1)
-
+                wait_for = self._compute_wait_locked(time.monotonic())
                 if wait_for <= 0.0:
-                    stamp = time.monotonic()
-                    self._last_call = stamp
-                    if self.max_per_window > 0:
-                        self._timestamps.append(stamp)
+                    self._record_locked()
                     return
 
                 await asyncio.sleep(wait_for)
@@ -310,7 +327,13 @@ class _SauceNaoSlot:
 class SauceNaoKeyPool:
     """Round-robin multi-API-key pool for SauceNAO with 30s vs 24h limit distinction."""
 
-    def __init__(self, api_keys: list[str] | None = None, short_retry_wait_cap: float = 32.0) -> None:
+    def __init__(
+        self,
+        api_keys: list[str] | None = None,
+        short_retry_wait_cap: float = 32.0,
+        auto_pause_on_rate_limit: bool = False,
+        rate_limit_cooldown_sec: float = 35.0,
+    ) -> None:
         cleaned = [k.strip() for k in (api_keys or []) if k and k.strip()]
         cleaned = list(dict.fromkeys(cleaned))
         if cleaned:
@@ -334,6 +357,8 @@ class SauceNaoKeyPool:
             self._has_explicit_keys = False
 
         self.short_retry_wait_cap = short_retry_wait_cap
+        self.auto_pause_on_rate_limit = auto_pause_on_rate_limit
+        self.rate_limit_cooldown_sec = max(1.0, float(rate_limit_cooldown_sec))
         self._lock = asyncio.Lock()
         self._cursor = 0
         self.last_event = ""
@@ -349,6 +374,20 @@ class SauceNaoKeyPool:
     @property
     def all_exhausted(self) -> bool:
         return self.remaining_key_count == 0
+
+    @property
+    def pause_remaining_sec(self) -> float:
+        if self.all_exhausted:
+            return 0.0
+        now = time.monotonic()
+        active = [s for s in self._slots if not s.daily_exhausted]
+        if any(s.cooldown_until <= now for s in active):
+            return 0.0
+        return max(min(max(0.0, s.cooldown_until - now) for s in active), 0.0)
+
+    @property
+    def is_temporarily_paused(self) -> bool:
+        return (not self.all_exhausted) and self.pause_remaining_sec > 0.0
 
     def exhausted_message(self) -> str:
         if self._has_explicit_keys:
@@ -387,19 +426,58 @@ class SauceNaoKeyPool:
             wait_sec = min(max(0.1, s.cooldown_until - now) for s in active)
             return None, min(wait_sec, self.short_retry_wait_cap)
 
+    async def _acquire_slot_nonblocking(self) -> tuple[_SauceNaoSlot | None, float]:
+        best_short_wait = 0.0
+        n = len(self._slots)
+        for offset in range(n):
+            idx = (self._cursor + offset) % n
+            slot = self._slots[idx]
+            if slot.daily_exhausted or slot.cooldown_until > time.monotonic():
+                continue
+            acquired, wait_for = await slot.limiter.try_acquire()
+            if acquired:
+                async with self._lock:
+                    self._cursor = (idx + 1) % n
+                return slot, 0.0
+            if wait_for <= 4.5:
+                if best_short_wait <= 0.0 or wait_for < best_short_wait:
+                    best_short_wait = wait_for
+            else:
+                async with self._lock:
+                    slot.cooldown_until = max(slot.cooldown_until, time.monotonic() + wait_for)
+        return None, best_short_wait
+
     async def search(self, image_bytes: bytes, proxy_url: str = "", limit: int = 5) -> list[EngineHit]:
         short_waits = 0
         tried_this_call: set[int] = set()
         while True:
-            slot, wait_sec = await self._acquire_slot()
-            if slot is None:
-                if self.all_exhausted or wait_sec <= 0.0 or short_waits >= 2:
-                    raise EngineRateLimitedError(self.exhausted_message(), is_daily_limit=True)
-                short_waits += 1
-                await asyncio.sleep(wait_sec)
-                continue
+            if self.auto_pause_on_rate_limit:
+                slot, pacing_wait = await self._acquire_slot_nonblocking()
+                if slot is None:
+                    if self.all_exhausted:
+                        raise EngineRateLimitedError(self.exhausted_message(), is_daily_limit=True)
+                    if 0.0 < pacing_wait <= 4.5 and short_waits < 1:
+                        short_waits += 1
+                        await asyncio.sleep(pacing_wait)
+                        continue
+                    rem = max(self.pause_remaining_sec, pacing_wait, 1.0)
+                    msg = (
+                        f"SauceNAO 触发速率限制，已暂时停用约 {int(math.ceil(rem))} 秒"
+                        "（其余引擎继续运行）"
+                    )
+                    async with self._lock:
+                        self.last_event = msg
+                    raise EngineRateLimitedError(msg, is_daily_limit=False, retry_after_sec=rem)
+            else:
+                slot, wait_sec = await self._acquire_slot()
+                if slot is None:
+                    if self.all_exhausted or wait_sec <= 0.0 or short_waits >= 2:
+                        raise EngineRateLimitedError(self.exhausted_message(), is_daily_limit=True)
+                    short_waits += 1
+                    await asyncio.sleep(wait_sec)
+                    continue
+                await slot.limiter.acquire()
 
-            await slot.limiter.acquire()
             try:
                 hits, quota = await search_saucenao_with_quota(
                     image_bytes=image_bytes,
@@ -419,6 +497,20 @@ class SauceNaoKeyPool:
                                 if self.remaining_key_count > 0
                                 else self.exhausted_message()
                             )
+                    if (
+                        self.auto_pause_on_rate_limit
+                        and not slot.daily_exhausted
+                        and quota.short_remaining is not None
+                        and quota.short_remaining <= 0
+                    ):
+                        slot.cooldown_until = max(
+                            slot.cooldown_until,
+                            time.monotonic() + self.rate_limit_cooldown_sec,
+                        )
+                        self.last_event = (
+                            f"SauceNAO {slot.label} 短时频次已满，"
+                            f"已暂歇 {int(math.ceil(self.rate_limit_cooldown_sec))} 秒"
+                        )
                 return hits
             except EngineRateLimitedError as exc:
                 async with self._lock:
@@ -431,21 +523,49 @@ class SauceNaoKeyPool:
                             else self.exhausted_message()
                         )
                     else:
-                        slot.cooldown_until = time.monotonic() + max(1.0, exc.retry_after_sec)
-                        self.last_event = f"SauceNAO {slot.label} 触发 30 秒频次限制，尝试切换或冷却"
+                        cooldown = (
+                            max(exc.retry_after_sec, self.rate_limit_cooldown_sec)
+                            if self.auto_pause_on_rate_limit
+                            else max(1.0, exc.retry_after_sec)
+                        )
+                        slot.cooldown_until = time.monotonic() + cooldown
+                        self.last_event = (
+                            f"SauceNAO {slot.label} 触发速率限制，已暂时停用 {int(math.ceil(cooldown))} 秒（其余引擎继续运行）"
+                            if self.auto_pause_on_rate_limit
+                            else f"SauceNAO {slot.label} 触发 30 秒频次限制，尝试切换或冷却"
+                        )
                 if self.all_exhausted:
                     raise EngineRateLimitedError(self.exhausted_message(), is_daily_limit=True) from exc
                 slot_key = id(slot)
-                if slot_key in tried_this_call and not any(
-                    not s.daily_exhausted and id(s) not in tried_this_call for s in self._slots
-                ):
-                    if short_waits >= 1:
+                if self.auto_pause_on_rate_limit:
+                    tried_this_call.add(slot_key)
+                    rem = self.pause_remaining_sec
+                    if rem > 0.0:
                         raise EngineRateLimitedError(
-                            f"SauceNAO 短时冷却中: {self.last_event}",
+                            self.last_event,
                             is_daily_limit=False,
-                            retry_after_sec=exc.retry_after_sec,
+                            retry_after_sec=rem,
                         ) from exc
-                tried_this_call.add(slot_key)
+                    if not any(
+                        not s.daily_exhausted and s.cooldown_until <= time.monotonic() and id(s) not in tried_this_call
+                        for s in self._slots
+                    ):
+                        raise EngineRateLimitedError(
+                            self.last_event,
+                            is_daily_limit=False,
+                            retry_after_sec=self.rate_limit_cooldown_sec,
+                        ) from exc
+                else:
+                    if slot_key in tried_this_call and not any(
+                        not s.daily_exhausted and id(s) not in tried_this_call for s in self._slots
+                    ):
+                        if short_waits >= 1:
+                            raise EngineRateLimitedError(
+                                f"SauceNAO 短时冷却中: {self.last_event}",
+                                is_daily_limit=False,
+                                retry_after_sec=exc.retry_after_sec,
+                            ) from exc
+                    tried_this_call.add(slot_key)
 
 
 async def search_tracemoe(

@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -47,6 +48,10 @@ class BatchProgress:
     notice: str = ""
     saucenao_exhausted: bool = False
     saucenao_alert: str = ""
+    run_id: str = ""
+    saucenao_paused: bool = False
+    saucenao_pause_remaining_sec: int = 0
+    updated_items: list[StoredBatchItem] | None = None
 
 
 ProgressCallback = Callable[[BatchProgress], None]
@@ -67,7 +72,17 @@ class BatchSearchRunner:
         self._cancel_requested = False
         self._rate_limiters = create_default_rate_limiters()
         self._suspended_engines: set[str] = set()
+        self._manual_suspended_engines: set[str] = set()
         self._saucenao_pool: SauceNaoKeyPool | None = None
+
+    def set_engine_suspended(self, engine_name: str, suspended: bool) -> None:
+        key = engine_name.strip().lower()
+        if not key:
+            return
+        if suspended:
+            self._manual_suspended_engines.add(key)
+        else:
+            self._manual_suspended_engines.discard(key)
 
     def request_pause(self) -> None:
         self._pause_requested = True
@@ -85,9 +100,21 @@ class BatchSearchRunner:
         self._pause_requested = False
         self._cancel_requested = False
         self._suspended_engines.clear()
-        self._saucenao_pool = SauceNaoKeyPool(self.config.resolved_saucenao_api_keys())
+        self._saucenao_pool = SauceNaoKeyPool(
+            self.config.resolved_saucenao_api_keys(),
+            auto_pause_on_rate_limit=self.config.saucenao_auto_pause_on_rate_limit,
+            rate_limit_cooldown_sec=self.config.saucenao_rate_limit_cooldown_sec,
+        )
 
-        def emit(stage: str, items: list[StoredBatchItem], current: str = "", notice: str = "") -> None:
+        run_id = resume_run_id or compute_run_id(inputs)
+
+        def emit(
+            stage: str,
+            items: list[StoredBatchItem],
+            current: str = "",
+            notice: str = "",
+            updated_items: list[StoredBatchItem] | None = None,
+        ) -> None:
             if on_progress is None:
                 return
             done = sum(1 for x in items if x.status == "done")
@@ -99,14 +126,23 @@ class BatchSearchRunner:
             sn_exhausted = ("saucenao" in self._suspended_engines) or (
                 self._saucenao_pool is not None and self._saucenao_pool.all_exhausted
             )
+            sn_manual_paused = "saucenao" in self._manual_suspended_engines
+            sn_cooldown = 0
+            if not sn_exhausted and self._saucenao_pool is not None:
+                sn_cooldown = int(math.ceil(self._saucenao_pool.pause_remaining_sec))
+            sn_paused = (not sn_exhausted) and (sn_manual_paused or sn_cooldown > 0)
+
             sn_alert = ""
-            if self._saucenao_pool is not None:
-                sn_alert = (
-                    self._saucenao_pool.exhausted_message()
-                    if sn_exhausted
-                    else self._saucenao_pool.last_event
-                )
-            resolved_notice = notice or (sn_alert if sn_exhausted else "")
+            if sn_exhausted and self._saucenao_pool is not None:
+                sn_alert = self._saucenao_pool.exhausted_message()
+            elif sn_manual_paused:
+                sn_alert = "⏸ 已手动停用本批 SauceNAO，其余引擎继续运行（可随时恢复）"
+            elif sn_cooldown > 0:
+                sn_alert = f"⏸ SauceNAO 触发速率限制，已暂时停用（约 {sn_cooldown} 秒后自动恢复），其余引擎继续运行"
+            elif self._saucenao_pool is not None:
+                sn_alert = self._saucenao_pool.last_event
+
+            resolved_notice = notice or (sn_alert if (sn_exhausted or sn_paused) else "")
             on_progress(
                 BatchProgress(
                     stage=stage,
@@ -120,96 +156,146 @@ class BatchSearchRunner:
                     notice=resolved_notice,
                     saucenao_exhausted=sn_exhausted,
                     saucenao_alert=sn_alert,
+                    run_id=run_id,
+                    saucenao_paused=sn_paused,
+                    saucenao_pause_remaining_sec=sn_cooldown,
+                    updated_items=updated_items,
                 )
             )
 
-        run_id = resume_run_id or compute_run_id(inputs)
         summary: ScanSummary = await asyncio.to_thread(scan_folders, inputs)
         input_label = ", ".join(str(p) for p in inputs)
         self.store.create_or_resume_run(run_id, input_label, str(output_dir), summary.items)
 
         items = self.store.list_run_items(run_id)
+        items_by_path: dict[str, StoredBatchItem] = {it.file_path: it for it in items}
+        dups_by_sha: dict[str, list[str]] = {}
+        for it in items:
+            if it.duplicate_of:
+                dups_by_sha.setdefault(it.duplicate_of, []).append(it.file_path)
+
+        already_done = [it for it in items if it.status == "done"]
         emit(
             "扫描完成",
             items,
             notice=f"共 {len(summary.items)} 张图（去重后 {summary.unique_count} 组，本地AI元数据 {summary.ai_local_count} 张）",
+            updated_items=already_done or None,
         )
 
-        # Tier 1: Process pending representatives
-        rep_pending = [it for it in items if it.duplicate_of is None and it.status != "done"]
-        sem = asyncio.Semaphore(max(1, self.config.max_concurrency))
-
-        async def _process_rep(item: StoredBatchItem) -> None:
-            if self._pause_requested or self._cancel_requested:
-                return
-            async with sem:
-                if self._pause_requested or self._cancel_requested:
-                    return
-                clue = FilenameClue.from_dict(item.filename_clue)
-                dhash_int = int(item.dhash_hex, 16) if item.dhash_hex else 0
-
-                # Stage 0.5: Filename fast-path (e.g. 151703767_p0.png, drawn_by_...)
-                if clue.matched:
-                    if self.config.enrich_filename_metadata and (
-                        clue.md5 or (clue.platform == "Pixiv" and not clue.artist)
-                    ):
-                        clue = await enrich_filename_clue(clue, self.config.proxy_url)
-
-                    if clue.high_confidence and self.config.skip_reverse_search_on_filename_match:
-                        hit = filename_clue_to_hit(clue)
-                        scored = score_image([hit], item.ai_local_note, clue)
-                        hits_dicts = [hit.to_dict()]
-                        scored_dict = scored.to_dict()
-                        self.store.save_item_result(
-                            run_id, item.file_path, "done", hits_dicts, scored_dict, clue.to_dict()
-                        )
-                        self.store.save_cache(item.sha256, dhash_int, hits_dicts, scored_dict)
-                        return
-
-                # Stage 1: Local AI generation metadata shortcut
-                if item.ai_local_note:
-                    scored = score_image([], item.ai_local_note, clue)
-                    scored_dict = scored.to_dict()
-                    self.store.save_item_result(run_id, item.file_path, "done", [], scored_dict)
-                    self.store.save_cache(item.sha256, dhash_int, [], scored_dict)
-                    return
-
-                # Cross-batch dHash cache check
-                cached = self.store.lookup_cache(item.sha256, dhash_int)
-                if cached is not None:
-                    self.store.save_item_result(
-                        run_id, item.file_path, "done", cached.engine_hits, cached.scored
-                    )
-                    return
-
-                # Tier-1 HTTP/API concurrent engines + thumbnail dHash secondary verification
-                hits = await self._run_fast_engines(Path(item.file_path), clue)
-                if self.config.enable_thumbnail_dhash_verify and dhash_int != 0:
-                    hits = await verify_ambiguous_hits(
-                        dhash_int,
-                        hits,
-                        proxy_url=self.config.proxy_url,
-                        max_hamming=self.config.thumbnail_max_hamming,
-                    )
-                scored = score_image(hits, item.ai_local_note, clue)
-                hits_dicts = [h.to_dict() for h in hits]
-                scored_dict = scored.to_dict()
-                self.store.save_item_result(
-                    run_id, item.file_path, "done", hits_dicts, scored_dict, clue.to_dict()
-                )
-                self.store.save_cache(item.sha256, dhash_int, hits_dicts, scored_dict)
-
-        for idx in range(0, len(rep_pending), max(1, self.config.max_concurrency)):
-            if self._pause_requested or self._cancel_requested:
-                break
-            chunk = rep_pending[idx : idx + max(1, self.config.max_concurrency)]
-            await asyncio.gather(*[_process_rep(it) for it in chunk])
-            items = self.store.list_run_items(run_id)
-            emit(
-                "快速引擎批搜中",
-                items,
-                current=chunk[-1].file_name if chunk else "",
+        def _commit_rep_and_dups(
+            rep_item: StoredBatchItem,
+            hits_dicts: list[dict[str, Any]],
+            scored_dict: dict[str, Any],
+            clue_dict: dict[str, Any] | None = None,
+        ) -> list[StoredBatchItem]:
+            updated_group: list[StoredBatchItem] = []
+            resolved_clue = clue_dict if clue_dict is not None else rep_item.filename_clue
+            self.store.save_item_result(
+                run_id, rep_item.file_path, "done", hits_dicts, scored_dict, resolved_clue
             )
+            updated_rep = replace(
+                items_by_path.get(rep_item.file_path, rep_item),
+                status="done",
+                engine_hits=hits_dicts,
+                scored=scored_dict,
+                filename_clue=resolved_clue,
+            )
+            items_by_path[rep_item.file_path] = updated_rep
+            updated_group.append(updated_rep)
+
+            for dup_path in dups_by_sha.get(rep_item.sha256, ()):
+                self.store.save_item_result(
+                    run_id, dup_path, "done", hits_dicts, scored_dict, resolved_clue
+                )
+                dup_prev = items_by_path.get(dup_path)
+                if dup_prev is not None:
+                    updated_dup = replace(
+                        dup_prev,
+                        status="done",
+                        engine_hits=hits_dicts,
+                        scored=scored_dict,
+                        filename_clue=resolved_clue,
+                    )
+                    items_by_path[dup_path] = updated_dup
+                    updated_group.append(updated_dup)
+            return updated_group
+
+        # Tier 1: Process pending representatives with per-image streaming queue
+        rep_pending = [it for it in items if it.duplicate_of is None and it.status != "done"]
+
+        async def _process_rep(item: StoredBatchItem) -> list[StoredBatchItem]:
+            if self._pause_requested or self._cancel_requested:
+                return []
+            clue = FilenameClue.from_dict(item.filename_clue)
+            dhash_int = int(item.dhash_hex, 16) if item.dhash_hex else 0
+
+            # Stage 0.5: Filename fast-path (e.g. 151703767_p0.png, drawn_by_...)
+            if clue.matched:
+                if self.config.enrich_filename_metadata and (
+                    clue.md5 or (clue.platform == "Pixiv" and not clue.artist)
+                ):
+                    clue = await enrich_filename_clue(clue, self.config.proxy_url)
+
+                if clue.high_confidence and self.config.skip_reverse_search_on_filename_match:
+                    hit = filename_clue_to_hit(clue)
+                    scored = score_image([hit], item.ai_local_note, clue)
+                    hits_dicts = [hit.to_dict()]
+                    scored_dict = scored.to_dict()
+                    self.store.save_cache(item.sha256, dhash_int, hits_dicts, scored_dict)
+                    return _commit_rep_and_dups(item, hits_dicts, scored_dict, clue.to_dict())
+
+            # Stage 1: Local AI generation metadata shortcut
+            if item.ai_local_note:
+                scored = score_image([], item.ai_local_note, clue)
+                scored_dict = scored.to_dict()
+                self.store.save_cache(item.sha256, dhash_int, [], scored_dict)
+                return _commit_rep_and_dups(item, [], scored_dict)
+
+            # Cross-batch dHash cache check
+            cached = self.store.lookup_cache(item.sha256, dhash_int)
+            if cached is not None:
+                return _commit_rep_and_dups(item, cached.engine_hits, cached.scored)
+
+            # Tier-1 HTTP/API concurrent engines + thumbnail dHash secondary verification
+            hits = await self._run_fast_engines(Path(item.file_path), clue)
+            if self.config.enable_thumbnail_dhash_verify and dhash_int != 0:
+                hits = await verify_ambiguous_hits(
+                    dhash_int,
+                    hits,
+                    proxy_url=self.config.proxy_url,
+                    max_hamming=self.config.thumbnail_max_hamming,
+                )
+            scored = score_image(hits, item.ai_local_note, clue)
+            hits_dicts = [h.to_dict() for h in hits]
+            scored_dict = scored.to_dict()
+            self.store.save_cache(item.sha256, dhash_int, hits_dicts, scored_dict)
+            return _commit_rep_and_dups(item, hits_dicts, scored_dict, clue.to_dict())
+
+        if rep_pending:
+            queue: asyncio.Queue[StoredBatchItem] = asyncio.Queue()
+            for it in rep_pending:
+                queue.put_nowait(it)
+            worker_count = min(max(1, self.config.max_concurrency), len(rep_pending))
+
+            async def _worker() -> None:
+                while not self._pause_requested and not self._cancel_requested:
+                    try:
+                        it = queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        return
+                    try:
+                        newly_updated = await _process_rep(it)
+                        if newly_updated:
+                            emit(
+                                "快速引擎批搜中",
+                                list(items_by_path.values()),
+                                current=it.file_name,
+                                updated_items=newly_updated,
+                            )
+                    finally:
+                        queue.task_done()
+
+            await asyncio.gather(*[_worker() for _ in range(worker_count)])
 
         # Tier 2: Playwright fallback ONLY for unmatched / ambiguous representatives
         if (
@@ -253,10 +339,14 @@ class BatchSearchRunner:
                                 hits_dicts = [h.to_dict() for h in combined]
                                 scored_dict = scored.to_dict()
                                 dhash_int = int(it.dhash_hex, 16) if it.dhash_hex else 0
-                                self.store.save_item_result(run_id, it.file_path, "done", hits_dicts, scored_dict)
                                 self.store.save_cache(it.sha256, dhash_int, hits_dicts, scored_dict)
-                                items = self.store.list_run_items(run_id)
-                                emit("浏览器补充搜图中", items, current=it.file_name)
+                                newly_updated = _commit_rep_and_dups(it, hits_dicts, scored_dict)
+                                emit(
+                                    "浏览器补充搜图中",
+                                    list(items_by_path.values()),
+                                    current=it.file_name,
+                                    updated_items=newly_updated,
+                                )
                 except Exception as exc:
                     logger.warning("Browser fallback unavailable: %s", exc)
                     emit("浏览器补搜跳过", items, notice=f"浏览器启动失败: {exc}")
@@ -293,7 +383,7 @@ class BatchSearchRunner:
             coro_factory: Callable[[], Any],
             skip_limiter: bool = False,
         ) -> list[EngineHit]:
-            if name in self._suspended_engines:
+            if name in self._suspended_engines or name in self._manual_suspended_engines:
                 return []
             try:
                 if not skip_limiter:

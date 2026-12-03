@@ -85,7 +85,7 @@ def ensure_app_icon(target: Path = ICON_PATH, force: bool = False) -> Path:
     return target
 
 
-def build_executable(regen_icon: bool = False) -> int:
+def build_executable(regen_icon: bool = False, distpath: Path | None = None) -> int:
     if importlib.util.find_spec("PyInstaller") is None:
         print(
             "PyInstaller is not installed in the active Python environment.\n"
@@ -107,6 +107,14 @@ def build_executable(regen_icon: bool = False) -> int:
         "--clean",
         "--name",
         "AcgImageTracerPC",
+    ]
+    if distpath is not None:
+        resolved_dist = Path(distpath).resolve()
+        resolved_dist.mkdir(parents=True, exist_ok=True)
+        cmd.extend(["--distpath", str(resolved_dist)])
+    else:
+        resolved_dist = ROOT / "dist"
+    cmd.extend([
         "--icon",
         str(icon_file),
         "--add-data",
@@ -129,7 +137,7 @@ def build_executable(regen_icon: bool = False) -> int:
         "bs4",
         "--hidden-import",
         "PIL.PngImagePlugin",
-    ]
+    ])
     for mod in EXCLUDED_MODULES:
         cmd.extend(["--exclude-module", mod])
     cmd.append(str(ROOT / "main.py"))
@@ -139,7 +147,7 @@ def build_executable(regen_icon: bool = False) -> int:
     if proc.returncode != 0:
         return proc.returncode
 
-    exe_path = ROOT / "dist" / "AcgImageTracerPC" / "AcgImageTracerPC.exe"
+    exe_path = resolved_dist / "AcgImageTracerPC" / "AcgImageTracerPC.exe"
     print(f"Built executable: {exe_path}")
     return 0
 
@@ -147,8 +155,9 @@ def build_executable(regen_icon: bool = False) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Package ACG Image Tracer PC into a standalone Windows .exe")
     parser.add_argument("--regen-icon", action="store_true", help="Regenerate assets/app_icon.ico before building")
+    parser.add_argument("--distpath", type=Path, default=None, help="Custom PyInstaller output dist directory")
     args = parser.parse_args()
-    return build_executable(regen_icon=args.regen_icon)
+    return build_executable(regen_icon=args.regen_icon, distpath=args.distpath)
 
 
 if __name__ == "__main__":

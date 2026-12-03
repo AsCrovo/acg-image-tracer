@@ -72,6 +72,8 @@ class PcTracerConfig:
     proxy_url: str = "http://127.0.0.1:7897"
     saucenao_api_key: str = ""
     saucenao_api_keys: list[str] = field(default_factory=list)
+    saucenao_auto_pause_on_rate_limit: bool = True
+    saucenao_rate_limit_cooldown_sec: float = 35.0
     enabled_fast_engines: list[str] = field(
         default_factory=lambda: [
             "saucenao",
