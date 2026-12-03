@@ -27,9 +27,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import com.ascrovo.acgtracer.data.FavoriteArtistEntry
 import com.ascrovo.acgtracer.data.TraceHistoryEntry
 import com.ascrovo.acgtracer.data.TraceHistoryLogic
+import com.ascrovo.acgtracer.util.WebResultExtractor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -129,7 +130,7 @@ fun HistoryFavoritesSheet(
                 }
             }
 
-            TabRow(selectedTabIndex = selectedTab) {
+            PrimaryTabRow(selectedTabIndex = selectedTab) {
                 Tab(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
@@ -377,14 +378,7 @@ private fun HistoryItemCard(
                         }
                         if (entry.sourceMethod.isNotBlank()) {
                             if (isNotEmpty()) append(" · ")
-                            append(
-                                when (entry.sourceMethod) {
-                                    "filename" -> "文件名直达"
-                                    "relay" -> "AI溯源"
-                                    "bookmark" -> "网页收藏"
-                                    else -> entry.sourceMethod
-                                },
-                            )
+                            append(WebResultExtractor.sourceMethodLabel(entry.sourceMethod))
                         }
                         if (isNotEmpty()) append(" · ")
                         append(formatTimestamp(entry.createdAtMs))

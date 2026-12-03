@@ -16,7 +16,7 @@
 - **通用系统分享与文档直选**：支持系统相册 / 截屏悬浮窗分享直达（`ACTION_SEND` / `ACTION_SEND_MULTIPLE`），以及内置 `OpenMultipleDocuments` 文件/相册选图（保留原始文件名）。
 - **文件名极速识别 + 轻量元数据补全**：自动识别 `151703767_p0.png`、`pid_`、`drawn_by_`、`yande.re`、`Konachan`、`danbooru`、`gelbooru`、`safebooru`、`twitter/x` 及 32 位 MD5；命中高置信度文件名时优先展示出处卡片并暂停网页搜图以省电省流，同时后台轻量补全画师/作品/角色信息（可在设置关闭）。
 - **13 个内置搜索引擎站源**：默认开启 7 路后台并行 WebView（SauceNAO、Ascii2d、Google 识图、Yandex、Trace.moe、搜图Bot、AnimeTrace），并按需提供 E-Hentai、Copyseeker、百度识图、IQDB、3D IQDB 与必应识图懒加载切换；内置区域裁剪重搜与 SauceNAO 限额耗尽提示。
-- **高清原图直下与本地历史 / 画师收藏**：支持直接解析并下载 Danbooru / Safebooru / Yande.re / Konachan / Gelbooru / Pixiv 原图至系统相册 `Pictures/AcgImageTracer`；自动将溯源结果（含 360px 缩略图与星标保留）保存至本地 SQLite，并支持一键收藏画师与检索过滤。
+- **高清原图直下与本地历史 / 画师收藏**：支持直接解析并下载 Danbooru / Safebooru / Yande.re / Konachan / Gelbooru / Pixiv 原图至系统相册 `Pictures/AcgImageTracer`；自动将文件名直达、WebView 各搜索引擎抓取到的 PID/出处链接（以及浏览详情页跳转识别）、AI 考据与中转结果保存至本地 SQLite 历史记录（含 360px 缩略图与星标保留），支持一键收藏画师与检索过滤。
 - **可选远程 AI 考据与按需 SSH 隧道**：平时 0 后台连接；点击「AI 溯源」后按需通过内置 SSH 隧道（或直连/本地转发端口）唤醒服务端 Flash 快筛 / Pro 联网深搜；内置 VPN/本地代理检测，防止开梯子时误走服务器中转流量。
 
 ### 2. PC 端（[`pc-app/`](pc-app)）

@@ -21,8 +21,13 @@ import android.widget.FrameLayout
 import com.ascrovo.acgtracer.data.SearchSiteConfig
 import com.ascrovo.acgtracer.data.UploadStrategy
 import com.ascrovo.acgtracer.util.PreparedSearchImage
+import com.ascrovo.acgtracer.util.WebExtractedCandidate
+import com.ascrovo.acgtracer.util.WebResultExtractor
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.io.File
@@ -81,6 +86,12 @@ class ParallelWebViewPool(
 
     private val _tabStates = MutableStateFlow<Map<String, SiteTabRuntimeState>>(emptyMap())
     val tabStates: StateFlow<Map<String, SiteTabRuntimeState>> = _tabStates.asStateFlow()
+
+    private val _extractedResults = MutableSharedFlow<Pair<PreparedSearchImage, WebExtractedCandidate>>(
+        extraBufferCapacity = 32,
+    )
+    val extractedResults: SharedFlow<Pair<PreparedSearchImage, WebExtractedCandidate>> =
+        _extractedResults.asSharedFlow()
 
     fun syncSites(sites: List<SearchSiteConfig>, activeId: String) {
         val enabledSites = sites.filter { it.enabled }.sortedBy { it.order }
@@ -364,6 +375,7 @@ class ParallelWebViewPool(
                         )
                     }
                     if (!isBootstrapPage && slot.config.id == "saucenao") {
+                        val tokenSnapshot = currentSearchToken
                         view?.evaluateJavascript(
                             "(function(){var t=document.body?document.body.innerText:'';var m=t.match(/Daily Search Limit Exceeded|Search Rate Too High/i);return m?m[0]:'';})();",
                         ) { raw ->
@@ -381,7 +393,27 @@ class ParallelWebViewPool(
                                         },
                                     )
                                 }
+                            } else {
+                                scheduleResultExtraction(slot, tokenSnapshot, delayMs = 150L)
                             }
+                        }
+                    } else if (!isBootstrapPage) {
+                        val navLink = WebResultExtractor.parseSourceLink(currentUrl)
+                        if (navLink != null && navLink.isArtworkPage) {
+                            _extractedResults.tryEmit(
+                                img to WebExtractedCandidate(
+                                    siteId = slot.config.id,
+                                    siteName = slot.config.name,
+                                    sourceUrl = navLink.canonicalUrl,
+                                    platform = navLink.platform,
+                                    pid = navLink.pid,
+                                    artist = navLink.artistHint,
+                                    title = WebResultExtractor.cleanPageTitle(view?.title.orEmpty()),
+                                    confirmedByNavigation = true,
+                                ),
+                            )
+                        } else {
+                            scheduleResultExtraction(slot, currentSearchToken, delayMs = 250L)
                         }
                     }
                 }
@@ -430,11 +462,15 @@ class ParallelWebViewPool(
                 }
                 val img = currentImage
                 if (img != null) {
-                    slots[site.id]?.uploadDispatchedForToken = currentSearchToken
+                    val slot = slots[site.id]
+                    slot?.uploadDispatchedForToken = currentSearchToken
                     updateState(site.id) {
                         it.copy(status = SiteLoadStatus.SEARCHING, message = "已自动填入当前图片")
                     }
                     filePathCallback.onReceiveValue(arrayOf(img.webContentUri))
+                    if (slot != null) {
+                        scheduleResultExtraction(slot, currentSearchToken, delayMs = 1500L)
+                    }
                     return true
                 }
                 if (onRequestManualFilePick != null) {
@@ -446,6 +482,23 @@ class ParallelWebViewPool(
         }
 
         return wv
+    }
+
+    private fun scheduleResultExtraction(slot: SiteSlot, token: String, delayMs: Long = 0L) {
+        if (token.isEmpty()) return
+        val action = Runnable {
+            if (token == currentSearchToken && currentImage != null) {
+                slot.webView.evaluateJavascript(
+                    WebViewUploadScripts.buildResultExtractScript(slot.config.id, token),
+                    null,
+                )
+            }
+        }
+        if (delayMs > 0L) {
+            slot.webView.postDelayed(action, delayMs)
+        } else {
+            slot.webView.post(action)
+        }
     }
 
     private fun updateState(siteId: String, transform: (SiteTabRuntimeState) -> SiteTabRuntimeState) {
@@ -507,6 +560,25 @@ class ParallelWebViewPool(
             updateState(siteId) {
                 it.copy(status = parsedStatus, message = detail)
             }
+            if (slot != null &&
+                (parsedStatus == SiteLoadStatus.SEARCHING || parsedStatus == SiteLoadStatus.DONE) &&
+                slot.config.uploadStrategy != UploadStrategy.DIRECT_MULTIPART_POST
+            ) {
+                val tokenSnapshot = currentSearchToken
+                slot.webView.post {
+                    scheduleResultExtraction(slot, tokenSnapshot, delayMs = 1200L)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onExtractedResults(searchToken: String, payloadJson: String) {
+            if (searchToken != currentSearchToken) return
+            val img = currentImage ?: return
+            val site = slots[siteId]?.config ?: return
+            val candidate = WebResultExtractor.parseExtractedPayload(site.id, site.name, payloadJson)
+                ?: return
+            _extractedResults.tryEmit(img to candidate)
         }
     }
 }

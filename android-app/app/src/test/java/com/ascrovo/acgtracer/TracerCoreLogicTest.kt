@@ -11,9 +11,12 @@ import com.ascrovo.acgtracer.network.OriginalImageDownloader
 import com.ascrovo.acgtracer.ui.webview.WebViewUploadScripts
 import com.ascrovo.acgtracer.util.FilenameSourceParser
 import com.ascrovo.acgtracer.util.ShareImageIngestor
+import com.ascrovo.acgtracer.util.WebExtractedCandidate
+import com.ascrovo.acgtracer.util.WebResultExtractor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -323,5 +326,136 @@ class TracerCoreLogicTest {
 
         val profileUrl = TraceHistoryLogic.guessArtistProfileUrl("ask_(askzy)", "Danbooru")
         assertTrue(profileUrl.contains("danbooru.donmai.us/posts?tags="))
+    }
+
+    @Test
+    fun webResultExtractorParsesLinksAndSitePayloadsAndRanksCandidates() {
+        assertEquals(
+            "https://danbooru.donmai.us/posts/123456",
+            WebResultExtractor.unwrapRedirectUrl("//danbooru.donmai.us/posts/123456"),
+        )
+        assertEquals(
+            "https://www.pixiv.net/artworks/151703767",
+            WebResultExtractor.unwrapRedirectUrl(
+                "https://www.google.com/url?q=https%3A%2F%2Fwww.pixiv.net%2Fartworks%2F151703767&sa=U",
+            ),
+        )
+
+        val pixivLink = WebResultExtractor.parseSourceLink("https://www.pixiv.net/en/artworks/151703767")
+        assertNotNull(pixivLink)
+        assertTrue(pixivLink!!.isArtworkPage)
+        assertEquals("Pixiv", pixivLink.platform)
+        assertEquals("151703767", pixivLink.pid)
+        assertEquals("https://www.pixiv.net/artworks/151703767", pixivLink.canonicalUrl)
+
+        val pixivLegacy = WebResultExtractor.parseSourceLink(
+            "https://www.pixiv.net/member_illust.php?mode=medium&illust_id=987654",
+        )
+        assertEquals("Pixiv", pixivLegacy?.platform)
+        assertEquals("987654", pixivLegacy?.pid)
+
+        val pixivCdn = WebResultExtractor.parseSourceLink(
+            "https://i.pximg.net/img-original/img/2026/01/01/00/00/00/151703767_p0.png",
+        )
+        assertEquals("151703767", pixivCdn?.pid)
+
+        val twitterLink = WebResultExtractor.parseSourceLink("https://twitter.com/mika_pikazo/status/1890123456789012345")
+        assertEquals("X/Twitter", twitterLink?.platform)
+        assertEquals("@mika_pikazo", twitterLink?.artistHint)
+        assertEquals("https://x.com/mika_pikazo/status/1890123456789012345", twitterLink?.canonicalUrl)
+
+        assertEquals("Danbooru", WebResultExtractor.parseSourceLink("https://danbooru.donmai.us/posts/7654321")?.platform)
+        assertEquals("Safebooru", WebResultExtractor.parseSourceLink("https://safebooru.donmai.us/posts/9988")?.platform)
+        assertEquals("Yande.re", WebResultExtractor.parseSourceLink("https://yande.re/post/show/1122334")?.platform)
+        assertEquals("Konachan", WebResultExtractor.parseSourceLink("https://konachan.com/post/show/445566")?.platform)
+        assertEquals(
+            "Gelbooru",
+            WebResultExtractor.parseSourceLink("https://gelbooru.com/index.php?page=post&s=view&id=332211")?.platform,
+        )
+        assertEquals("E-Hentai", WebResultExtractor.parseSourceLink("https://e-hentai.org/g/12345/abcdef1234/")?.platform)
+        assertEquals("Anime", WebResultExtractor.parseSourceLink("https://anilist.co/anime/21519")?.platform)
+
+        assertNull(WebResultExtractor.parseSourceLink("https://saucenao.com/search.php"))
+        assertNull(WebResultExtractor.parseSourceLink("https://ascii2d.net/search/color/abc"))
+        assertNull(WebResultExtractor.parseSourceLink("https://lens.google.com/search?p=123"))
+
+        val saucenaoLowSim = WebResultExtractor.parseExtractedPayload(
+            siteId = "saucenao",
+            siteName = "SauceNAO",
+            jsonPayload = """{"pageUrl":"https://saucenao.com/search.php","pageTitle":"SauceNAO","candidates":[{"url":"https://www.pixiv.net/artworks/111","artist":"low","similarity":42.5}]}""",
+        )
+        assertNull(saucenaoLowSim)
+
+        val saucenaoHighSim = WebResultExtractor.parseExtractedPayload(
+            siteId = "saucenao",
+            siteName = "SauceNAO",
+            jsonPayload = """{"pageUrl":"https://saucenao.com/search.php","pageTitle":"SauceNAO","candidates":[{"url":"https://www.pixiv.net/artworks/151703767","artist":"MikaPikazo","title":"Neon","similarity":95.4}]}""",
+        )
+        assertNotNull(saucenaoHighSim)
+        assertEquals("151703767", saucenaoHighSim!!.pid)
+        assertEquals(95, saucenaoHighSim.similarity)
+
+        val asciiHit = WebResultExtractor.parseExtractedPayload(
+            siteId = "ascii2d",
+            siteName = "Ascii2d",
+            jsonPayload = """{"pageUrl":"https://ascii2d.net/search/color/x","pageTitle":"Ascii2d","candidates":[{"url":"https://www.pixiv.net/artworks/888888","artist":"ask","title":"Sample"}]}""",
+        )
+        assertEquals("Pixiv", asciiHit?.platform)
+        assertEquals("ask", asciiHit?.artist)
+
+        assertNull(
+            WebResultExtractor.parseExtractedPayload(
+                siteId = "tracemoe",
+                siteName = "Trace.moe",
+                jsonPayload = """{"pageUrl":"https://trace.moe/","pageTitle":"trace.moe","candidates":[{"url":"https://anilist.co/anime/1","title":"Weak","similarity":72.0}]}""",
+            ),
+        )
+        val tracemoeHigh = WebResultExtractor.parseExtractedPayload(
+            siteId = "tracemoe",
+            siteName = "Trace.moe",
+            jsonPayload = """{"pageUrl":"https://trace.moe/","pageTitle":"trace.moe","candidates":[{"url":"https://anilist.co/anime/21519","title":"Kimi no Na wa.","similarity":93.4}]}""",
+        )
+        assertEquals(93, tracemoeHigh?.similarity)
+        assertEquals("Anime", tracemoeHigh?.platform)
+
+        val googleHit = WebResultExtractor.parseExtractedPayload(
+            siteId = "google_lens",
+            siteName = "Google识图",
+            jsonPayload = """{"pageUrl":"https://www.google.com/search?tbs=sbi:1","pageTitle":"Google","candidates":[{"url":"https://example.org/blog/1","title":"Blog"},{"url":"https://www.google.com/url?q=https%3A%2F%2Fwww.pixiv.net%2Fartworks%2F151703767","title":"Pixiv Result"}]}""",
+        )
+        assertNotNull(googleHit)
+        assertEquals("Pixiv", googleHit!!.platform)
+        assertEquals("151703767", googleHit.pid)
+
+        assertTrue(WebResultExtractor.shouldReplaceWebCandidate(googleHit, saucenaoHighSim))
+        assertFalse(WebResultExtractor.shouldReplaceWebCandidate(saucenaoHighSim, googleHit))
+
+        val navConfirmed = WebResultExtractor.parseExtractedPayload(
+            siteId = "google_lens",
+            siteName = "Google识图",
+            jsonPayload = """{"pageUrl":"https://www.pixiv.net/artworks/151703767","pageTitle":"Starry - pixiv","candidates":[]}""",
+        )
+        assertNotNull(navConfirmed)
+        assertTrue(navConfirmed!!.confirmedByNavigation)
+        assertEquals("Starry", navConfirmed.title)
+        assertTrue(WebResultExtractor.shouldReplaceWebCandidate(saucenaoHighSim, navConfirmed))
+
+        val enrichClue = WebResultExtractor.toFilenameClueForEnrichment(
+            WebExtractedCandidate(
+                siteId = "google_lens",
+                siteName = "Google识图",
+                sourceUrl = "https://www.pixiv.net/artworks/151703767",
+                platform = "Pixiv",
+                pid = "151703767",
+                artist = "",
+            ),
+        )
+        assertNotNull(enrichClue)
+        assertEquals("Pixiv", enrichClue!!.platform)
+        assertEquals("151703767", enrichClue.pid)
+
+        val script = WebViewUploadScripts.buildResultExtractScript("saucenao", "tok1")
+        assertTrue(script.contains("AcgTracerBridge.onExtractedResults"))
+        assertTrue(script.contains("tok1"))
     }
 }

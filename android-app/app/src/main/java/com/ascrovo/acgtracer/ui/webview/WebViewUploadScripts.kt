@@ -297,4 +297,256 @@ object WebViewUploadScripts {
             else -> "https://www.google.com/search?q=$encoded"
         }
     }
+
+    /**
+     * Generates a site-aware JavaScript extractor that scrapes candidate artwork URLs,
+     * artists, titles, and similarities from live search-engine DOMs and reports back via
+     * AcgTracerBridge.onExtractedResults(token, jsonPayload).
+     */
+    fun buildResultExtractScript(siteId: String, searchToken: String): String {
+        val siteIdJson = Json.encodeToString(siteId)
+        val tokenJson = Json.encodeToString(searchToken)
+
+        return """
+            (function() {
+              try {
+                if (typeof AcgTracerBridge === 'undefined' || typeof AcgTracerBridge.onExtractedResults !== 'function') {
+                  return;
+                }
+                var siteId = $siteIdJson;
+                var token = $tokenJson;
+                if (window.__acgExtractTimer) {
+                  clearInterval(window.__acgExtractTimer);
+                  window.__acgExtractTimer = null;
+                }
+                window.__acgExtractToken = token;
+
+                var ARTWORK_URL_RE = /(?:pixiv\.net\/(?:[a-z]{2}\/)?(?:artworks\/\d+|member_illust\.php\?[^#]*illust_id=\d+)|i\.pximg\.net\/.*\/\d{5,}_p\d+|(?:danbooru|safebooru)\.donmai\.us\/posts\/\d+|yande\.re\/post\/show\/\d+|konachan\.(?:com|net)\/post\/show\/\d+|gelbooru\.com\/index\.php\?[^#]*\bid=\d+|(?:x|twitter)\.com\/[A-Za-z0-9_]{1,30}\/status\/\d+|(?:e-hentai|exhentai)\.org\/g\/\d+\/[0-9a-f]+|nhentai\.net\/g\/\d+|chan\.sankakucomplex\.com\/(?:[a-z]{2}\/)?posts?\/[A-Za-z0-9]+|anilist\.co\/anime\/\d+|myanimelist\.net\/anime\/\d+|bilibili\.com\/opus\/\d+|t\.bilibili\.com\/\d+|artstation\.com\/artwork\/[A-Za-z0-9]+|zerochan\.net\/\d+|miyoushe\.com\/[^/]+\/article\/\d+)/i;
+
+                function cleanText(s) {
+                  return (s || '').replace(/\s+/g, ' ').trim();
+                }
+
+                function absUrl(href) {
+                  if (!href) return '';
+                  try { return new URL(href, location.href).href; } catch (e) { return href; }
+                }
+
+                function isArtworkLink(url) {
+                  if (!url) return false;
+                  if (ARTWORK_URL_RE.test(url)) return true;
+                  try {
+                    var decoded = decodeURIComponent(url);
+                    return ARTWORK_URL_RE.test(decoded);
+                  } catch (e) {
+                    return false;
+                  }
+                }
+
+                function extractCandidates() {
+                  var curUrl = location.href || '';
+                  if (ARTWORK_URL_RE.test(curUrl)) {
+                    return [{ url: curUrl, artist: '', title: cleanText(document.title), similarity: 100, bestMatch: true }];
+                  }
+
+                  var results = [];
+                  if (siteId === 'saucenao') {
+                    var rows = document.querySelectorAll('.result');
+                    for (var i = 0; i < rows.length; i++) {
+                      var row = rows[i];
+                      if (row.id === 'result-hidden-notification' || row.classList.contains('hidden')) continue;
+                      if (window.getComputedStyle(row).display === 'none') continue;
+                      var simEl = row.querySelector('.resultsimilarityinfo');
+                      var sim = simEl ? parseFloat(cleanText(simEl.textContent).replace('%', '')) : 0;
+                      if (!sim || isNaN(sim)) continue;
+                      var titleEl = row.querySelector('.resulttitle');
+                      var title = titleEl ? cleanText(titleEl.textContent) : '';
+                      var col = row.querySelector('.resultcontentcolumn') || row;
+                      var colText = (col.innerText || col.textContent || '');
+                      var artist = '';
+                      var artMatch = colText.match(/(?:Creator|Member|Author|Artist)\s*:\s*([^\n\r]+)/i);
+                      if (artMatch && artMatch[1]) {
+                        artist = cleanText(artMatch[1]);
+                      }
+                      var anchors = row.querySelectorAll('.resultcontentcolumn a[href], .resulttable a[href]');
+                      var bestUrl = '';
+                      var fallbackUrl = '';
+                      for (var j = 0; j < anchors.length; j++) {
+                        var href = absUrl(anchors[j].getAttribute('href') || '');
+                        if (!href || /saucenao\.com/i.test(href)) continue;
+                        if (!artist && /pixiv\.net\/(?:[a-z]{2}\/)?users\/|member\.php\?id=|x\.com\/|twitter\.com\//i.test(href)) {
+                          var aTxt = cleanText(anchors[j].textContent);
+                          if (aTxt && aTxt.length <= 60) artist = aTxt;
+                        }
+                        if (!bestUrl && isArtworkLink(href)) {
+                          bestUrl = href;
+                        } else if (!fallbackUrl) {
+                          fallbackUrl = href;
+                        }
+                      }
+                      results.push({
+                        url: bestUrl || fallbackUrl,
+                        artist: artist,
+                        title: title,
+                        similarity: sim,
+                        bestMatch: i === 0
+                      });
+                    }
+                  } else if (siteId === 'ascii2d') {
+                    var boxes = document.querySelectorAll('.item-box');
+                    for (var i = 1; i < boxes.length; i++) {
+                      var box = boxes[i];
+                      var links = box.querySelectorAll('.detail-box h6 a[href], .external a[href]');
+                      var primaryUrl = '';
+                      var title = '';
+                      var artist = '';
+                      for (var j = 0; j < links.length; j++) {
+                        var href = absUrl(links[j].getAttribute('href') || '');
+                        var txt = cleanText(links[j].textContent);
+                        if (!href || /ascii2d\.net/i.test(href)) continue;
+                        if (!primaryUrl && isArtworkLink(href)) {
+                          primaryUrl = href;
+                          if (txt) title = txt;
+                        } else if (!artist && txt && !/^(pixiv|twitter|x|detail|show)$/i.test(txt)) {
+                          artist = txt;
+                        }
+                      }
+                      if (primaryUrl) {
+                        results.push({ url: primaryUrl, artist: artist, title: title, similarity: null, bestMatch: false });
+                      }
+                    }
+                  } else if (siteId === 'iqdb' || siteId === 'iqdb_3d') {
+                    var cards = document.querySelectorAll('#pages > div');
+                    for (var i = 0; i < cards.length; i++) {
+                      var card = cards[i];
+                      var text = cleanText(card.textContent);
+                      if (/Your image/i.test(text)) continue;
+                      var th = card.querySelector('th');
+                      var thText = th ? cleanText(th.textContent) : '';
+                      var isBest = /Best match/i.test(thText);
+                      var m = text.match(/(\d+(?:\.\d+)?)%\s*similarity/i);
+                      var sim = m ? parseFloat(m[1]) : 0;
+                      var anchors = card.querySelectorAll('a[href]');
+                      for (var j = 0; j < anchors.length; j++) {
+                        var href = absUrl(anchors[j].getAttribute('href') || '');
+                        if (!href || /iqdb\.org/i.test(href)) continue;
+                        results.push({ url: href, artist: '', title: '', similarity: sim || null, bestMatch: isBest });
+                        break;
+                      }
+                    }
+                  } else if (siteId === 'tracemoe') {
+                    var links = document.querySelectorAll('a[href*="anilist.co/anime/"], a[href*="myanimelist.net/anime/"]');
+                    for (var i = 0; i < links.length; i++) {
+                      var href = absUrl(links[i].getAttribute('href') || '');
+                      var card = links[i].closest('li, div[class], article, section') || links[i].parentElement;
+                      var cardText = card ? cleanText(card.textContent) : '';
+                      var m = cardText.match(/(\d+(?:\.\d+)?)%/);
+                      var sim = m ? parseFloat(m[1]) : 0;
+                      var title = cleanText(links[i].textContent);
+                      if ((!title || /anilist|myanimelist/i.test(title)) && card) {
+                        var hEl = card.querySelector('h1, h2, h3, h4, strong, [class*="title"]');
+                        if (hEl) title = cleanText(hEl.textContent);
+                      }
+                      results.push({ url: href, artist: '', title: title, similarity: sim || null, bestMatch: i === 0 });
+                    }
+                  } else if (siteId === 'soutubot') {
+                    var blocks = document.querySelectorAll('[class*="result"], [class*="card"], [class*="item"], article');
+                    for (var i = 0; i < blocks.length; i++) {
+                      var b = blocks[i];
+                      var txt = cleanText(b.textContent);
+                      var m = txt.match(/(\d+(?:\.\d+)?)%/);
+                      if (!m) continue;
+                      var sim = parseFloat(m[1]);
+                      var anchors = b.querySelectorAll('a[href]');
+                      var target = '';
+                      var title = '';
+                      for (var j = 0; j < anchors.length; j++) {
+                        var href = absUrl(anchors[j].getAttribute('href') || '');
+                        if (!href || /soutubot\.moe/i.test(href)) continue;
+                        if (isArtworkLink(href) || !target) {
+                          target = href;
+                          title = cleanText(anchors[j].textContent) || title;
+                          if (isArtworkLink(href)) break;
+                        }
+                      }
+                      if (target) {
+                        results.push({ url: target, artist: '', title: title, similarity: sim, bestMatch: i === 0 });
+                      }
+                    }
+                  } else if (siteId === 'animetrace') {
+                    var items = document.querySelectorAll('.el-table__row, [class*="result"] [class*="item"], [class*="character"], table tr');
+                    for (var i = 0; i < items.length; i++) {
+                      var txt = cleanText(items[i].textContent);
+                      if (txt.length >= 2 && txt.length <= 120 && !/^(角色|作品|来自|相似度|Character|From)/.test(txt)) {
+                        results.push({ url: '', artist: '', title: txt, similarity: null, bestMatch: i === 0 });
+                      }
+                    }
+                  } else if (siteId === 'ehentai') {
+                    var glinks = document.querySelectorAll('a[href*="/g/"]');
+                    for (var i = 0; i < glinks.length; i++) {
+                      var href = absUrl(glinks[i].getAttribute('href') || '');
+                      if (!/(?:e-hentai|exhentai)\.org\/g\/\d+\/[0-9a-f]+/i.test(href)) continue;
+                      var gl = glinks[i].querySelector('.glink') || glinks[i];
+                      results.push({ url: href, artist: '', title: cleanText(gl.textContent), similarity: null, bestMatch: i === 0 });
+                    }
+                  } else {
+                    var anchors = document.querySelectorAll('a[href]');
+                    var seen = {};
+                    for (var i = 0; i < anchors.length; i++) {
+                      var href = absUrl(anchors[i].getAttribute('href') || '');
+                      if (!href || seen[href] || !isArtworkLink(href)) continue;
+                      seen[href] = true;
+                      var title = cleanText(anchors[i].getAttribute('aria-label') || anchors[i].textContent);
+                      if (title.length > 100) title = title.slice(0, 100);
+                      results.push({ url: href, artist: '', title: title, similarity: null, bestMatch: false });
+                      if (results.length >= 8) break;
+                    }
+                  }
+                  return results.slice(0, 8);
+                }
+
+                function tryReport() {
+                  if (window.__acgExtractToken !== token) {
+                    if (window.__acgExtractTimer) {
+                      clearInterval(window.__acgExtractTimer);
+                      window.__acgExtractTimer = null;
+                    }
+                    return true;
+                  }
+                  var cands = extractCandidates();
+                  if (cands.length > 0 || ARTWORK_URL_RE.test(location.href || '')) {
+                    AcgTracerBridge.onExtractedResults(token, JSON.stringify({
+                      pageUrl: location.href || '',
+                      pageTitle: document.title || '',
+                      candidates: cands
+                    }));
+                    if (cands.length > 0) {
+                      if (window.__acgExtractTimer) {
+                        clearInterval(window.__acgExtractTimer);
+                        window.__acgExtractTimer = null;
+                      }
+                      return true;
+                    }
+                  }
+                  return false;
+                }
+
+                if (tryReport()) return;
+
+                var isSpa = /^(tracemoe|soutubot|animetrace|google_lens|yandex|copyseeker|baidu_image|bing_visual)$/.test(siteId);
+                var maxAttempts = isSpa ? 10 : 1;
+                var intervalMs = isSpa ? 1200 : 900;
+                var attempts = 0;
+                window.__acgExtractTimer = setInterval(function() {
+                  attempts++;
+                  var done = tryReport();
+                  if (done || attempts >= maxAttempts) {
+                    clearInterval(window.__acgExtractTimer);
+                    window.__acgExtractTimer = null;
+                  }
+                }, intervalMs);
+              } catch (e) {}
+            })();
+        """.trimIndent()
+    }
 }

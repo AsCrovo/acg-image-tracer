@@ -63,6 +63,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -106,6 +107,8 @@ import com.ascrovo.acgtracer.ui.webview.WebViewUploadScripts
 import com.ascrovo.acgtracer.util.FilenameClue
 import com.ascrovo.acgtracer.util.PreparedSearchImage
 import com.ascrovo.acgtracer.util.ShareImageIngestor
+import com.ascrovo.acgtracer.util.WebExtractedCandidate
+import com.ascrovo.acgtracer.util.WebResultExtractor
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -156,6 +159,8 @@ fun MainTracerScreen(
     var enrichTriggerNonce by remember { mutableIntStateOf(0) }
     var pendingKeywordSearch by remember { mutableStateOf<Pair<String, String>?>(null) }
     var recordedFilenameHistoryIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var bestWebCandidateByImageId by remember { mutableStateOf<Map<String, WebExtractedCandidate>>(emptyMap()) }
+    val latestEnrichOnline by rememberUpdatedState(filenameMatchPrefs.enrichMetadataOnline)
 
     val effectiveClue = currentImage?.let { enrichedCluesByImageId[it.id] ?: it.filenameClue }
     // Keep pause decision bound to ingest-time confidence so background MD5 confirmation doesn't reset live WebViews.
@@ -177,6 +182,65 @@ fun MainTracerScreen(
     LaunchedEffect(enabledSites, activeSite?.id) {
         if (enabledSites.isNotEmpty()) {
             webViewPool.syncSites(sites, activeSite?.id ?: enabledSites.first().id)
+        }
+    }
+
+    LaunchedEffect(webViewPool) {
+        webViewPool.extractedResults.collect { (img, candidate) ->
+            if (img.filenameClue.matched && img.filenameClue.highConfidence && !candidate.confirmedByNavigation) {
+                return@collect
+            }
+            val prev = bestWebCandidateByImageId[img.id]
+            if (!WebResultExtractor.shouldReplaceWebCandidate(prev, candidate)) {
+                return@collect
+            }
+            bestWebCandidateByImageId = bestWebCandidateByImageId + (img.id to candidate)
+            val stableSeed = "${img.displayName}_${img.originalFile.length()}"
+            val method = if (candidate.confirmedByNavigation) "web_nav" else "web_${candidate.siteId}"
+            val fallbackTitle = if (candidate.pid.isNotBlank()) "${candidate.platform} #${candidate.pid}" else ""
+            app.historyRepository.recordTrace(
+                displayName = img.displayName,
+                imageFile = img.webSearchFile,
+                artist = candidate.artist,
+                platform = candidate.platform.ifBlank { candidate.siteName },
+                sourceUrl = candidate.sourceUrl,
+                title = candidate.title.ifBlank { fallbackTitle },
+                sourceMethod = method,
+                similarity = candidate.similarity,
+                stableSeed = stableSeed,
+            )
+            if (latestEnrichOnline && candidate.artist.isBlank()) {
+                val clueForEnrich = WebResultExtractor.toFilenameClueForEnrichment(candidate)
+                if (clueForEnrich != null) {
+                    scope.launch {
+                        val enriched = FilenameMetadataEnricher.enrich(clueForEnrich)
+                        if (enriched.artist.isNotBlank() ||
+                            enriched.title.isNotBlank() ||
+                            enriched.work.isNotBlank()
+                        ) {
+                            val currentBest = bestWebCandidateByImageId[img.id]
+                            if (currentBest != null && currentBest.sourceUrl == candidate.sourceUrl) {
+                                val merged = currentBest.copy(
+                                    artist = currentBest.artist.ifBlank { enriched.artist },
+                                    title = currentBest.title.ifBlank { enriched.title.ifBlank { enriched.work } },
+                                )
+                                bestWebCandidateByImageId = bestWebCandidateByImageId + (img.id to merged)
+                                app.historyRepository.recordTrace(
+                                    displayName = img.displayName,
+                                    imageFile = img.webSearchFile,
+                                    artist = merged.artist,
+                                    platform = merged.platform.ifBlank { merged.siteName },
+                                    sourceUrl = merged.sourceUrl,
+                                    title = merged.title.ifBlank { fallbackTitle },
+                                    sourceMethod = method,
+                                    similarity = merged.similarity,
+                                    stableSeed = stableSeed,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -333,21 +397,41 @@ fun MainTracerScreen(
     fun bookmarkCurrentTrace() {
         val img = currentImage ?: return
         val activeUrl = activeSite?.let { tabStates[it.id]?.currentUrl }.orEmpty()
+        val parsedActiveNav = if (activeUrl.isNotBlank()) {
+            WebResultExtractor.parseSourceLink(activeUrl)?.takeIf { it.isArtworkPage }
+        } else {
+            null
+        }
+        val webCand = bestWebCandidateByImageId[img.id]
         val clue = effectiveClue
         val topRelay = relayResult?.results
             ?.flatMap { eng -> eng.items.map { eng.engine to it } }
             ?.firstOrNull()
-        val resolvedUrl = activeUrl.ifBlank {
-            clue?.primaryUrl.orEmpty().ifBlank {
-                topRelay?.second?.let { it.urls.firstOrNull().orEmpty().ifBlank { it.sourceUrl } }.orEmpty()
+        val resolvedUrl = parsedActiveNav?.canonicalUrl
+            ?: webCand?.sourceUrl?.takeIf { it.isNotBlank() }
+            ?: activeUrl.ifBlank {
+                clue?.primaryUrl.orEmpty().ifBlank {
+                    topRelay?.second?.let { it.urls.firstOrNull().orEmpty().ifBlank { it.sourceUrl } }.orEmpty()
+                }
+            }
+        val resolvedArtist = clue?.artist.orEmpty().ifBlank {
+            webCand?.artist.orEmpty().ifBlank {
+                parsedActiveNav?.artistHint.orEmpty().ifBlank { topRelay?.second?.author.orEmpty() }
             }
         }
-        val resolvedArtist = clue?.artist.orEmpty().ifBlank { topRelay?.second?.author.orEmpty() }
-        val resolvedPlatform = clue?.platform.orEmpty().ifBlank {
-            activeSite?.name.orEmpty().ifBlank { topRelay?.first.orEmpty() }
-        }
+        val resolvedPlatform = parsedActiveNav?.platform
+            ?: webCand?.platform?.takeIf { it.isNotBlank() }
+            ?: clue?.platform.orEmpty().ifBlank {
+                activeSite?.name.orEmpty().ifBlank { topRelay?.first.orEmpty() }
+            }
         val resolvedTitle = clue?.title.orEmpty().ifBlank {
-            topRelay?.second?.title.orEmpty().ifBlank { img.displayName }
+            webCand?.title.orEmpty().ifBlank {
+                topRelay?.second?.title.orEmpty().ifBlank {
+                    parsedActiveNav?.let {
+                        if (it.pid.isNotBlank()) "${it.platform} #${it.pid}" else ""
+                    }.orEmpty().ifBlank { img.displayName }
+                }
+            }
         }
         scope.launch {
             app.historyRepository.recordTrace(
@@ -358,6 +442,7 @@ fun MainTracerScreen(
                 sourceUrl = resolvedUrl,
                 title = resolvedTitle,
                 sourceMethod = "bookmark",
+                similarity = webCand?.similarity ?: 0,
                 starred = true,
                 stableSeed = "${img.displayName}_${img.originalFile.length()}",
             )
@@ -866,6 +951,20 @@ fun MainTracerScreen(
                                 webSearchBypassedImageIds = webSearchBypassedImageIds - currentImage.id
                             },
                         )
+                    } else {
+                        val liveWebCand = bestWebCandidateByImageId[currentImage.id]
+                        if (liveWebCand != null) {
+                            WebResultCompactBanner(
+                                candidate = liveWebCand,
+                                isArtistFavorited = liveWebCand.artist.isNotBlank() &&
+                                    TraceHistoryLogic.normalizeArtistKey(liveWebCand.artist) in favoriteArtistKeys,
+                                onOpenSource = { url -> openExternalUrl(context, url) },
+                                onDownloadOriginal = { url, artist -> triggerDownloadOriginal(url, artist) },
+                                onFavoriteArtist = { artist, platform, url ->
+                                    triggerToggleFavoriteArtist(artist, platform, url)
+                                },
+                            )
+                        }
                     }
                     Box(
                         modifier = Modifier
@@ -1177,6 +1276,102 @@ fun MainTracerScreen(
         onRemoveFavoriteArtist = { id -> scope.launch { app.historyRepository.removeFavoriteArtist(id) } },
         onDownloadOriginal = { url, artist -> triggerDownloadOriginal(url, artist) },
     )
+}
+
+@Composable
+private fun WebResultCompactBanner(
+    candidate: WebExtractedCandidate,
+    isArtistFavorited: Boolean,
+    onOpenSource: (String) -> Unit,
+    onDownloadOriginal: (sourceUrl: String, artist: String) -> Unit,
+    onFavoriteArtist: (artist: String, platform: String, url: String) -> Unit,
+) {
+    val platformLabel = candidate.platform.ifBlank { candidate.siteName }
+    val headline = buildString {
+        append("已记入历史：")
+        append(platformLabel)
+        if (candidate.pid.isNotBlank()) append(" #${candidate.pid}")
+        if (candidate.similarity > 0) append(" (${candidate.similarity}%)")
+    }
+    val subline = listOfNotNull(
+        candidate.artist.takeIf { it.isNotBlank() }?.let { "画师:$it" },
+        candidate.title.takeIf { it.isNotBlank() },
+    ).joinToString(" · ")
+    val supportsHd = candidate.sourceUrl.isNotBlank() &&
+        OriginalImageDownloader.parseHdTargetUrl(candidate.sourceUrl) != null
+
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.78f),
+        tonalElevation = 2.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = candidate.sourceUrl.isNotBlank()) {
+                onOpenSource(candidate.sourceUrl)
+            },
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = TracerIcons.History,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.size(15.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = headline,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (subline.isNotBlank()) {
+                    Text(
+                        text = subline,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (supportsHd) {
+                TextButton(
+                    onClick = { onDownloadOriginal(candidate.sourceUrl, candidate.artist) },
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                    modifier = Modifier.defaultMinSize(minWidth = 1.dp, minHeight = 28.dp),
+                ) {
+                    Text(
+                        text = "存原图",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
+            if (candidate.artist.isNotBlank()) {
+                TextButton(
+                    onClick = { onFavoriteArtist(candidate.artist, platformLabel, candidate.sourceUrl) },
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                    modifier = Modifier.defaultMinSize(minWidth = 1.dp, minHeight = 28.dp),
+                ) {
+                    Text(
+                        text = if (isArtistFavorited) "已藏" else "收藏画师",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
+        }
+    }
 }
 
 @Composable

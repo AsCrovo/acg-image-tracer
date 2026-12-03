@@ -196,16 +196,29 @@ class TraceHistoryDatabase(
                 }
             }
 
+            val isDifferentSource = entry.sourceUrl.isNotBlank() &&
+                existingSourceUrl.isNotBlank() &&
+                entry.sourceUrl != existingSourceUrl
+            val resolvedArtist = if (isDifferentSource) entry.artist else entry.artist.ifBlank { existingArtist }
+            val resolvedPlatform = if (isDifferentSource) entry.platform else entry.platform.ifBlank { existingPlatform }
+            val resolvedSourceUrl = entry.sourceUrl.ifBlank { existingSourceUrl }
+            val resolvedTitle = if (isDifferentSource) entry.title else entry.title.ifBlank { existingTitle }
+            val resolvedSimilarity = if (isDifferentSource) {
+                entry.similarity
+            } else {
+                maxOf(entry.similarity, existingSimilarity)
+            }
+
             val values = ContentValues().apply {
                 put("image_key", entry.imageKey)
                 put("display_name", entry.displayName)
                 put("thumb_path", entry.thumbPath.ifBlank { existingThumbPath })
-                put("artist", entry.artist.ifBlank { existingArtist })
-                put("platform", entry.platform.ifBlank { existingPlatform })
-                put("source_url", entry.sourceUrl.ifBlank { existingSourceUrl })
-                put("title", entry.title.ifBlank { existingTitle })
+                put("artist", resolvedArtist)
+                put("platform", resolvedPlatform)
+                put("source_url", resolvedSourceUrl)
+                put("title", resolvedTitle)
                 put("source_method", entry.sourceMethod)
-                put("similarity", maxOf(entry.similarity, existingSimilarity))
+                put("similarity", resolvedSimilarity)
                 put("created_at_ms", if (entry.createdAtMs > 0L) entry.createdAtMs else System.currentTimeMillis())
                 put("starred", if (existingStarred || entry.starred) 1 else 0)
             }
