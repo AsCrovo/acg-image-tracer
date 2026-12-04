@@ -4,6 +4,7 @@ import android.app.Application
 import com.ascrovo.acgtracer.data.SettingsRepository
 import com.ascrovo.acgtracer.data.TraceHistoryRepository
 import com.ascrovo.acgtracer.network.OnDemandSshTunnel
+import com.ascrovo.acgtracer.network.PixivAccountClient
 import com.ascrovo.acgtracer.network.ProxyVpnDetector
 import com.ascrovo.acgtracer.network.TracerServerClient
 import org.bouncycastle.jce.provider.BouncyCastleProvider
@@ -21,6 +22,8 @@ class AcgTracerApp : Application() {
         private set
     lateinit var serverClient: TracerServerClient
         private set
+    lateinit var pixivAccountClient: PixivAccountClient
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -35,5 +38,6 @@ class AcgTracerApp : Application() {
         proxyVpnDetector = ProxyVpnDetector(this)
         sshTunnel = OnDemandSshTunnel()
         serverClient = TracerServerClient(sshTunnel)
+        pixivAccountClient = PixivAccountClient()
     }
 }

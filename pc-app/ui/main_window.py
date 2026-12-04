@@ -69,6 +69,18 @@ from core.config import (
 from core.hd_fetcher import HdDownloadResult, download_hd_image, resolve_hd_image_info
 from core.orca_bridge import OrcaBridge, OrcaDispatchResult, OrcaInstalledAgent, OrcaSessionInfo, OrcaWorktreeInfo
 from core.organizer import apply_organize_plan
+from core.social_accounts import (
+    check_pixiv_follow,
+    clear_x_profile_session,
+    has_saved_x_profile_session,
+    login_via_browser,
+    normalize_pixiv_phpsessid,
+    resolve_follow_target_from_item,
+    resolve_pixiv_author_by_pid,
+    set_pixiv_follow,
+    verify_pixiv_login,
+    x_check_or_toggle_follow,
+)
 from core.store import PcTracerStore, StoredBatchItem
 from core.win_integration import install_context_menu, is_context_menu_installed, uninstall_context_menu
 from presets.agent_presets import list_all_presets, render_prompt_template
@@ -465,6 +477,106 @@ class HdDownloadThread(QThread):
             self.done_signal.emit(HdDownloadResult(ok=False, message=f"原图下载异常: {exc}"))
 
 
+class SocialActionThread(QThread):
+    done_signal = Signal(str, dict)
+
+    def __init__(
+        self,
+        *,
+        action: str,
+        target: dict[str, str],
+        pixiv_phpsessid: str,
+        proxy_url: str,
+    ) -> None:
+        super().__init__()
+        self._action = action
+        self._target = dict(target)
+        self._phpsessid = pixiv_phpsessid
+        self._proxy_url = proxy_url
+
+    def run(self) -> None:
+        cache_key = str(self._target.get("cache_key") or "")
+        plat = str(self._target.get("platform") or "")
+
+        async def _work() -> dict[str, Any]:
+            if plat == "pixiv":
+                if self._action == "verify":
+                    info = await verify_pixiv_login(self._phpsessid, proxy_url=self._proxy_url)
+                    return {"action": "verify", "ok": True, **info}
+                uid = str(self._target.get("account_id") or "").strip()
+                fallback_pid = str(self._target.get("fallback_pid") or "").strip()
+                if not uid and fallback_pid:
+                    uid, _ = await resolve_pixiv_author_by_pid(
+                        fallback_pid,
+                        phpsessid=self._phpsessid,
+                        proxy_url=self._proxy_url,
+                    )
+                if not uid:
+                    return {"state": "error", "detail": "未能解析 Pixiv 作者 ID"}
+                if self._action == "check":
+                    res = await check_pixiv_follow(uid, self._phpsessid, proxy_url=self._proxy_url)
+                    return {
+                        "state": "following" if res.get("is_followed") else "not_following",
+                        "account_id": uid,
+                        "display_name": res.get("user_name") or "",
+                        "resolved_uid_key": f"pixiv:{uid}",
+                    }
+                follow = self._action == "follow"
+                await set_pixiv_follow(uid, follow, self._phpsessid, proxy_url=self._proxy_url)
+                return {
+                    "state": "following" if follow else "not_following",
+                    "account_id": uid,
+                    "resolved_uid_key": f"pixiv:{uid}",
+                }
+
+            handle = str(self._target.get("account_id") or "").strip()
+            res = await x_check_or_toggle_follow(
+                handle,
+                action=self._action,
+                proxy_url=self._proxy_url,
+                headless=True,
+            )
+            return {**res, "account_id": handle}
+
+        try:
+            payload = asyncio.run(_work())
+            self.done_signal.emit(cache_key, payload)
+        except Exception as exc:
+            self.done_signal.emit(cache_key, {"state": "error", "action": self._action, "detail": str(exc)})
+
+
+class SocialBrowserLoginThread(QThread):
+    done_signal = Signal(dict)
+
+    def __init__(
+        self,
+        *,
+        platform: str,
+        proxy_url: str,
+        wait_event: threading.Event,
+        cancel_event: threading.Event,
+    ) -> None:
+        super().__init__()
+        self._platform = platform
+        self._proxy_url = proxy_url
+        self._wait_event = wait_event
+        self._cancel_event = cancel_event
+
+    def run(self) -> None:
+        try:
+            res = asyncio.run(
+                login_via_browser(
+                    self._platform,
+                    self._proxy_url,
+                    self._wait_event,
+                    self._cancel_event,
+                )
+            )
+            self.done_signal.emit(res)
+        except Exception as exc:
+            self.done_signal.emit({"ok": False, "platform": self._platform, "error": str(exc)})
+
+
 class AcgTracerPcWindow(QMainWindow):
     """Main PySide6 desktop window for batch anime image tracing & Orca agent coordination."""
 
@@ -490,6 +602,12 @@ class AcgTracerPcWindow(QMainWindow):
         self._orca_refresh_worker: OrcaRefreshThread | None = None
         self._orca_dispatch_worker: OrcaDispatchThread | None = None
         self._hd_worker: HdDownloadThread | None = None
+        self._social_action_worker: SocialActionThread | None = None
+        self._social_login_worker: SocialBrowserLoginThread | None = None
+        self._social_login_wait_event: threading.Event | None = None
+        self._social_login_cancel_event: threading.Event | None = None
+        self._social_follow_cache: dict[str, dict[str, Any]] = {}
+        self._sel_follow_target: dict[str, str] | None = None
         self._sel_pid: str = ""
         self._sel_author_id: str = ""
         self._sel_username: str = ""
@@ -515,7 +633,16 @@ class AcgTracerPcWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         if self._batch_worker is not None and self._batch_worker.isRunning():
             self._batch_worker.request_pause()
-        for w in (self._batch_worker, self._orca_refresh_worker, self._orca_dispatch_worker, self._hd_worker):
+        if self._social_login_cancel_event is not None:
+            self._social_login_cancel_event.set()
+        for w in (
+            self._batch_worker,
+            self._orca_refresh_worker,
+            self._orca_dispatch_worker,
+            self._hd_worker,
+            self._social_action_worker,
+            self._social_login_worker,
+        ):
             if w is not None and w.isRunning():
                 w.wait(2000)
         super().closeEvent(event)
@@ -789,6 +916,17 @@ class AcgTracerPcWindow(QMainWindow):
         copy_row.addWidget(self.btn_open_origin)
         detail_layout.addLayout(copy_row)
 
+        social_row = QHBoxLayout()
+        social_row.setSpacing(6)
+        self.btn_social_follow = QPushButton("⭐ 关注作者")
+        self.btn_social_follow.setEnabled(False)
+        self.btn_social_follow.clicked.connect(self._on_social_follow_clicked)
+        self.social_follow_label = QLabel("选中识别出 Pixiv / X 作者的条目可查看关注状态")
+        self.social_follow_label.setStyleSheet("color: #9AA4C4; font-size: 12px;")
+        social_row.addWidget(self.btn_social_follow)
+        social_row.addWidget(self.social_follow_label, 1)
+        detail_layout.addLayout(social_row)
+
         self.detail_browser = QTextBrowser()
         self.detail_browser.setOpenExternalLinks(True)
         detail_layout.addWidget(self.detail_browser, 1)
@@ -1038,6 +1176,55 @@ class AcgTracerPcWindow(QMainWindow):
         sys_row.addWidget(btn_uninstall_ctx)
         layout.addWidget(sys_box)
 
+        social_box = QGroupBox("👤 Pixiv / X 账号联动（识别作者后直接检测已关注状态 & 一键关注）")
+        social_form = QFormLayout(social_box)
+
+        pixiv_row = QHBoxLayout()
+        self.pixiv_sess_edit = QLineEdit(self.config.pixiv_phpsessid)
+        self.pixiv_sess_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.pixiv_sess_edit.setPlaceholderText("粘贴 PHPSESSID 或点击右侧网页登录自动提取")
+        self.btn_pixiv_verify = QPushButton("验证 Pixiv")
+        self.btn_pixiv_verify.clicked.connect(self._on_verify_pixiv_cookie)
+        self.btn_pixiv_browser_login = QPushButton("🌐 浏览器登录 Pixiv")
+        self.btn_pixiv_browser_login.clicked.connect(lambda: self._start_social_browser_login("pixiv"))
+        self.btn_pixiv_clear = QPushButton("清除")
+        self.btn_pixiv_clear.clicked.connect(self._clear_pixiv_account)
+        pixiv_row.addWidget(self.pixiv_sess_edit, 1)
+        pixiv_row.addWidget(self.btn_pixiv_verify)
+        pixiv_row.addWidget(self.btn_pixiv_browser_login)
+        pixiv_row.addWidget(self.btn_pixiv_clear)
+
+        self.pixiv_account_status_label = QLabel()
+        self.x_account_status_label = QLabel()
+
+        x_row = QHBoxLayout()
+        self.btn_x_browser_login = QPushButton("🌐 浏览器登录 X")
+        self.btn_x_browser_login.clicked.connect(lambda: self._start_social_browser_login("x"))
+        self.btn_social_login_confirm = QPushButton("✅ 我已完成浏览器登录，保存")
+        self.btn_social_login_confirm.setObjectName("primaryBtn")
+        self.btn_social_login_confirm.clicked.connect(self._confirm_social_browser_login)
+        self.btn_social_login_confirm.hide()
+        self.btn_social_login_cancel = QPushButton("取消登录")
+        self.btn_social_login_cancel.clicked.connect(self._cancel_social_browser_login)
+        self.btn_social_login_cancel.hide()
+        self.btn_x_clear = QPushButton("清除 X 登录态")
+        self.btn_x_clear.clicked.connect(self._clear_x_account)
+        x_row.addWidget(self.x_account_status_label, 1)
+        x_row.addWidget(self.btn_x_browser_login)
+        x_row.addWidget(self.btn_social_login_confirm)
+        x_row.addWidget(self.btn_social_login_cancel)
+        x_row.addWidget(self.btn_x_clear)
+
+        self.chk_auto_check_follow = _ContrastCheckBox("选中 Pixiv / X 作者条目时自动检测是否已关注")
+        self.chk_auto_check_follow.setChecked(self.config.auto_check_follow_status)
+
+        social_form.addRow("Pixiv 会话:", pixiv_row)
+        social_form.addRow("Pixiv 状态:", self.pixiv_account_status_label)
+        social_form.addRow("X (Twitter):", x_row)
+        social_form.addRow("", self.chk_auto_check_follow)
+        self._refresh_social_account_status_labels()
+        layout.addWidget(social_box)
+
         btn_save_cfg = QPushButton("💾 保存设置")
         btn_save_cfg.setObjectName("primaryBtn")
         btn_save_cfg.clicked.connect(self._save_settings_from_ui)
@@ -1123,6 +1310,8 @@ class AcgTracerPcWindow(QMainWindow):
         self.config.enable_browser_fallback = self.chk_browser_fallback.isChecked()
         self.config.enabled_browser_engines = [k for k, cb in self.browser_engine_checks.items() if cb.isChecked()]
         self.config.browser_headless = self.chk_headless.isChecked()
+        self.config.pixiv_phpsessid = normalize_pixiv_phpsessid(self.pixiv_sess_edit.text())
+        self.config.auto_check_follow_status = self.chk_auto_check_follow.isChecked()
         if include_orca:
             self.config.organize_mode = str(self.mode_combo.currentData() or "copy")
             self.config.default_output_dir = self.output_edit.text().strip()
@@ -1561,6 +1750,19 @@ class AcgTracerPcWindow(QMainWindow):
         self.btn_open_origin.setEnabled(bool(origin_url))
         self.btn_open_origin.setToolTip(f"打开原始出处: {origin_url}" if origin_url else "暂无可打开的出处链接")
 
+        self._sel_follow_target = resolve_follow_target_from_item(scored, clue, it.engine_hits)
+        self._refresh_social_follow_ui()
+        if self._sel_follow_target is not None and self.chk_auto_check_follow.isChecked():
+            ck = self._sel_follow_target.get("cache_key") or ""
+            plat = self._sel_follow_target.get("platform") or ""
+            is_linked = (
+                bool(normalize_pixiv_phpsessid(self.pixiv_sess_edit.text()))
+                if plat == "pixiv"
+                else (self.config.x_account_linked or has_saved_x_profile_session())
+            )
+            if is_linked and ck and ck not in self._social_follow_cache:
+                self._launch_social_action("check", self._sel_follow_target)
+
         reason_text = scored.get("reason") or "-"
         lines = [
             f"<h3>{it.file_name}</h3>",
@@ -1751,6 +1953,244 @@ class AcgTracerPcWindow(QMainWindow):
             QMessageBox.information(self, "高清原图完成", res.message)
         else:
             QMessageBox.warning(self, "未能下载原图", res.message)
+
+    def _refresh_social_account_status_labels(self) -> None:
+        sess = normalize_pixiv_phpsessid(self.pixiv_sess_edit.text())
+        if sess:
+            acc = self.config.pixiv_account_name or "已填写会话"
+            self.pixiv_account_status_label.setText(f"🟢 {acc}（仅存于本机）")
+        else:
+            self.pixiv_account_status_label.setText("⚪ 未登录（仅用于检测关注状态与一键关注）")
+
+        if self.config.x_account_linked or has_saved_x_profile_session():
+            self.x_account_status_label.setText("🟢 已保存本机浏览器会话")
+        else:
+            self.x_account_status_label.setText("⚪ 未登录（点右侧在本地浏览器登录）")
+
+    def _on_verify_pixiv_cookie(self) -> None:
+        sess = normalize_pixiv_phpsessid(self.pixiv_sess_edit.text())
+        if not sess:
+            QMessageBox.warning(self, "请先输入 Cookie", "请粘贴 Pixiv PHPSESSID 或点击「🌐 浏览器登录 Pixiv」。")
+            return
+        self.pixiv_sess_edit.setText(sess)
+        self.btn_pixiv_verify.setEnabled(False)
+        self.pixiv_account_status_label.setText("⏳ 正在验证 Pixiv 登录状态...")
+        self._launch_social_action(
+            "verify",
+            {"platform": "pixiv", "cache_key": "__verify_pixiv__"},
+            phpsessid=sess,
+        )
+
+    def _clear_pixiv_account(self) -> None:
+        self.pixiv_sess_edit.setText("")
+        self.config.pixiv_phpsessid = ""
+        self.config.pixiv_account_name = ""
+        self._social_follow_cache = {k: v for k, v in self._social_follow_cache.items() if not k.startswith("pixiv:")}
+        self.config.save(DEFAULT_CONFIG_PATH)
+        self._refresh_social_account_status_labels()
+        self._refresh_social_follow_ui()
+
+    def _clear_x_account(self) -> None:
+        clear_x_profile_session()
+        self.config.x_account_linked = False
+        self._social_follow_cache = {k: v for k, v in self._social_follow_cache.items() if not k.startswith("x:")}
+        self.config.save(DEFAULT_CONFIG_PATH)
+        self._refresh_social_account_status_labels()
+        self._refresh_social_follow_ui()
+
+    def _start_social_browser_login(self, platform: str) -> None:
+        if self._social_login_worker is not None and self._social_login_worker.isRunning():
+            return
+        self._social_login_wait_event = threading.Event()
+        self._social_login_cancel_event = threading.Event()
+        self.btn_pixiv_browser_login.setEnabled(False)
+        self.btn_x_browser_login.setEnabled(False)
+        self.btn_social_login_confirm.show()
+        self.btn_social_login_cancel.show()
+        label = "Pixiv" if platform == "pixiv" else "X"
+        self.stats_label.setText(f"已弹出 {label} 登录窗口，请在浏览器中完成登录后点击设置页「✅ 我已完成浏览器登录，保存」")
+        self._social_login_worker = SocialBrowserLoginThread(
+            platform=platform,
+            proxy_url=self.proxy_edit.text().strip(),
+            wait_event=self._social_login_wait_event,
+            cancel_event=self._social_login_cancel_event,
+        )
+        self._social_login_worker.done_signal.connect(self._on_social_browser_login_done)
+        self._social_login_worker.start()
+
+    def _confirm_social_browser_login(self) -> None:
+        if self._social_login_wait_event is not None:
+            self._social_login_wait_event.set()
+            self.btn_social_login_confirm.setEnabled(False)
+
+    def _cancel_social_browser_login(self) -> None:
+        if self._social_login_cancel_event is not None:
+            self._social_login_cancel_event.set()
+
+    def _on_social_browser_login_done(self, res: dict[str, Any]) -> None:
+        self.btn_pixiv_browser_login.setEnabled(True)
+        self.btn_x_browser_login.setEnabled(True)
+        self.btn_social_login_confirm.setEnabled(True)
+        self.btn_social_login_confirm.hide()
+        self.btn_social_login_cancel.hide()
+
+        if res.get("cancelled"):
+            self.stats_label.setText("已取消浏览器登录")
+            return
+        if not res.get("ok"):
+            QMessageBox.warning(self, "登录同步未完成", str(res.get("error") or "未能检测到登录 Cookie"))
+            return
+
+        if res.get("platform") == "pixiv":
+            sess = str(res.get("phpsessid") or "")
+            name = str(res.get("user_name") or res.get("user_id") or "已登录")
+            self.pixiv_sess_edit.setText(sess)
+            self.config.pixiv_phpsessid = sess
+            self.config.pixiv_account_name = name
+            self._social_follow_cache = {k: v for k, v in self._social_follow_cache.items() if not k.startswith("pixiv:")}
+            self.config.save(DEFAULT_CONFIG_PATH)
+            self._refresh_social_account_status_labels()
+            self._refresh_social_follow_ui()
+            QMessageBox.information(self, "Pixiv 已联动", f"已连接 Pixiv 账号：{name}")
+        else:
+            self.config.x_account_linked = True
+            self._social_follow_cache = {k: v for k, v in self._social_follow_cache.items() if not k.startswith("x:")}
+            self.config.save(DEFAULT_CONFIG_PATH)
+            self._refresh_social_account_status_labels()
+            self._refresh_social_follow_ui()
+            QMessageBox.information(self, "X 已联动", "已保存 X 浏览器会话，现在可检测并直接关注作者。")
+
+    def _refresh_social_follow_ui(self) -> None:
+        target = self._sel_follow_target
+        if target is None:
+            self.btn_social_follow.setEnabled(False)
+            self.btn_social_follow.setText("⭐ 关注作者")
+            self.btn_social_follow.setObjectName("")
+            self.social_follow_label.setText("当前条目尚无可直接关注的 Pixiv / X 作者")
+            return
+
+        plat = target.get("platform") or ""
+        plat_label = "Pixiv" if plat == "pixiv" else "X"
+        disp = target.get("display_name") or target.get("account_id") or plat_label
+        is_linked = (
+            bool(normalize_pixiv_phpsessid(self.pixiv_sess_edit.text()))
+            if plat == "pixiv"
+            else (self.config.x_account_linked or has_saved_x_profile_session())
+        )
+        if not is_linked:
+            self.btn_social_follow.setEnabled(True)
+            self.btn_social_follow.setText(f"🔑 绑定 {plat_label} 账号")
+            self.social_follow_label.setText(f"识别到 {plat_label} 作者「{disp}」，绑定账号后可直接检测并关注")
+            return
+
+        entry = self._social_follow_cache.get(target.get("cache_key") or "")
+        st = (entry or {}).get("state") or "idle"
+        if st in ("checking", "updating"):
+            self.btn_social_follow.setEnabled(False)
+            self.btn_social_follow.setText("⏳ 检测中..." if st == "checking" else "⏳ 提交中...")
+            self.social_follow_label.setText(f"正在查询 {plat_label} 作者「{disp}」...")
+        elif st == "following":
+            self.btn_social_follow.setEnabled(True)
+            self.btn_social_follow.setText(f"✓ 已关注 {plat_label}")
+            self.social_follow_label.setText(f"已关注 {plat_label} 作者「{disp}」（再次点击可取消关注）")
+        elif st == "not_following":
+            self.btn_social_follow.setEnabled(True)
+            self.btn_social_follow.setText(f"+ 关注 {plat_label} 作者")
+            self.social_follow_label.setText(f"尚未关注 {plat_label} 作者「{disp}」")
+        elif st in ("need_interaction", "error"):
+            self.btn_social_follow.setEnabled(True)
+            self.btn_social_follow.setText("🔄 重试关注/检测")
+            self.social_follow_label.setText(str((entry or {}).get("detail") or f"检测 {plat_label} 关注失败"))
+        else:
+            self.btn_social_follow.setEnabled(True)
+            self.btn_social_follow.setText(f"🔍 检测 {plat_label} 关注")
+            self.social_follow_label.setText(f"识别到 {plat_label} 作者「{disp}」，点击检测是否已关注")
+
+    def _launch_social_action(
+        self,
+        action: str,
+        target: dict[str, str],
+        *,
+        phpsessid: str | None = None,
+    ) -> None:
+        if self._social_action_worker is not None and self._social_action_worker.isRunning():
+            return
+        ck = str(target.get("cache_key") or "")
+        if action in ("check", "follow", "unfollow") and ck:
+            self._social_follow_cache[ck] = {"state": "checking" if action == "check" else "updating"}
+            if self._sel_follow_target and self._sel_follow_target.get("cache_key") == ck:
+                self._refresh_social_follow_ui()
+
+        sess = phpsessid if phpsessid is not None else normalize_pixiv_phpsessid(self.pixiv_sess_edit.text())
+        self._social_action_worker = SocialActionThread(
+            action=action,
+            target=target,
+            pixiv_phpsessid=sess,
+            proxy_url=self.proxy_edit.text().strip(),
+        )
+        self._social_action_worker.done_signal.connect(self._on_social_action_done)
+        self._social_action_worker.start()
+
+    def _on_social_action_done(self, cache_key: str, res: dict[str, Any]) -> None:
+        if cache_key == "__verify_pixiv__":
+            self.btn_pixiv_verify.setEnabled(True)
+            if res.get("ok"):
+                name = str(res.get("user_name") or res.get("user_id") or "已认证")
+                self.config.pixiv_phpsessid = str(res.get("phpsessid") or "")
+                self.config.pixiv_account_name = name
+                self._social_follow_cache = {k: v for k, v in self._social_follow_cache.items() if not k.startswith("pixiv:")}
+                self.config.save(DEFAULT_CONFIG_PATH)
+                self._refresh_social_account_status_labels()
+                self._refresh_social_follow_ui()
+                QMessageBox.information(self, "Pixiv 验证成功", f"已连接 Pixiv 账号：{name}")
+            else:
+                self.pixiv_account_status_label.setText(f"❌ {res.get('detail') or '验证失败'}")
+            return
+
+        if cache_key:
+            self._social_follow_cache[cache_key] = res
+        resolved_uid_key = str(res.get("resolved_uid_key") or "").strip()
+        if resolved_uid_key:
+            self._social_follow_cache[resolved_uid_key] = res
+        if res.get("state") == "not_linked":
+            self.config.x_account_linked = False
+            self._refresh_social_account_status_labels()
+        self._refresh_social_follow_ui()
+
+    def _on_social_follow_clicked(self) -> None:
+        target = self._sel_follow_target
+        if target is None:
+            return
+        plat = target.get("platform") or ""
+        is_linked = (
+            bool(normalize_pixiv_phpsessid(self.pixiv_sess_edit.text()))
+            if plat == "pixiv"
+            else (self.config.x_account_linked or has_saved_x_profile_session())
+        )
+        if not is_linked:
+            self.tabs.setCurrentIndex(2)
+            QMessageBox.information(
+                self,
+                "请先绑定账号",
+                f"请先在「3. 引擎与代理设置」中完成 {'Pixiv' if plat == 'pixiv' else 'X'} 账号登录，然后返回即可直接关注。",
+            )
+            return
+
+        entry = self._social_follow_cache.get(target.get("cache_key") or "")
+        st = (entry or {}).get("state") or "idle"
+        if st == "following":
+            disp = target.get("display_name") or target.get("account_id") or ""
+            ans = QMessageBox.question(
+                self,
+                "确认取消关注",
+                f"确定要在 {'Pixiv' if plat == 'pixiv' else 'X'} 取消关注「{disp}」吗？",
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self._launch_social_action("unfollow", target)
+        elif st == "not_following":
+            self._launch_social_action("follow", target)
+        else:
+            self._launch_social_action("check", target)
 
     def _open_selected_in_ascii2d(self) -> None:
         it = self._selected_item()

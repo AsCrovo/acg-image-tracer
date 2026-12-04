@@ -34,6 +34,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -86,13 +87,16 @@ import com.ascrovo.acgtracer.data.RelaySafetyPolicy
 import com.ascrovo.acgtracer.data.RelaySettings
 import com.ascrovo.acgtracer.data.SearchSiteConfig
 import com.ascrovo.acgtracer.data.ServerConnectionSettings
+import com.ascrovo.acgtracer.data.SocialAccountSettings
 import com.ascrovo.acgtracer.data.TraceHistoryLogic
 import com.ascrovo.acgtracer.network.FilenameMetadataEnricher
 import com.ascrovo.acgtracer.network.OriginalImageDownloader
+import com.ascrovo.acgtracer.network.PixivAccountClient
 import com.ascrovo.acgtracer.network.ProxyRelayResponse
 import com.ascrovo.acgtracer.network.Stage1Result
 import com.ascrovo.acgtracer.network.Stage2Result
 import com.ascrovo.acgtracer.ui.components.AiAssistBottomSheet
+import com.ascrovo.acgtracer.ui.components.AuthorFollowActionPill
 import com.ascrovo.acgtracer.ui.components.CopyableIdChipsRow
 import com.ascrovo.acgtracer.ui.components.FilenameMatchCompactBanner
 import com.ascrovo.acgtracer.ui.components.FilenameMatchPrimaryView
@@ -101,16 +105,23 @@ import com.ascrovo.acgtracer.ui.components.ImageCropDialog
 import com.ascrovo.acgtracer.ui.components.RelayResultsSheet
 import com.ascrovo.acgtracer.ui.components.ServerSettingsSheet
 import com.ascrovo.acgtracer.ui.components.SiteManagerSheet
+import com.ascrovo.acgtracer.ui.components.SocialWebDialog
 import com.ascrovo.acgtracer.ui.components.TracerIcons
 import com.ascrovo.acgtracer.ui.components.formatTrafficSize
 import com.ascrovo.acgtracer.ui.components.openExternalUrl
 import com.ascrovo.acgtracer.ui.webview.ParallelWebViewPool
 import com.ascrovo.acgtracer.ui.webview.SiteLoadStatus
 import com.ascrovo.acgtracer.ui.webview.WebViewUploadScripts
+import com.ascrovo.acgtracer.ui.webview.XWebSessionHelper
 import com.ascrovo.acgtracer.util.ExternalAppLauncher
 import com.ascrovo.acgtracer.util.FilenameClue
+import com.ascrovo.acgtracer.util.FollowCheckState
+import com.ascrovo.acgtracer.util.FollowTarget
+import com.ascrovo.acgtracer.util.FollowUiState
 import com.ascrovo.acgtracer.util.PreparedSearchImage
 import com.ascrovo.acgtracer.util.ShareImageIngestor
+import com.ascrovo.acgtracer.util.SocialFollowLogic
+import com.ascrovo.acgtracer.util.SocialPlatform
 import com.ascrovo.acgtracer.util.WebExtractedCandidate
 import com.ascrovo.acgtracer.util.WebResultExtractor
 import kotlinx.coroutines.launch
@@ -145,6 +156,9 @@ fun MainTracerScreen(
     val appLaunchPrefs by app.settingsRepository.appLaunchSettingsFlow.collectAsState(
         initial = AppLaunchSettings(),
     )
+    val socialAccountPrefs by app.settingsRepository.socialAccountSettingsFlow.collectAsState(
+        initial = SocialAccountSettings(),
+    )
     val proxyVpnStatus by app.proxyVpnDetector.status.collectAsState()
     val tunnelStatus by app.sshTunnel.status.collectAsState()
     val historyEntries by app.historyRepository.historyFlow.collectAsState()
@@ -170,6 +184,16 @@ fun MainTracerScreen(
     var enrichingWebImageId by remember { mutableStateOf<String?>(null) }
     val latestEnrichOnline by rememberUpdatedState(filenameMatchPrefs.enrichMetadataOnline)
     val latestAppLaunchPrefs by rememberUpdatedState(appLaunchPrefs)
+    val latestSocialPrefs by rememberUpdatedState(socialAccountPrefs)
+
+    val xWebHelper = remember { XWebSessionHelper(context) }
+    var followStatesByKey by remember { mutableStateOf<Map<String, FollowUiState>>(emptyMap()) }
+    var resolvedPixivUidByPid by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var pendingUnfollowTarget by remember { mutableStateOf<FollowTarget?>(null) }
+    var activeSocialLoginPlatform by remember { mutableStateOf<SocialPlatform?>(null) }
+    var activeInAppXTarget by remember { mutableStateOf<FollowTarget?>(null) }
+    var pixivVerifyLoading by remember { mutableStateOf(false) }
+    var pixivVerifyMessage by remember { mutableStateOf<String?>(null) }
 
     val effectiveClue = currentImage?.let { enrichedCluesByImageId[it.id] ?: it.filenameClue }
     // Keep pause decision bound to ingest-time confidence so background MD5 confirmation doesn't reset live WebViews.
@@ -200,7 +224,203 @@ fun MainTracerScreen(
     }
 
     DisposableEffect(Unit) {
-        onDispose { webViewPool.destroyAll() }
+        onDispose {
+            webViewPool.destroyAll()
+            xWebHelper.destroy()
+        }
+    }
+
+    fun isSocialLinked(platform: SocialPlatform): Boolean = when (platform) {
+        SocialPlatform.PIXIV -> latestSocialPrefs.isPixivLinked
+        SocialPlatform.X -> latestSocialPrefs.isXLinked || xWebHelper.isXCookiePresent()
+    }
+
+    fun resolveFollowUiState(target: FollowTarget?): FollowUiState {
+        if (target == null) return FollowUiState()
+        if (!isSocialLinked(target.platform)) {
+            return FollowUiState(FollowCheckState.NOT_LINKED)
+        }
+        followStatesByKey[target.cacheKey]?.let { return it }
+        if (target.platform == SocialPlatform.PIXIV && target.accountId.isBlank() && target.fallbackPid.isNotBlank()) {
+            resolvedPixivUidByPid[target.fallbackPid]?.let { uid ->
+                followStatesByKey["pixiv:$uid"]?.let { return it }
+            }
+        }
+        return FollowUiState(FollowCheckState.IDLE)
+    }
+
+    fun triggerCheckFollow(target: FollowTarget, forceRefresh: Boolean = false) {
+        if (!isSocialLinked(target.platform)) {
+            followStatesByKey = followStatesByKey + (target.cacheKey to FollowUiState(FollowCheckState.NOT_LINKED))
+            return
+        }
+        val prevState = resolveFollowUiState(target).state
+        if (prevState == FollowCheckState.CHECKING || prevState == FollowCheckState.UPDATING) return
+        followStatesByKey = followStatesByKey + (target.cacheKey to FollowUiState(FollowCheckState.CHECKING))
+
+        scope.launch {
+            if (target.platform == SocialPlatform.PIXIV) {
+                val sess = latestSocialPrefs.pixivPhpSessId
+                var uid = target.accountId
+                if (uid.isBlank() && target.fallbackPid.isNotBlank()) {
+                    uid = resolvedPixivUidByPid[target.fallbackPid].orEmpty()
+                    if (uid.isBlank()) {
+                        val resolved = app.pixivAccountClient.resolveAuthorIdByPid(target.fallbackPid, sess)
+                        if (resolved != null) {
+                            uid = resolved.first
+                            resolvedPixivUidByPid = resolvedPixivUidByPid + (target.fallbackPid to uid)
+                        }
+                    }
+                }
+                if (uid.isBlank()) {
+                    followStatesByKey = followStatesByKey + (
+                        target.cacheKey to FollowUiState(FollowCheckState.ERROR, "未解析出 Pixiv 作者 ID")
+                    )
+                    return@launch
+                }
+                val res = app.pixivAccountClient.checkFollowStatus(uid, sess, forceRefresh)
+                val uiState = res.fold(
+                    onSuccess = { info ->
+                        FollowUiState(
+                            state = if (info.isFollowed) FollowCheckState.FOLLOWING else FollowCheckState.NOT_FOLLOWING,
+                            resolvedUserId = uid,
+                            resolvedName = info.userName,
+                        )
+                    },
+                    onFailure = { exc ->
+                        FollowUiState(FollowCheckState.ERROR, exc.message ?: "检测失败", resolvedUserId = uid)
+                    },
+                )
+                followStatesByKey = followStatesByKey + ("pixiv:$uid" to uiState) + (target.cacheKey to uiState)
+            } else {
+                val st = xWebHelper.checkFollowStatus(target.accountId, forceRefresh)
+                followStatesByKey = followStatesByKey + (target.cacheKey to st)
+            }
+        }
+    }
+
+    fun triggerFollowMutation(target: FollowTarget, follow: Boolean) {
+        if (!isSocialLinked(target.platform)) {
+            activeSocialLoginPlatform = target.platform
+            return
+        }
+        followStatesByKey = followStatesByKey + (target.cacheKey to FollowUiState(FollowCheckState.UPDATING))
+        scope.launch {
+            if (target.platform == SocialPlatform.PIXIV) {
+                val sess = latestSocialPrefs.pixivPhpSessId
+                var uid = target.accountId.ifBlank { resolvedPixivUidByPid[target.fallbackPid].orEmpty() }
+                if (uid.isBlank() && target.fallbackPid.isNotBlank()) {
+                    val resolved = app.pixivAccountClient.resolveAuthorIdByPid(target.fallbackPid, sess)
+                    if (resolved != null) {
+                        uid = resolved.first
+                        resolvedPixivUidByPid = resolvedPixivUidByPid + (target.fallbackPid to uid)
+                    }
+                }
+                if (uid.isBlank()) {
+                    followStatesByKey = followStatesByKey + (
+                        target.cacheKey to FollowUiState(FollowCheckState.ERROR, "未解析出 Pixiv 作者 ID")
+                    )
+                    snackbarHostState.showSnackbar("未解析出 Pixiv 作者 ID，请重试")
+                    return@launch
+                }
+                val res = app.pixivAccountClient.setFollow(uid, follow, sess)
+                res.fold(
+                    onSuccess = {
+                        val next = FollowUiState(
+                            state = if (follow) FollowCheckState.FOLLOWING else FollowCheckState.NOT_FOLLOWING,
+                            resolvedUserId = uid,
+                        )
+                        followStatesByKey = followStatesByKey + ("pixiv:$uid" to next) + (target.cacheKey to next)
+                        snackbarHostState.showSnackbar(
+                            if (follow) "已关注 Pixiv 作者 ($uid)" else "已取消关注 Pixiv 作者 ($uid)",
+                        )
+                    },
+                    onFailure = { exc ->
+                        val next = FollowUiState(FollowCheckState.ERROR, exc.message ?: "操作失败", resolvedUserId = uid)
+                        followStatesByKey = followStatesByKey + ("pixiv:$uid" to next) + (target.cacheKey to next)
+                        snackbarHostState.showSnackbar("Pixiv 操作失败：${exc.message}")
+                    },
+                )
+            } else {
+                val st = xWebHelper.performFollowAction(target.accountId, follow)
+                followStatesByKey = followStatesByKey + (target.cacheKey to st)
+                if (st.state == FollowCheckState.NEED_INTERACTION) {
+                    activeInAppXTarget = target
+                } else if (st.state == FollowCheckState.FOLLOWING || st.state == FollowCheckState.NOT_FOLLOWING) {
+                    snackbarHostState.showSnackbar(
+                        if (st.state == FollowCheckState.FOLLOWING) {
+                            "已在 X 关注 @${target.accountId}"
+                        } else {
+                            "已取消关注 @${target.accountId}"
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    fun verifyAndSavePixivSession(rawCookie: String) {
+        val cleaned = PixivAccountClient.normalizePhpSessId(rawCookie)
+        if (cleaned.isBlank()) {
+            pixivVerifyMessage = "❌ 未识别到 PHPSESSID，请完成网页登录或粘贴完整 Cookie"
+            return
+        }
+        scope.launch {
+            pixivVerifyLoading = true
+            pixivVerifyMessage = null
+            try {
+                val res = app.pixivAccountClient.verifyLogin(cleaned)
+                res.fold(
+                    onSuccess = { identity ->
+                        app.pixivAccountClient.clearCache()
+                        app.settingsRepository.saveSocialAccountSettings(
+                            latestSocialPrefs.copy(
+                                pixivPhpSessId = cleaned,
+                                pixivAccountName = identity.userName.ifBlank { "UID:${identity.userId}" },
+                                pixivUserId = identity.userId,
+                            ),
+                        )
+                        followStatesByKey = followStatesByKey.filterKeys { !it.startsWith("pixiv:") }
+                        pixivVerifyMessage = "✅ Pixiv 已登录：${identity.userName.ifBlank { identity.userId }}"
+                        snackbarHostState.showSnackbar(pixivVerifyMessage!!)
+                    },
+                    onFailure = { exc ->
+                        pixivVerifyMessage = "❌ ${exc.message}"
+                    },
+                )
+            } finally {
+                pixivVerifyLoading = false
+            }
+        }
+    }
+
+    fun disconnectSocialAccount(platform: SocialPlatform) {
+        scope.launch {
+            if (platform == SocialPlatform.PIXIV) {
+                xWebHelper.expirePixivCookies()
+                app.pixivAccountClient.clearCache()
+                app.settingsRepository.saveSocialAccountSettings(
+                    latestSocialPrefs.copy(
+                        pixivPhpSessId = "",
+                        pixivAccountName = "",
+                        pixivUserId = "",
+                    ),
+                )
+                followStatesByKey = followStatesByKey.filterKeys { !it.startsWith("pixiv:") }
+                pixivVerifyMessage = null
+                snackbarHostState.showSnackbar("已退出 Pixiv 账号联动")
+            } else {
+                xWebHelper.expireXCookies()
+                app.settingsRepository.saveSocialAccountSettings(
+                    latestSocialPrefs.copy(
+                        xLoggedIn = false,
+                        xAccountHandle = "",
+                    ),
+                )
+                followStatesByKey = followStatesByKey.filterKeys { !it.startsWith("x:") }
+                snackbarHostState.showSnackbar("已清除 X 登录态")
+            }
+        }
     }
 
     LaunchedEffect(enabledSites, activeSite?.id) {
@@ -294,6 +514,56 @@ fun MainTracerScreen(
                     }
                 }
             }
+        }
+    }
+
+    val currentLiveWebCandidate = currentImage?.let { bestWebCandidateByImageId[it.id] }
+    val activeFollowTarget = remember(
+        currentImage?.id,
+        effectiveClue,
+        currentLiveWebCandidate,
+        shouldPauseWebSearch,
+    ) {
+        if (currentImage == null) {
+            null
+        } else if (shouldPauseWebSearch || effectiveClue?.matched == true) {
+            val c = effectiveClue ?: currentImage.filenameClue
+            SocialFollowLogic.resolveFollowTarget(
+                platform = c.platform,
+                originalPlatform = c.originalPlatform,
+                authorId = c.authorId,
+                artist = c.artist,
+                pid = c.pid,
+                primaryUrl = c.primaryUrl,
+                secondaryUrl = c.postUrl,
+            )
+        } else if (currentLiveWebCandidate != null) {
+            SocialFollowLogic.resolveFollowTarget(
+                platform = currentLiveWebCandidate.platform,
+                originalPlatform = currentLiveWebCandidate.originalPlatform,
+                authorId = currentLiveWebCandidate.authorId,
+                artist = currentLiveWebCandidate.artist,
+                pid = currentLiveWebCandidate.pid,
+                primaryUrl = currentLiveWebCandidate.preferredOpenUrl,
+                secondaryUrl = currentLiveWebCandidate.sourceUrl,
+            )
+        } else {
+            null
+        }
+    }
+
+    LaunchedEffect(
+        activeFollowTarget?.cacheKey,
+        socialAccountPrefs.autoCheckFollowStatus,
+        socialAccountPrefs.pixivPhpSessId,
+        socialAccountPrefs.xLoggedIn,
+    ) {
+        val target = activeFollowTarget ?: return@LaunchedEffect
+        if (!socialAccountPrefs.autoCheckFollowStatus) return@LaunchedEffect
+        if (isSocialLinked(target.platform) &&
+            resolveFollowUiState(target).state == FollowCheckState.IDLE
+        ) {
+            triggerCheckFollow(target)
         }
     }
 
@@ -1022,6 +1292,20 @@ fun MainTracerScreen(
                         triggerToggleFavoriteArtist(artist, platform, url)
                     },
                     isArtistFavorited = artistFav,
+                    followTarget = activeFollowTarget,
+                    followState = resolveFollowUiState(activeFollowTarget),
+                    onFollowAction = { t -> triggerFollowMutation(t, true) },
+                    onUnfollowRequest = { t -> pendingUnfollowTarget = t },
+                    onOpenSocialLogin = { p -> activeSocialLoginPlatform = p },
+                    onRetryOrWebFollow = { t ->
+                        if (t.platform == SocialPlatform.X &&
+                            resolveFollowUiState(t).state == FollowCheckState.NEED_INTERACTION
+                        ) {
+                            activeInAppXTarget = t
+                        } else {
+                            triggerCheckFollow(t, forceRefresh = true)
+                        }
+                    },
                 )
             } else {
                 Column(modifier = Modifier.fillMaxSize()) {
@@ -1039,6 +1323,20 @@ fun MainTracerScreen(
                             },
                             onOpenUrl = { url -> openUrlWithAppPrefs(url) },
                             onCopyText = { label, value -> copyToClipboardWithNotice(label, value) },
+                            followTarget = activeFollowTarget,
+                            followState = resolveFollowUiState(activeFollowTarget),
+                            onFollowAction = { t -> triggerFollowMutation(t, true) },
+                            onUnfollowRequest = { t -> pendingUnfollowTarget = t },
+                            onOpenSocialLogin = { p -> activeSocialLoginPlatform = p },
+                            onRetryOrWebFollow = { t ->
+                                if (t.platform == SocialPlatform.X &&
+                                    resolveFollowUiState(t).state == FollowCheckState.NEED_INTERACTION
+                                ) {
+                                    activeInAppXTarget = t
+                                } else {
+                                    triggerCheckFollow(t, forceRefresh = true)
+                                }
+                            },
                         )
                     } else {
                         val liveWebCand = bestWebCandidateByImageId[currentImage.id]
@@ -1053,6 +1351,20 @@ fun MainTracerScreen(
                                 onDownloadOriginal = { url, artist -> triggerDownloadOriginal(url, artist) },
                                 onFavoriteArtist = { artist, platform, url ->
                                     triggerToggleFavoriteArtist(artist, platform, url)
+                                },
+                                followTarget = activeFollowTarget,
+                                followState = resolveFollowUiState(activeFollowTarget),
+                                onFollowAction = { t -> triggerFollowMutation(t, true) },
+                                onUnfollowRequest = { t -> pendingUnfollowTarget = t },
+                                onOpenSocialLogin = { p -> activeSocialLoginPlatform = p },
+                                onRetryOrWebFollow = { t ->
+                                    if (t.platform == SocialPlatform.X &&
+                                        resolveFollowUiState(t).state == FollowCheckState.NEED_INTERACTION
+                                    ) {
+                                        activeInAppXTarget = t
+                                    } else {
+                                        triggerCheckFollow(t, forceRefresh = true)
+                                    }
                                 },
                             )
                         }
@@ -1160,6 +1472,9 @@ fun MainTracerScreen(
             serverSettings = serverSettings,
             filenameMatchSettings = filenameMatchPrefs,
             appLaunchSettings = appLaunchPrefs,
+            socialAccountSettings = socialAccountPrefs,
+            pixivVerifyLoading = pixivVerifyLoading,
+            pixivVerifyMessage = pixivVerifyMessage,
             relayEnabled = serverRelayEnabled,
             autoDisableOnVpn = relayPrefs.autoDisableOnVpn,
             autoDisableOnBackground = relayPrefs.autoDisableOnBackground,
@@ -1180,6 +1495,16 @@ fun MainTracerScreen(
             onSaveAppLaunchSettings = { preferNative, preferredPkg ->
                 scope.launch {
                     app.settingsRepository.saveAppLaunchSettings(preferNative, preferredPkg)
+                }
+            },
+            onOpenSocialLogin = { plat -> activeSocialLoginPlatform = plat },
+            onVerifyAndSavePixivCookie = { cookieStr -> verifyAndSavePixivSession(cookieStr) },
+            onDisconnectSocial = { plat -> disconnectSocialAccount(plat) },
+            onToggleAutoCheckFollow = { enabled ->
+                scope.launch {
+                    app.settingsRepository.saveSocialAccountSettings(
+                        latestSocialPrefs.copy(autoCheckFollowStatus = enabled),
+                    )
                 }
             },
             onToggleRelay = { enable -> triggerRelayToggle(enable) },
@@ -1387,7 +1712,118 @@ fun MainTracerScreen(
         },
         onRemoveFavoriteArtist = { id -> scope.launch { app.historyRepository.removeFavoriteArtist(id) } },
         onDownloadOriginal = { url, artist -> triggerDownloadOriginal(url, artist) },
+        isPixivLinked = socialAccountPrefs.isPixivLinked,
+        isXLinked = socialAccountPrefs.isXLinked || xWebHelper.isXCookiePresent(),
+        resolveFollowState = { t -> resolveFollowUiState(t) },
+        onCheckFollow = { t -> triggerCheckFollow(t, forceRefresh = true) },
+        onFollowAction = { t -> triggerFollowMutation(t, true) },
+        onUnfollowRequest = { t -> pendingUnfollowTarget = t },
+        onOpenSocialLogin = { plat -> activeSocialLoginPlatform = plat },
+        onRetryOrWebFollow = { t ->
+            if (t.platform == SocialPlatform.X &&
+                resolveFollowUiState(t).state == FollowCheckState.NEED_INTERACTION
+            ) {
+                activeInAppXTarget = t
+            } else {
+                triggerCheckFollow(t, forceRefresh = true)
+            }
+        },
     )
+
+    pendingUnfollowTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingUnfollowTarget = null },
+            title = { Text("确认取消关注？", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = {
+                val name = target.displayName.ifBlank { target.accountId }
+                val plat = if (target.platform == SocialPlatform.PIXIV) "Pixiv" else "X"
+                Text("确定要在 $plat 取消关注「$name」吗？")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingUnfollowTarget = null
+                        triggerFollowMutation(target, false)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                ) {
+                    Text("确认取消关注", maxLines = 1, softWrap = false)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingUnfollowTarget = null }) {
+                    Text("保留", maxLines = 1, softWrap = false)
+                }
+            },
+        )
+    }
+
+    activeSocialLoginPlatform?.let { loginPlatform ->
+        SocialWebDialog(
+            platform = loginPlatform,
+            onDismiss = { activeSocialLoginPlatform = null },
+            onPixivSessionCaptured = { sid ->
+                activeSocialLoginPlatform = null
+                verifyAndSavePixivSession(sid)
+            },
+            onXLoginCaptured = { handle ->
+                activeSocialLoginPlatform = null
+                scope.launch {
+                    val cookieOk = xWebHelper.isXCookiePresent()
+                    if (cookieOk) {
+                        app.settingsRepository.saveSocialAccountSettings(
+                            latestSocialPrefs.copy(
+                                xLoggedIn = true,
+                                xAccountHandle = handle.ifBlank { latestSocialPrefs.xAccountHandle },
+                            ),
+                        )
+                        followStatesByKey = followStatesByKey.filterKeys { !it.startsWith("x:") }
+                        snackbarHostState.showSnackbar(
+                            "✅ X 账号已连接" + handle.takeIf { it.isNotBlank() }?.let { " (@$it)" }.orEmpty(),
+                        )
+                    } else {
+                        snackbarHostState.showSnackbar("未检测到 X 登录凭证，请确认已成功登录")
+                    }
+                }
+            },
+        )
+    }
+
+    activeInAppXTarget?.let { target ->
+        SocialWebDialog(
+            platform = SocialPlatform.X,
+            profileUrl = target.profileUrl,
+            profileHandle = target.accountId,
+            onDismiss = { activeInAppXTarget = null },
+            onProfileProbeOnClose = { handle, probe ->
+                val clean = handle.trim().removePrefix("@")
+                val mappedState = when (probe.status) {
+                    "following" -> FollowUiState(
+                        FollowCheckState.FOLLOWING,
+                        "已关注 @$clean",
+                        clean,
+                        probe.displayName,
+                    )
+                    "not_following" -> FollowUiState(
+                        FollowCheckState.NOT_FOLLOWING,
+                        "尚未关注 @$clean",
+                        clean,
+                        probe.displayName,
+                    )
+                    "login_required" -> FollowUiState(FollowCheckState.NOT_LINKED, "需要登录 X")
+                    else -> null
+                }
+                if (mappedState != null) {
+                    xWebHelper.updateCachedState(clean, mappedState)
+                    followStatesByKey = followStatesByKey + (target.cacheKey to mappedState)
+                }
+                activeInAppXTarget = null
+            },
+        )
+    }
 }
 
 @Composable
@@ -1399,6 +1835,12 @@ private fun WebResultCompactBanner(
     onCopyText: (label: String, value: String) -> Unit,
     onDownloadOriginal: (sourceUrl: String, artist: String) -> Unit,
     onFavoriteArtist: (artist: String, platform: String, url: String) -> Unit,
+    followTarget: FollowTarget? = null,
+    followState: FollowUiState = FollowUiState(),
+    onFollowAction: ((FollowTarget) -> Unit)? = null,
+    onUnfollowRequest: ((FollowTarget) -> Unit)? = null,
+    onOpenSocialLogin: ((SocialPlatform) -> Unit)? = null,
+    onRetryOrWebFollow: ((FollowTarget) -> Unit)? = null,
 ) {
     val basePlatform = candidate.platform.ifBlank { candidate.siteName }
     val platformLabel = if (candidate.originalPlatform.isNotBlank() &&
@@ -1559,6 +2001,23 @@ private fun WebResultCompactBanner(
                 onCopy = onCopyText,
                 compact = true,
             )
+
+            if (followTarget != null && onFollowAction != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    AuthorFollowActionPill(
+                        target = followTarget,
+                        state = followState,
+                        onClickFollow = { onFollowAction(followTarget) },
+                        onClickUnfollow = { onUnfollowRequest?.invoke(followTarget) },
+                        onClickConnectAccount = { onOpenSocialLogin?.invoke(followTarget.platform) },
+                        onClickRetryOrWeb = { onRetryOrWebFollow?.invoke(followTarget) },
+                        compact = true,
+                    )
+                }
+            }
         }
     }
 }

@@ -102,6 +102,12 @@ class PcTracerConfig:
     default_output_dir: str = ""
     db_path: str = str(APP_DIR / "pc_tracer.db")
 
+    # Social account linkage settings (kept strictly local on disk)
+    pixiv_phpsessid: str = ""
+    pixiv_account_name: str = ""
+    x_account_linked: bool = False
+    auto_check_follow_status: bool = True
+
     # Orca CLI integration settings
     orca_executable: str = "orca"
     orca_default_agent: str = ""

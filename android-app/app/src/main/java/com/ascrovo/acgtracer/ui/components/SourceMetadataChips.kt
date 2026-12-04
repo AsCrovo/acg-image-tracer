@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -20,6 +21,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.ascrovo.acgtracer.util.FollowCheckState
+import com.ascrovo.acgtracer.util.FollowTarget
+import com.ascrovo.acgtracer.util.FollowUiState
+import com.ascrovo.acgtracer.util.SocialPlatform
 
 private data class CopyableField(
     val label: String,
@@ -144,6 +149,96 @@ fun CopyableInfoRow(
                 modifier = Modifier
                     .padding(2.dp)
                     .size(14.dp),
+            )
+        }
+    }
+}
+
+/**
+ * Interactive single-line pill button showing real-time Pixiv / X follow status
+ * and allowing one-tap follow, unfollow (via confirmation), login binding, or in-app retry.
+ */
+@Composable
+fun AuthorFollowActionPill(
+    target: FollowTarget,
+    state: FollowUiState,
+    onClickFollow: () -> Unit,
+    onClickUnfollow: () -> Unit,
+    onClickConnectAccount: () -> Unit,
+    onClickRetryOrWeb: () -> Unit,
+    compact: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val platName = if (target.platform == SocialPlatform.PIXIV) "Pixiv" else "X"
+    val busy = state.state == FollowCheckState.CHECKING || state.state == FollowCheckState.UPDATING
+    val label = when (state.state) {
+        FollowCheckState.NOT_LINKED -> "绑定$platName 可关注"
+        FollowCheckState.IDLE -> "检测 $platName 关注"
+        FollowCheckState.CHECKING -> "检测关注中..."
+        FollowCheckState.UPDATING -> "提交中..."
+        FollowCheckState.FOLLOWING -> "✓ 已关注 $platName"
+        FollowCheckState.NOT_FOLLOWING -> "+ 关注 $platName 作者"
+        FollowCheckState.NEED_INTERACTION -> if (target.platform == SocialPlatform.X) "页内关注 / 验证" else "重试"
+        FollowCheckState.ERROR -> "关注状态异常 · 重试"
+    }
+
+    val containerColor = when (state.state) {
+        FollowCheckState.NOT_FOLLOWING -> MaterialTheme.colorScheme.primary
+        FollowCheckState.FOLLOWING -> MaterialTheme.colorScheme.tertiaryContainer
+        FollowCheckState.NEED_INTERACTION, FollowCheckState.ERROR -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f)
+        else -> MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val contentColor = when (state.state) {
+        FollowCheckState.NOT_FOLLOWING -> MaterialTheme.colorScheme.onPrimary
+        FollowCheckState.FOLLOWING -> MaterialTheme.colorScheme.onTertiaryContainer
+        FollowCheckState.NEED_INTERACTION, FollowCheckState.ERROR -> MaterialTheme.colorScheme.onErrorContainer
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    val borderStroke = when (state.state) {
+        FollowCheckState.NOT_FOLLOWING -> null
+        FollowCheckState.FOLLOWING -> BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.5f))
+        else -> BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+    }
+
+    val onClick: () -> Unit = {
+        when (state.state) {
+            FollowCheckState.NOT_LINKED -> onClickConnectAccount()
+            FollowCheckState.NOT_FOLLOWING -> onClickFollow()
+            FollowCheckState.FOLLOWING -> onClickUnfollow()
+            FollowCheckState.IDLE, FollowCheckState.NEED_INTERACTION, FollowCheckState.ERROR -> onClickRetryOrWeb()
+            FollowCheckState.CHECKING, FollowCheckState.UPDATING -> {}
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = containerColor,
+        border = borderStroke,
+        modifier = modifier.clickable(enabled = !busy, onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier.padding(
+                horizontal = if (compact) 8.dp else 11.dp,
+                vertical = if (compact) 4.dp else 6.dp,
+            ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            if (busy) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(if (compact) 11.dp else 13.dp),
+                    strokeWidth = 1.8.dp,
+                    color = contentColor,
+                )
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = contentColor,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }

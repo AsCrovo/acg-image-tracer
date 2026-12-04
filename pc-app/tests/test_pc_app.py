@@ -40,6 +40,12 @@ from core.orca_bridge import OrcaBridge
 from core.organizer import apply_organize_plan, sanitize_path_segment
 from core.scanner import compute_dhash_from_image, scan_folders
 from core.scorer import score_image
+from core.social_accounts import (
+    extract_pixiv_csrf_token,
+    normalize_pixiv_phpsessid,
+    parse_pixiv_user_detail,
+    resolve_follow_target_from_item,
+)
 from core.store import PcTracerStore, StoredBatchItem
 from core.verifier import _select_verification_candidates, classify_thumbnail_match
 from core.win_integration import resolve_launch_command
@@ -1391,5 +1397,88 @@ def test_danbooru_origin_and_pc_copy_buttons(tmp_path):
     assert win.btn_open_origin.isEnabled()
     win._copy_detail_field("PID", "151703767")
     assert QApplication.clipboard().text() == "151703767"
+    win.close()
+    app.processEvents()
+
+
+def test_social_accounts_parsing_and_gui_follow_controls(tmp_path):
+    assert normalize_pixiv_phpsessid("a=b; PHPSESSID=987654_tok; c=d") == "987654_tok"
+    html_esc = '<meta content="{&quot;token&quot;:&quot;abcdef0123456789abcdef0123456789&quot;}">'
+    assert extract_pixiv_csrf_token(html_esc) == "abcdef0123456789abcdef0123456789"
+
+    detail = parse_pixiv_user_detail({"error": False, "body": {"userId": "1039353", "name": "Mika", "isFollowed": True}})
+    assert detail == {"user_id": "1039353", "user_name": "Mika", "is_followed": True}
+    assert parse_pixiv_user_detail({"error": False, "body": {"userId": "1039353"}}) is None
+
+    pixiv_target = resolve_follow_target_from_item(
+        scored={"best_artist": "Mika", "best_author_id": "1039353", "best_pid": "151703767", "best_source_url": "https://www.pixiv.net/artworks/151703767"},
+        clue={"platform": "Pixiv"},
+        engine_hits=[],
+    )
+    assert pixiv_target is not None and pixiv_target["platform"] == "pixiv" and pixiv_target["account_id"] == "1039353"
+
+    x_target = resolve_follow_target_from_item(
+        scored={"best_artist": "ask_(askzy)", "best_original_source_url": "https://x.com/askzy/status/1890123456789012345"},
+        clue={"platform": "Danbooru", "original_platform": "X/Twitter"},
+        engine_hits=[],
+    )
+    assert x_target is not None and x_target["platform"] == "x" and x_target["account_id"] == "askzy"
+
+    # GUI offscreen verification of social settings & follow button state transitions
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from ui.main_window import AcgTracerPcWindow
+
+    app = QApplication.instance() or QApplication([])
+    cfg = PcTracerConfig(
+        db_path=str(tmp_path / "social_gui.db"),
+        pixiv_phpsessid="987654_tok",
+        pixiv_account_name="MyAccount",
+        auto_check_follow_status=False,
+    )
+    win = AcgTracerPcWindow(config=cfg, auto_refresh_orca=False)
+    assert hasattr(win, "btn_social_follow")
+    assert hasattr(win, "pixiv_sess_edit")
+    assert hasattr(win, "chk_auto_check_follow")
+    assert "MyAccount" in win.pixiv_account_status_label.text()
+
+    pix_item = StoredBatchItem(
+        run_id="run_social",
+        file_path=str(tmp_path / "151703767_p0.png"),
+        file_name="151703767_p0.png",
+        file_size=100,
+        width=64,
+        height=64,
+        sha256="sha_soc",
+        dhash_hex="2",
+        duplicate_of=None,
+        ai_local_note="",
+        filename_clue={"matched": True, "platform": "Pixiv", "pid": "151703767", "author_id": "1039353", "artist": "Mika"},
+        status="done",
+        engine_hits=[],
+        scored={"tier": "MATCHED", "best_engine": "FilenameParser", "best_artist": "Mika", "best_pid": "151703767", "best_author_id": "1039353", "best_source_url": "https://www.pixiv.net/artworks/151703767"},
+    )
+    win._on_batch_progress(
+        BatchProgress(
+            stage="完成",
+            completed=1,
+            total=1,
+            matched=1,
+            ambiguous=0,
+            ai_local=0,
+            unmatched=0,
+            updated_items=[pix_item],
+        )
+    )
+    win.table.selectRow(0)
+    app.processEvents()
+    assert win.btn_social_follow.isEnabled()
+    assert "检测 Pixiv 关注" in win.btn_social_follow.text()
+
+    # Simulate check response -> NOT_FOLLOWING then FOLLOWING
+    win._on_social_action_done("pixiv:1039353", {"state": "not_following", "account_id": "1039353"})
+    assert "+ 关注 Pixiv" in win.btn_social_follow.text()
+    win._on_social_action_done("pixiv:1039353", {"state": "following", "account_id": "1039353"})
+    assert "已关注 Pixiv" in win.btn_social_follow.text()
     win.close()
     app.processEvents()

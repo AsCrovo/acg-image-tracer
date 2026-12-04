@@ -57,6 +57,11 @@ import com.ascrovo.acgtracer.data.FavoriteArtistEntry
 import com.ascrovo.acgtracer.data.TraceHistoryEntry
 import com.ascrovo.acgtracer.data.TraceHistoryLogic
 import com.ascrovo.acgtracer.network.OriginalImageDownloader
+import com.ascrovo.acgtracer.util.FollowCheckState
+import com.ascrovo.acgtracer.util.FollowTarget
+import com.ascrovo.acgtracer.util.FollowUiState
+import com.ascrovo.acgtracer.util.SocialFollowLogic
+import com.ascrovo.acgtracer.util.SocialPlatform
 import com.ascrovo.acgtracer.util.WebResultExtractor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -80,6 +85,14 @@ fun HistoryFavoritesSheet(
     onSaveFavoriteArtist: (artist: String, platform: String, url: String) -> Unit,
     onRemoveFavoriteArtist: (Long) -> Unit,
     onDownloadOriginal: ((sourceUrl: String, artist: String) -> Unit)? = null,
+    isPixivLinked: Boolean = false,
+    isXLinked: Boolean = false,
+    resolveFollowState: ((FollowTarget) -> FollowUiState)? = null,
+    onCheckFollow: ((FollowTarget) -> Unit)? = null,
+    onFollowAction: ((FollowTarget) -> Unit)? = null,
+    onUnfollowRequest: ((FollowTarget) -> Unit)? = null,
+    onOpenSocialLogin: ((SocialPlatform) -> Unit)? = null,
+    onRetryOrWebFollow: ((FollowTarget) -> Unit)? = null,
 ) {
     if (!visible) return
 
@@ -246,6 +259,14 @@ fun HistoryFavoritesSheet(
                                     )
                                 },
                                 onDownloadOriginal = onDownloadOriginal,
+                                isPixivLinked = isPixivLinked,
+                                isXLinked = isXLinked,
+                                resolveFollowState = resolveFollowState,
+                                onCheckFollow = onCheckFollow,
+                                onFollowAction = onFollowAction,
+                                onUnfollowRequest = onUnfollowRequest,
+                                onOpenSocialLogin = onOpenSocialLogin,
+                                onRetryOrWebFollow = onRetryOrWebFollow,
                             )
                         }
                     }
@@ -362,6 +383,14 @@ private fun HistoryItemCard(
     onCopyText: (String, String) -> Unit,
     onSaveArtist: () -> Unit,
     onDownloadOriginal: ((String, String) -> Unit)?,
+    isPixivLinked: Boolean,
+    isXLinked: Boolean,
+    resolveFollowState: ((FollowTarget) -> FollowUiState)?,
+    onCheckFollow: ((FollowTarget) -> Unit)?,
+    onFollowAction: ((FollowTarget) -> Unit)?,
+    onUnfollowRequest: ((FollowTarget) -> Unit)?,
+    onOpenSocialLogin: ((SocialPlatform) -> Unit)?,
+    onRetryOrWebFollow: ((FollowTarget) -> Unit)?,
 ) {
     val thumbBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = entry.thumbPath) {
         value = if (entry.thumbPath.isNotBlank()) {
@@ -486,6 +515,15 @@ private fun HistoryItemCard(
             val parsedOpen = WebResultExtractor.parseSourceLink(entry.preferredOpenUrl)
             val effectivePid = entry.pid.ifBlank { parsedOpen?.pid.orEmpty() }
             val effectiveAuthorId = entry.authorId.ifBlank { parsedOpen?.authorIdHint.orEmpty() }
+            val followTarget = SocialFollowLogic.resolveFollowTarget(
+                platform = entry.platform,
+                originalPlatform = entry.originalPlatform,
+                authorId = effectiveAuthorId,
+                artist = entry.artist,
+                pid = effectivePid,
+                primaryUrl = entry.preferredOpenUrl,
+                secondaryUrl = entry.sourceUrl,
+            )
 
             if (effectivePid.isNotBlank() || effectiveAuthorId.isNotBlank() || entry.artist.isNotBlank()) {
                 CopyableIdChipsRow(
@@ -495,6 +533,35 @@ private fun HistoryItemCard(
                     onCopy = onCopyText,
                     compact = true,
                 )
+            }
+
+            if (followTarget != null && onFollowAction != null) {
+                val linked = if (followTarget.platform == SocialPlatform.PIXIV) isPixivLinked else isXLinked
+                val fState = if (!linked) {
+                    FollowUiState(FollowCheckState.NOT_LINKED)
+                } else {
+                    resolveFollowState?.invoke(followTarget) ?: FollowUiState(FollowCheckState.IDLE)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    AuthorFollowActionPill(
+                        target = followTarget,
+                        state = fState,
+                        onClickFollow = { onFollowAction(followTarget) },
+                        onClickUnfollow = { onUnfollowRequest?.invoke(followTarget) },
+                        onClickConnectAccount = { onOpenSocialLogin?.invoke(followTarget.platform) },
+                        onClickRetryOrWeb = {
+                            if (fState.state == FollowCheckState.IDLE && onCheckFollow != null) {
+                                onCheckFollow(followTarget)
+                            } else {
+                                onRetryOrWebFollow?.invoke(followTarget)
+                            }
+                        },
+                        compact = true,
+                    )
+                }
             }
 
             val openUrlTarget = entry.preferredOpenUrl

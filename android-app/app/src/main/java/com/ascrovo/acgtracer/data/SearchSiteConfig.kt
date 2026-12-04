@@ -85,6 +85,22 @@ data class AppLaunchSettings(
     val preferredPixivPackage: String = "",
 )
 
+@Serializable
+data class SocialAccountSettings(
+    val pixivPhpSessId: String = "",
+    val pixivAccountName: String = "",
+    val pixivUserId: String = "",
+    val xLoggedIn: Boolean = false,
+    val xAccountHandle: String = "",
+    val autoCheckFollowStatus: Boolean = true,
+) {
+    val isPixivLinked: Boolean
+        get() = pixivPhpSessId.isNotBlank()
+
+    val isXLinked: Boolean
+        get() = xLoggedIn
+}
+
 object DefaultSearchSites {
     fun builtInSites(): List<SearchSiteConfig> = listOf(
         SearchSiteConfig(

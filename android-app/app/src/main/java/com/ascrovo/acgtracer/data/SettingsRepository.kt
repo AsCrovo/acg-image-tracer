@@ -43,6 +43,7 @@ class SettingsRepository(private val context: Context) {
         val ENRICH_FILENAME_METADATA = booleanPreferencesKey("enrich_filename_metadata")
         val PREFER_NATIVE_APP = booleanPreferencesKey("prefer_native_app")
         val PREFERRED_PIXIV_PACKAGE = stringPreferencesKey("preferred_pixiv_package")
+        val SOCIAL_ACCOUNT_JSON = stringPreferencesKey("social_account_json")
     }
 
     val searchSitesFlow: Flow<List<SearchSiteConfig>> = context.dataStore.data.map { prefs ->
@@ -91,6 +92,16 @@ class SettingsRepository(private val context: Context) {
         )
     }
 
+    val socialAccountSettingsFlow: Flow<SocialAccountSettings> = context.dataStore.data.map { prefs ->
+        val raw = prefs[Keys.SOCIAL_ACCOUNT_JSON]
+        if (raw.isNullOrBlank()) {
+            SocialAccountSettings()
+        } else {
+            runCatching { json.decodeFromString<SocialAccountSettings>(raw) }
+                .getOrElse { SocialAccountSettings() }
+        }
+    }
+
     suspend fun saveSearchSites(sites: List<SearchSiteConfig>) {
         val normalized = sites.mapIndexed { idx, s -> s.copy(order = idx) }
         context.dataStore.edit { prefs ->
@@ -137,6 +148,12 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit { prefs ->
             prefs[Keys.PREFER_NATIVE_APP] = preferNativeApp
             prefs[Keys.PREFERRED_PIXIV_PACKAGE] = preferredPixivPackage.trim()
+        }
+    }
+
+    suspend fun saveSocialAccountSettings(settings: SocialAccountSettings) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.SOCIAL_ACCOUNT_JSON] = json.encodeToString(settings)
         }
     }
 

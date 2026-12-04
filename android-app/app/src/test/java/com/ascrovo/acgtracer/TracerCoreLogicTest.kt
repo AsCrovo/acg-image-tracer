@@ -8,10 +8,13 @@ import com.ascrovo.acgtracer.data.TraceHistoryLogic
 import com.ascrovo.acgtracer.data.UploadStrategy
 import com.ascrovo.acgtracer.network.FilenameMetadataEnricher
 import com.ascrovo.acgtracer.network.OriginalImageDownloader
+import com.ascrovo.acgtracer.network.PixivAccountClient
 import com.ascrovo.acgtracer.ui.webview.WebViewUploadScripts
 import com.ascrovo.acgtracer.util.ExternalAppLauncher
 import com.ascrovo.acgtracer.util.FilenameSourceParser
 import com.ascrovo.acgtracer.util.ShareImageIngestor
+import com.ascrovo.acgtracer.util.SocialFollowLogic
+import com.ascrovo.acgtracer.util.SocialPlatform
 import com.ascrovo.acgtracer.util.WebExtractedCandidate
 import com.ascrovo.acgtracer.util.WebResultExtractor
 import org.junit.Assert.assertEquals
@@ -601,5 +604,99 @@ class TracerCoreLogicTest {
             "在 X App 打开",
             ExternalAppLauncher.openButtonLabelForUrl("https://x.com/askzy/status/1890123456789012345"),
         )
+    }
+
+    @Test
+    fun pixivAccountParsersAndSocialFollowLogicWorkCleanly() {
+        // 1. Pixiv PHPSESSID & UID extraction
+        assertEquals(
+            "12345678_abcdef0123456789",
+            PixivAccountClient.normalizePhpSessId("foo=bar; PHPSESSID=12345678_abcdef0123456789; baz=1"),
+        )
+        assertEquals(
+            "12345678_abcdef0123456789",
+            PixivAccountClient.normalizePhpSessId("12345678_abcdef0123456789"),
+        )
+        assertEquals("12345678", PixivAccountClient.extractUserIdFromPhpSessId("PHPSESSID=12345678_token"))
+
+        // 2. Pixiv CSRF extraction (both unescaped and HTML-entity escaped JSON)
+        val rawHtml = """<meta id="meta-global-data" data-user='{"token":"0123456789abcdef0123456789abcdef"}'>"""
+        assertEquals("0123456789abcdef0123456789abcdef", PixivAccountClient.extractCsrfTokenFromHtml(rawHtml))
+        val escapedHtml = """<meta name="global-data" content="{&quot;token&quot;:&quot;fedcba9876543210fedcba9876543210&quot;}">"""
+        assertEquals("fedcba9876543210fedcba9876543210", PixivAccountClient.extractCsrfTokenFromHtml(escapedHtml))
+
+        // 3. Pixiv user detail & follow action JSON parsing
+        val followedInfo = PixivAccountClient.parsePixivUserDetailJson(
+            """{"error":false,"body":{"userId":"1039353","name":"MikaPikazo","isFollowed":true}}""",
+        )
+        assertNotNull(followedInfo)
+        assertEquals("1039353", followedInfo!!.userId)
+        assertEquals("MikaPikazo", followedInfo.userName)
+        assertTrue(followedInfo.isFollowed)
+
+        val unfollowedInfo = PixivAccountClient.parsePixivUserDetailJson(
+            """{"error":false,"body":{"userId":"1039353","name":"MikaPikazo","isFollowed":false}}""",
+        )
+        assertFalse(unfollowedInfo!!.isFollowed)
+        assertNull(PixivAccountClient.parsePixivUserDetailJson("""{"error":true,"body":{}}"""))
+        assertTrue(PixivAccountClient.parsePixivFollowActionJson("""{"error":false}""", 200).isSuccess)
+        assertTrue(PixivAccountClient.parsePixivFollowActionJson("""{"error":true,"message":"bad token"}""", 200).isFailure)
+
+        // 4. Target resolution for Pixiv (UID / PID fallback), X, and Danbooru -> Pixiv/X
+        val pixivUidTarget = SocialFollowLogic.resolveFollowTarget(
+            platform = "Pixiv",
+            originalPlatform = "",
+            authorId = "1039353",
+            artist = "MikaPikazo",
+            pid = "151703767",
+            primaryUrl = "https://www.pixiv.net/artworks/151703767",
+        )
+        assertEquals(SocialPlatform.PIXIV, pixivUidTarget?.platform)
+        assertEquals("1039353", pixivUidTarget?.accountId)
+        assertEquals("pixiv:1039353", pixivUidTarget?.cacheKey)
+
+        val pixivPidOnlyTarget = SocialFollowLogic.resolveFollowTarget(
+            platform = "Pixiv",
+            originalPlatform = "",
+            authorId = "",
+            artist = "",
+            pid = "151703767",
+            primaryUrl = "https://www.pixiv.net/artworks/151703767",
+        )
+        assertEquals(SocialPlatform.PIXIV, pixivPidOnlyTarget?.platform)
+        assertEquals("", pixivPidOnlyTarget?.accountId)
+        assertEquals("151703767", pixivPidOnlyTarget?.fallbackPid)
+
+        val xFromDanbooru = SocialFollowLogic.resolveFollowTarget(
+            platform = "Danbooru",
+            originalPlatform = "X/Twitter",
+            authorId = "askzy",
+            artist = "ask_(askzy)",
+            pid = "1890123456789012345",
+            primaryUrl = "https://x.com/askzy/status/1890123456789012345",
+            secondaryUrl = "https://danbooru.donmai.us/posts/7654321",
+        )
+        assertEquals(SocialPlatform.X, xFromDanbooru?.platform)
+        assertEquals("askzy", xFromDanbooru?.accountId)
+        assertEquals("x:askzy", xFromDanbooru?.cacheKey)
+
+        // Non-Pixiv/X Danbooru post without resolved origin should NOT produce a follow target
+        assertNull(
+            SocialFollowLogic.resolveFollowTarget(
+                platform = "Danbooru",
+                originalPlatform = "",
+                authorId = "",
+                artist = "ask",
+                pid = "7654321",
+                primaryUrl = "https://danbooru.donmai.us/posts/7654321",
+            ),
+        )
+
+        // 5. X cookie header & DOM probe parser
+        assertTrue(SocialFollowLogic.hasXAuthCookies("guest_id=1; auth_token=abc; ct0=xyz"))
+        assertFalse(SocialFollowLogic.hasXAuthCookies("guest_id=1; ct0=xyz"))
+        val probe = SocialFollowLogic.parseXDomProbeResult(""""{\"status\":\"following\",\"displayName\":\"Mika\"}"""")
+        assertEquals("following", probe.status)
+        assertEquals("Mika", probe.displayName)
     }
 }

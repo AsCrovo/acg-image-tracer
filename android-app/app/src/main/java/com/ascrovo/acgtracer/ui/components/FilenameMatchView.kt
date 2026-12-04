@@ -49,7 +49,10 @@ import coil3.compose.AsyncImage
 import com.ascrovo.acgtracer.network.OriginalImageDownloader
 import com.ascrovo.acgtracer.util.ExternalAppLauncher
 import com.ascrovo.acgtracer.util.FilenameClue
+import com.ascrovo.acgtracer.util.FollowTarget
+import com.ascrovo.acgtracer.util.FollowUiState
 import com.ascrovo.acgtracer.util.PreparedSearchImage
+import com.ascrovo.acgtracer.util.SocialPlatform
 
 @Composable
 fun FilenameMatchPrimaryView(
@@ -64,6 +67,12 @@ fun FilenameMatchPrimaryView(
     onDownloadOriginal: ((sourceUrl: String, artist: String) -> Unit)? = null,
     onFavoriteArtist: ((artist: String, platform: String, url: String) -> Unit)? = null,
     isArtistFavorited: Boolean = false,
+    followTarget: FollowTarget? = null,
+    followState: FollowUiState = FollowUiState(),
+    onFollowAction: ((FollowTarget) -> Unit)? = null,
+    onUnfollowRequest: ((FollowTarget) -> Unit)? = null,
+    onOpenSocialLogin: ((SocialPlatform) -> Unit)? = null,
+    onRetryOrWebFollow: ((FollowTarget) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val launchUrl: (String) -> Unit = { target ->
@@ -236,6 +245,28 @@ fun FilenameMatchPrimaryView(
                     username = clue.artist,
                     onCopy = copyField,
                 )
+
+                if (followTarget != null && onFollowAction != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "账号联动关注",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        AuthorFollowActionPill(
+                            target = followTarget,
+                            state = followState,
+                            onClickFollow = { onFollowAction(followTarget) },
+                            onClickUnfollow = { onUnfollowRequest?.invoke(followTarget) },
+                            onClickConnectAccount = { onOpenSocialLogin?.invoke(followTarget.platform) },
+                            onClickRetryOrWeb = { onRetryOrWebFollow?.invoke(followTarget) },
+                        )
+                    }
+                }
 
                 if (clue.tags.isNotEmpty()) {
                     FlowRow(
@@ -473,6 +504,12 @@ fun FilenameMatchCompactBanner(
     onReturnToMatchCard: () -> Unit,
     onOpenUrl: ((String) -> Unit)? = null,
     onCopyText: ((label: String, value: String) -> Unit)? = null,
+    followTarget: FollowTarget? = null,
+    followState: FollowUiState = FollowUiState(),
+    onFollowAction: ((FollowTarget) -> Unit)? = null,
+    onUnfollowRequest: ((FollowTarget) -> Unit)? = null,
+    onOpenSocialLogin: ((SocialPlatform) -> Unit)? = null,
+    onRetryOrWebFollow: ((FollowTarget) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val launchUrl: (String) -> Unit = { target ->
@@ -571,6 +608,23 @@ fun FilenameMatchCompactBanner(
                 onCopy = copyField,
                 compact = true,
             )
+
+            if (followTarget != null && onFollowAction != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    AuthorFollowActionPill(
+                        target = followTarget,
+                        state = followState,
+                        onClickFollow = { onFollowAction(followTarget) },
+                        onClickUnfollow = { onUnfollowRequest?.invoke(followTarget) },
+                        onClickConnectAccount = { onOpenSocialLogin?.invoke(followTarget.platform) },
+                        onClickRetryOrWeb = { onRetryOrWebFollow?.invoke(followTarget) },
+                        compact = true,
+                    )
+                }
+            }
         }
     }
 }

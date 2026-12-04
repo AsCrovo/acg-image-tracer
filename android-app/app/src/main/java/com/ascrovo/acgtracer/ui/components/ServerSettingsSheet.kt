@@ -45,15 +45,20 @@ import com.ascrovo.acgtracer.data.AppLaunchSettings
 import com.ascrovo.acgtracer.data.ConnectionMode
 import com.ascrovo.acgtracer.data.FilenameMatchSettings
 import com.ascrovo.acgtracer.data.ServerConnectionSettings
+import com.ascrovo.acgtracer.data.SocialAccountSettings
 import com.ascrovo.acgtracer.data.SshAuthType
 import com.ascrovo.acgtracer.network.ProxyVpnStatus
 import com.ascrovo.acgtracer.util.ExternalAppLauncher
+import com.ascrovo.acgtracer.util.SocialPlatform
 
 @Composable
 fun ServerSettingsSheet(
     serverSettings: ServerConnectionSettings,
     filenameMatchSettings: FilenameMatchSettings,
     appLaunchSettings: AppLaunchSettings = AppLaunchSettings(),
+    socialAccountSettings: SocialAccountSettings = SocialAccountSettings(),
+    pixivVerifyLoading: Boolean = false,
+    pixivVerifyMessage: String? = null,
     relayEnabled: Boolean,
     autoDisableOnVpn: Boolean,
     autoDisableOnBackground: Boolean,
@@ -66,6 +71,10 @@ fun ServerSettingsSheet(
     onSaveServerSettings: (ServerConnectionSettings) -> Unit,
     onSaveFilenameMatchSettings: (skipWeb: Boolean, enrichOnline: Boolean) -> Unit,
     onSaveAppLaunchSettings: (preferNativeApp: Boolean, preferredPixivPackage: String) -> Unit = { _, _ -> },
+    onOpenSocialLogin: (SocialPlatform) -> Unit = {},
+    onVerifyAndSavePixivCookie: (String) -> Unit = {},
+    onDisconnectSocial: (SocialPlatform) -> Unit = {},
+    onToggleAutoCheckFollow: (Boolean) -> Unit = {},
     onToggleRelay: (Boolean) -> Unit,
     onSaveSafetyFlags: (autoVpn: Boolean, autoBg: Boolean) -> Unit,
     onResetSessionTraffic: () -> Unit,
@@ -77,6 +86,7 @@ fun ServerSettingsSheet(
     var draft by remember(serverSettings) { mutableStateOf(serverSettings) }
     var draftPort by remember(serverSettings) { mutableStateOf(serverSettings.sshPort.toString()) }
     var draftRemotePort by remember(serverSettings) { mutableStateOf(serverSettings.remoteTargetPort.toString()) }
+    var manualPixivCookie by remember { mutableStateOf("") }
 
     fun buildCurrentDraft(): ServerConnectionSettings = draft.copy(
         sshPort = draftPort.toIntOrNull() ?: 22,
@@ -325,6 +335,175 @@ fun ServerSettingsSheet(
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            // Pixiv & X Account Linkage Card
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                ),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "👤 Pixiv / X 账号联动（关注检测与一键关注）",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "凭据仅存于本机 WebView Cookie 与加密偏好存储，仅用于查询关注状态与执行你的点击关注。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Pixiv 账号", fontWeight = FontWeight.Medium)
+                            val pLabel = if (socialAccountSettings.isPixivLinked) {
+                                buildString {
+                                    append("已连接：")
+                                    append(socialAccountSettings.pixivAccountName.ifBlank { "已认证账号" })
+                                    if (socialAccountSettings.pixivUserId.isNotBlank()) {
+                                        append(" (UID:${socialAccountSettings.pixivUserId})")
+                                    }
+                                }
+                            } else {
+                                "未连接（登录后可检测已关注状态并一键关注画师）"
+                            }
+                            Text(
+                                text = pLabel,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (socialAccountSettings.isPixivLinked) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(onClick = { onOpenSocialLogin(SocialPlatform.PIXIV) }) {
+                                Text(
+                                    text = if (socialAccountSettings.isPixivLinked) "重登" else "网页登录",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                            if (socialAccountSettings.isPixivLinked) {
+                                TextButton(onClick = { onDisconnectSocial(SocialPlatform.PIXIV) }) {
+                                    Text("退出", maxLines = 1, softWrap = false)
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedTextField(
+                            value = manualPixivCookie,
+                            onValueChange = { manualPixivCookie = it },
+                            label = { Text("或粘贴 PHPSESSID") },
+                            placeholder = { Text("例: 12345678_abcdef...") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Button(
+                            onClick = { onVerifyAndSavePixivCookie(manualPixivCookie) },
+                            enabled = manualPixivCookie.trim().isNotEmpty() && !pixivVerifyLoading,
+                        ) {
+                            if (pixivVerifyLoading) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
+                            } else {
+                                Text("验证", maxLines = 1, softWrap = false)
+                            }
+                        }
+                    }
+
+                    if (!pixivVerifyMessage.isNullOrBlank()) {
+                        Text(
+                            text = pixivVerifyMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (pixivVerifyMessage.startsWith("✅")) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            },
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("X (Twitter) 账号", fontWeight = FontWeight.Medium)
+                            val xLabel = if (socialAccountSettings.isXLinked) {
+                                "已连接 Web 会话" +
+                                    socialAccountSettings.xAccountHandle.takeIf { it.isNotBlank() }?.let { " (@$it)" }.orEmpty()
+                            } else {
+                                "未连接（登录后可通过应用内 Web 会话检测与关注作者）"
+                            }
+                            Text(
+                                text = xLabel,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (socialAccountSettings.isXLinked) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(onClick = { onOpenSocialLogin(SocialPlatform.X) }) {
+                                Text(
+                                    text = if (socialAccountSettings.isXLinked) "重登" else "网页登录",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                            if (socialAccountSettings.isXLinked) {
+                                TextButton(onClick = { onDisconnectSocial(SocialPlatform.X) }) {
+                                    Text("退出", maxLines = 1, softWrap = false)
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("自动检测识别出的作者是否已关注", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = "结果将缓存 5–10 分钟，避免重复请求",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = socialAccountSettings.autoCheckFollowStatus,
+                            onCheckedChange = onToggleAutoCheckFollow,
+                        )
                     }
                 }
             }
