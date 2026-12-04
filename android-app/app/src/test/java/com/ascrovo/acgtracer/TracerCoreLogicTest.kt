@@ -614,16 +614,42 @@ class TracerCoreLogicTest {
             PixivAccountClient.normalizePhpSessId("foo=bar; PHPSESSID=12345678_abcdef0123456789; baz=1"),
         )
         assertEquals(
+            "12345678_real",
+            PixivAccountClient.normalizePhpSessId("PHPSESSID=guest_abc; PHPSESSID=12345678_real"),
+        )
+        assertEquals(
             "12345678_abcdef0123456789",
             PixivAccountClient.normalizePhpSessId("12345678_abcdef0123456789"),
         )
         assertEquals("12345678", PixivAccountClient.extractUserIdFromPhpSessId("PHPSESSID=12345678_token"))
 
-        // 2. Pixiv CSRF extraction (both unescaped and HTML-entity escaped JSON)
+        // 2. Pixiv CSRF & Next.js __NEXT_DATA__ auth-state extraction
         val rawHtml = """<meta id="meta-global-data" data-user='{"token":"0123456789abcdef0123456789abcdef"}'>"""
         assertEquals("0123456789abcdef0123456789abcdef", PixivAccountClient.extractCsrfTokenFromHtml(rawHtml))
         val escapedHtml = """<meta name="global-data" content="{&quot;token&quot;:&quot;fedcba9876543210fedcba9876543210&quot;}">"""
         assertEquals("fedcba9876543210fedcba9876543210", PixivAccountClient.extractCsrfTokenFromHtml(escapedHtml))
+
+        val nextLoggedInHtml = """
+            <html><body><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"isLoggedIn":true,"gaUserData":{"login":true,"userId":"12345678"},"serverSerializedPreloadedState":"{\"api\":{\"token\":\"b9362f6ecec3aaed6ca37e86c0562f43\"},\"userData\":{\"self\":{\"id\":\"12345678\",\"name\":\"DemoUser\"}}}"}}}</script></body></html>
+        """.trimIndent()
+        val loggedInState = PixivAccountClient.parsePixivPageAuthState(nextLoggedInHtml)
+        assertEquals("b9362f6ecec3aaed6ca37e86c0562f43", loggedInState.csrfToken)
+        assertEquals(true, loggedInState.isLoggedIn)
+        assertEquals("12345678", loggedInState.userId)
+        assertEquals("DemoUser", loggedInState.userName)
+        assertEquals("b9362f6ecec3aaed6ca37e86c0562f43", PixivAccountClient.extractCsrfTokenFromHtml(nextLoggedInHtml))
+
+        val nextLoggedOutHtml = """
+            <html><body><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"isLoggedIn":false,"gaUserData":{"login":false,"userId":""},"serverSerializedPreloadedState":"{\"api\":{\"token\":\"a092ff2d0ec751ce043281be334e94f2\"},\"userData\":{\"self\":null}}"}}}</script></body></html>
+        """.trimIndent()
+        val loggedOutState = PixivAccountClient.parsePixivPageAuthState(nextLoggedOutHtml)
+        assertEquals(false, loggedOutState.isLoggedIn)
+        assertEquals("a092ff2d0ec751ce043281be334e94f2", loggedOutState.csrfToken)
+
+        val escapedNextRegexHtml = """<script>self.__next_f.push("{\"token\":\"b9362f6ecec3aaed6ca37e86c0562f43\"}")</script>"""
+        assertEquals("b9362f6ecec3aaed6ca37e86c0562f43", PixivAccountClient.extractCsrfTokenFromHtml(escapedNextRegexHtml))
+        val ttInputHtml = """<form><input type="hidden" name="tt" value="0123456789abcdef0123456789abcdef"/></form>"""
+        assertEquals("0123456789abcdef0123456789abcdef", PixivAccountClient.extractCsrfTokenFromHtml(ttInputHtml))
 
         // 3. Pixiv user detail & follow action JSON parsing
         val followedInfo = PixivAccountClient.parsePixivUserDetailJson(

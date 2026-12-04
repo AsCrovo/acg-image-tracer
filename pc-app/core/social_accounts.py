@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import shutil
@@ -21,10 +22,23 @@ SOCIAL_PROFILE_DIR = APP_DIR / "social_browser_profile"
 
 _PHPSESSID_PAIR_RE = re.compile(r"(?:^|[;\s])PHPSESSID=([^;\s]+)", re.IGNORECASE)
 _UID_PREFIX_RE = re.compile(r"^(\d+)_")
+_NEXT_DATA_SCRIPT_RE = re.compile(
+    r'<script\b[^>]*\bid=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
+    re.IGNORECASE | re.DOTALL,
+)
 _CSRF_PATTERNS = (
-    re.compile(r'"token"\s*:\s*"([a-fA-F0-9]{32})"'),
-    re.compile(r"&quot;token&quot;\s*:\s*&quot;([a-fA-F0-9]{32})&quot;"),
-    re.compile(r"""token\s*=\s*['"]([a-fA-F0-9]{32})['"]"""),
+    re.compile(r'\\"token\\"\s*:\s*\\"([a-fA-F0-9]{32,64})\\"'),
+    re.compile(r'"token"\s*:\s*"([a-fA-F0-9]{32,64})"'),
+    re.compile(r"&quot;token&quot;\s*:\s*&quot;([a-fA-F0-9]{32,64})&quot;"),
+    re.compile(
+        r"""<input\b[^>]*\bname=["']tt["'][^>]*\bvalue=["']([a-fA-F0-9]{32,64})["']""",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"""<input\b[^>]*\bvalue=["']([a-fA-F0-9]{32,64})["'][^>]*\bname=["']tt["']""",
+        re.IGNORECASE,
+    ),
+    re.compile(r"""token\s*=\s*['"]([a-fA-F0-9]{32,64})['"]"""),
 )
 _PIXIV_USER_URL_RE = re.compile(
     r"https?://(?:www\.)?pixiv\.net/(?:[a-z]{2}/)?(?:users/|member\.php\?[^#]*\bid=)(\d+)",
@@ -59,17 +73,49 @@ def normalize_pixiv_phpsessid(raw: str) -> str:
     trimmed = (raw or "").strip()
     if not trimmed:
         return ""
-    m = _PHPSESSID_PAIR_RE.search(trimmed)
-    if m:
-        return m.group(1).strip()
+    candidates: list[str] = [
+        m.group(1).strip()
+        for m in _PHPSESSID_PAIR_RE.finditer(trimmed)
+        if m.group(1).strip()
+    ]
     if ";" in trimmed:
         for part in trimmed.split(";"):
             clean = part.strip()
             if clean.lower().startswith("phpsessid="):
-                return clean.split("=", 1)[1].strip()
+                val = clean.split("=", 1)[1].strip()
+                if val and val not in candidates:
+                    candidates.append(val)
+    if candidates:
+        for val in candidates:
+            if _UID_PREFIX_RE.match(val):
+                return val
+        return candidates[0]
     if trimmed.lower().startswith("phpsessid="):
         return trimmed.split("=", 1)[1].strip()
     return trimmed
+
+
+def select_best_pixiv_phpsessid(cookies: list[dict[str, Any]]) -> str:
+    """Pick the authenticated Pixiv PHPSESSID cookie, preferring <uid>_... on .pixiv.net."""
+    ranked: list[tuple[tuple[int, int], str]] = []
+    for c in cookies or []:
+        if c.get("name") != "PHPSESSID":
+            continue
+        val = str(c.get("value") or "").strip()
+        if not val:
+            continue
+        dom = str(c.get("domain") or "").strip().lower()
+        if "pixiv.net" not in dom:
+            continue
+        score = (
+            1 if _UID_PREFIX_RE.match(val) else 0,
+            1 if dom in (".pixiv.net", "www.pixiv.net", "pixiv.net") else 0,
+        )
+        ranked.append((score, val))
+    if not ranked:
+        return ""
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return ranked[0][1]
 
 
 def extract_pixiv_user_id_from_sess(sess_id: str) -> str:
@@ -79,8 +125,7 @@ def extract_pixiv_user_id_from_sess(sess_id: str) -> str:
     return m.group(1) if m else ""
 
 
-def extract_pixiv_csrf_token(html: str) -> str:
-    """Extract the 32-hex x-csrf-token from Pixiv HTML (supports HTML-escaped quotes)."""
+def _extract_csrf_regex(html: str) -> str:
     if not html:
         return ""
     for pat in _CSRF_PATTERNS:
@@ -88,6 +133,85 @@ def extract_pixiv_csrf_token(html: str) -> str:
         if m:
             return m.group(1)
     return ""
+
+
+def parse_pixiv_page_auth_state(html: str) -> dict[str, Any]:
+    """Parse Next.js __NEXT_DATA__ and CSRF token from a Pixiv HTML response."""
+    if not html:
+        return {"csrf_token": "", "is_logged_in": None, "user_id": "", "user_name": ""}
+
+    m_nd = _NEXT_DATA_SCRIPT_RE.search(html)
+    if m_nd:
+        try:
+            nd = json.loads(m_nd.group(1))
+            if isinstance(nd, dict):
+                pp = (nd.get("props") or {}).get("pageProps") or {}
+                if not isinstance(pp, dict):
+                    pp = {}
+                ga = pp.get("gaUserData") or {}
+                if not isinstance(ga, dict):
+                    ga = {}
+                raw_state = pp.get("serverSerializedPreloadedState")
+                if isinstance(raw_state, str):
+                    try:
+                        state = json.loads(raw_state)
+                    except (ValueError, TypeError):
+                        state = {}
+                elif isinstance(raw_state, dict):
+                    state = raw_state
+                else:
+                    state = {}
+                if not isinstance(state, dict):
+                    state = {}
+
+                api_block = state.get("api") or {}
+                api_token = ""
+                if isinstance(api_block, dict):
+                    api_token = str(api_block.get("token") or "").strip()
+                if not api_token:
+                    api_token = str(state.get("token") or "").strip()
+
+                user_data = state.get("userData") or {}
+                self_user = user_data.get("self") if isinstance(user_data, dict) else None
+                self_id = ""
+                self_name = ""
+                if isinstance(self_user, dict):
+                    self_id = str(self_user.get("id") or "").strip()
+                    self_name = str(self_user.get("name") or self_user.get("pixivId") or "").strip()
+                if not self_id:
+                    self_id = str(ga.get("userId") or "").strip()
+
+                is_logged_in: bool | None
+                if isinstance(pp.get("isLoggedIn"), bool):
+                    is_logged_in = pp["isLoggedIn"]
+                elif isinstance(ga.get("login"), bool):
+                    is_logged_in = ga["login"]
+                elif self_id:
+                    is_logged_in = True
+                else:
+                    is_logged_in = None
+
+                csrf = api_token or _extract_csrf_regex(html)
+                return {
+                    "csrf_token": csrf,
+                    "is_logged_in": is_logged_in,
+                    "user_id": self_id,
+                    "user_name": self_name,
+                }
+        except (ValueError, TypeError):
+            pass
+
+    return {
+        "csrf_token": _extract_csrf_regex(html),
+        "is_logged_in": None,
+        "user_id": "",
+        "user_name": "",
+    }
+
+
+def extract_pixiv_csrf_token(html: str) -> str:
+    """Extract the 32-hex x-csrf-token from Pixiv HTML (supports Next.js & escaped quotes)."""
+    return str(parse_pixiv_page_auth_state(html).get("csrf_token") or "")
 
 
 def parse_pixiv_user_detail(payload: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -214,7 +338,10 @@ def _build_client(proxy_url: str) -> httpx.AsyncClient:
     kwargs: dict[str, Any] = {
         "timeout": 12.0,
         "follow_redirects": True,
-        "headers": {"User-Agent": USER_AGENT},
+        "headers": {
+            "User-Agent": USER_AGENT,
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        },
     }
     if proxy_url.strip():
         kwargs["proxy"] = proxy_url.strip()
@@ -227,34 +354,69 @@ async def verify_pixiv_login(raw_cookie: str, proxy_url: str = "") -> dict[str, 
     if not sess_id:
         raise RuntimeError("请先填写或登录后获取有效的 PHPSESSID")
     uid = extract_pixiv_user_id_from_sess(sess_id)
-    probe_url = f"https://www.pixiv.net/users/{uid}" if uid else "https://www.pixiv.net/"
+    probe_urls = [f"https://www.pixiv.net/users/{uid}", "https://www.pixiv.net/"] if uid else ["https://www.pixiv.net/"]
+
+    csrf = ""
+    is_logged_in: bool | None = None
+    page_uid = ""
+    page_name = ""
+    last_http_error: int | None = None
 
     async with _build_client(proxy_url) as client:
-        resp = await client.get(
-            probe_url,
-            headers={"Cookie": f"PHPSESSID={sess_id}", "Referer": "https://www.pixiv.net/"},
-        )
-        if resp.status_code >= 400:
-            raise RuntimeError(f"Pixiv 验证请求失败 (HTTP {resp.status_code})")
-        csrf = extract_pixiv_csrf_token(resp.text)
+        for probe_url in probe_urls:
+            resp = await client.get(
+                probe_url,
+                headers={"Cookie": f"PHPSESSID={sess_id}", "Referer": "https://www.pixiv.net/"},
+            )
+            if resp.status_code >= 400:
+                last_http_error = resp.status_code
+                continue
+            state = parse_pixiv_page_auth_state(resp.text)
+            if state.get("is_logged_in") is False:
+                raise RuntimeError("Pixiv 登录态无效或已过期，请重新登录")
+            cand_csrf = str(state.get("csrf_token") or "").strip()
+            if cand_csrf:
+                csrf = cand_csrf
+                is_logged_in = state.get("is_logged_in")
+                page_uid = str(state.get("user_id") or "").strip()
+                page_name = str(state.get("user_name") or "").strip()
+                break
+
         if not csrf:
+            if last_http_error is not None:
+                raise RuntimeError(f"Pixiv 验证请求失败 (HTTP {last_http_error})")
             raise RuntimeError("Pixiv 登录态无效或已过期，未能提取 CSRF Token")
 
-        user_name = ""
-        if uid:
+        resolved_uid = uid or page_uid
+        user_name = page_name
+        if resolved_uid and (is_logged_in is not True or not user_name):
             u_resp = await client.get(
-                f"https://www.pixiv.net/ajax/user/{uid}?full=0&lang=zh",
+                f"https://www.pixiv.net/ajax/user/{resolved_uid}?full=0&lang=zh",
                 headers={
                     "Cookie": f"PHPSESSID={sess_id}",
-                    "Referer": f"https://www.pixiv.net/users/{uid}",
+                    "Referer": f"https://www.pixiv.net/users/{resolved_uid}",
                     "Accept": "application/json",
                 },
             )
-            if u_resp.status_code == 200:
+            if u_resp.status_code in (401, 403):
+                raise RuntimeError("Pixiv 登录态无效或已过期，请重新登录")
+            if u_resp.status_code == 200 and not user_name:
                 detail = parse_pixiv_user_detail(u_resp.json())
                 if detail:
                     user_name = detail.get("user_name") or ""
-        return {"user_id": uid, "user_name": user_name, "phpsessid": sess_id}
+        elif not resolved_uid and is_logged_in is not True:
+            e_resp = await client.get(
+                "https://www.pixiv.net/ajax/user/extra",
+                headers={
+                    "Cookie": f"PHPSESSID={sess_id}",
+                    "Referer": "https://www.pixiv.net/",
+                    "Accept": "application/json",
+                },
+            )
+            if e_resp.status_code in (401, 403):
+                raise RuntimeError("Pixiv 登录态无效或已过期，请重新登录")
+
+        return {"user_id": resolved_uid, "user_name": user_name, "phpsessid": sess_id}
 
 
 async def resolve_pixiv_author_by_pid(pid: str, phpsessid: str = "", proxy_url: str = "") -> tuple[str, str]:
@@ -311,11 +473,21 @@ async def set_pixiv_follow(user_id: str, follow: bool, phpsessid: str, proxy_url
         raise RuntimeError("缺少有效的 Pixiv 作者 ID")
 
     async with _build_client(proxy_url) as client:
-        page_resp = await client.get(
-            f"https://www.pixiv.net/users/{user_id}",
-            headers={"Cookie": f"PHPSESSID={sess}", "Referer": "https://www.pixiv.net/"},
-        )
-        csrf = extract_pixiv_csrf_token(page_resp.text)
+        csrf = ""
+        for probe_url in (f"https://www.pixiv.net/users/{user_id}", "https://www.pixiv.net/"):
+            page_resp = await client.get(
+                probe_url,
+                headers={"Cookie": f"PHPSESSID={sess}", "Referer": "https://www.pixiv.net/"},
+            )
+            if page_resp.status_code >= 400:
+                continue
+            state = parse_pixiv_page_auth_state(page_resp.text)
+            if state.get("is_logged_in") is False:
+                raise RuntimeError("Pixiv 登录态已失效，请重新登录")
+            cand_csrf = str(state.get("csrf_token") or "").strip()
+            if cand_csrf:
+                csrf = cand_csrf
+                break
         if not csrf:
             raise RuntimeError("Pixiv 登录态已失效，无法获取 CSRF Token")
 
@@ -346,6 +518,9 @@ async def set_pixiv_follow(user_id: str, follow: bool, phpsessid: str, proxy_url
                 data={"mode": "del", "type": "bookuser", "id": user_id},
             )
 
+        final_url = str(resp.url).lower()
+        if "return_to=" in final_url or "accounts.pixiv.net/login" in final_url:
+            raise RuntimeError("Pixiv 登录态已失效，请重新登录")
         if resp.status_code >= 400:
             raise RuntimeError(f"Pixiv 操作失败 (HTTP {resp.status_code})")
         try:
@@ -404,12 +579,19 @@ async def login_via_browser(
             await page.goto(target_url, wait_until="domcontentloaded", timeout=30_000)
             while not cancel_event.is_set():
                 if wait_event.is_set():
-                    cookies = await ctx.cookies(["https://www.pixiv.net", "https://x.com", "https://twitter.com"])
+                    cookies = await ctx.cookies(
+                        [
+                            "https://www.pixiv.net",
+                            "https://accounts.pixiv.net",
+                            "https://x.com",
+                            "https://twitter.com",
+                        ]
+                    )
                     if platform == "pixiv":
-                        sess = next((c["value"] for c in cookies if c.get("name") == "PHPSESSID" and c.get("value")), "")
+                        sess = select_best_pixiv_phpsessid(cookies)
                         if not sess:
                             wait_event.clear()
-                            raise RuntimeError("未检测到 Pixiv PHPSESSID，请确认已完成登录")
+                            raise RuntimeError("未检测到已登录的 Pixiv PHPSESSID，请确认浏览器已完成登录并进入 pixiv.net 后再点击保存")
                         verified = await verify_pixiv_login(sess, proxy_url=proxy_url)
                         return {"ok": True, "platform": "pixiv", **verified}
                     names = {c.get("name"): c.get("value") for c in cookies if c.get("value")}

@@ -27,6 +27,13 @@ data class PixivUserFollowInfo(
     val isFollowed: Boolean,
 )
 
+data class PixivPageAuthState(
+    val csrfToken: String,
+    val isLoggedIn: Boolean?,
+    val userId: String,
+    val userName: String,
+)
+
 private data class CachedPixivFollow(
     val info: PixivUserFollowInfo,
     val timestampMs: Long,
@@ -73,30 +80,88 @@ class PixivAccountClient {
             return@withContext Result.failure(IllegalArgumentException("未能识别 PHPSESSID"))
         }
         val uid = extractUserIdFromPhpSessId(sessId)
-        val probeUrl = if (uid.isNotEmpty()) "https://www.pixiv.net/users/$uid" else "https://www.pixiv.net/"
-        val token = fetchAndCacheCsrfToken(sessId, forceRefresh = true, pageUrl = probeUrl)
-            ?: return@withContext Result.failure(IllegalStateException("Pixiv 登录态无效或已过期，请重新登录"))
+        val probeUrls = listOfNotNull(
+            uid.takeIf { it.isNotEmpty() }?.let { "https://www.pixiv.net/users/$it" },
+            "https://www.pixiv.net/",
+        )
 
-        if (token.isBlank()) {
-            return@withContext Result.failure(IllegalStateException("未获取到有效的 Pixiv CSRF Token"))
+        var csrfToken = ""
+        var isLoggedIn: Boolean? = null
+        var pageUid = ""
+        var pageName = ""
+        var lastHttpError = 0
+
+        for (probeUrl in probeUrls) {
+            val (code, html) = httpGet(
+                url = probeUrl,
+                phpSessId = sessId,
+                referer = "https://www.pixiv.net/",
+                acceptJson = false,
+            )
+            if (code !in 200..299 || html.isBlank()) {
+                if (code > 0) lastHttpError = code
+                continue
+            }
+            val state = parsePixivPageAuthState(html)
+            if (state.isLoggedIn == false) {
+                csrfMutex.withLock {
+                    cachedSessHash = 0
+                    cachedCsrfToken = ""
+                }
+                return@withContext Result.failure(IllegalStateException("Pixiv 登录态无效或已过期，请重新登录"))
+            }
+            if (state.csrfToken.isNotBlank()) {
+                csrfToken = state.csrfToken
+                isLoggedIn = state.isLoggedIn
+                pageUid = state.userId
+                pageName = state.userName
+                csrfMutex.withLock {
+                    cachedSessHash = sessId.hashCode()
+                    cachedCsrfToken = csrfToken
+                }
+                break
+            }
         }
 
-        var displayName = ""
-        if (uid.isNotEmpty()) {
-            val detailResp = httpGet(
-                url = "https://www.pixiv.net/ajax/user/$uid?full=0&lang=zh",
+        if (csrfToken.isBlank()) {
+            val msg = if (lastHttpError > 0) {
+                "Pixiv 验证请求失败 (HTTP $lastHttpError)"
+            } else {
+                "Pixiv 登录态无效或已过期，未能提取 CSRF Token"
+            }
+            return@withContext Result.failure(IllegalStateException(msg))
+        }
+
+        val resolvedUid = uid.ifBlank { pageUid }
+        var displayName = pageName
+        if (resolvedUid.isNotEmpty() && (isLoggedIn != true || displayName.isBlank())) {
+            val (detailCode, detailBody) = httpGet(
+                url = "https://www.pixiv.net/ajax/user/$resolvedUid?full=0&lang=zh",
                 phpSessId = sessId,
-                referer = "https://www.pixiv.net/users/$uid",
+                referer = "https://www.pixiv.net/users/$resolvedUid",
                 acceptJson = true,
             )
-            if (detailResp.first in 200..299) {
-                val parsed = parsePixivUserDetailJson(detailResp.second)
+            if (detailCode == 401 || detailCode == 403) {
+                return@withContext Result.failure(IllegalStateException("Pixiv 登录态无效或已过期，请重新登录"))
+            }
+            if (detailCode in 200..299 && displayName.isBlank()) {
+                val parsed = parsePixivUserDetailJson(detailBody)
                 if (parsed != null && parsed.userName.isNotBlank()) {
                     displayName = parsed.userName
                 }
             }
+        } else if (resolvedUid.isEmpty() && isLoggedIn != true) {
+            val (extraCode, _) = httpGet(
+                url = "https://www.pixiv.net/ajax/user/extra",
+                phpSessId = sessId,
+                referer = "https://www.pixiv.net/",
+                acceptJson = true,
+            )
+            if (extraCode == 401 || extraCode == 403) {
+                return@withContext Result.failure(IllegalStateException("Pixiv 登录态无效或已过期，请重新登录"))
+            }
         }
-        Result.success(PixivAccountIdentity(userId = uid, userName = displayName))
+        Result.success(PixivAccountIdentity(userId = resolvedUid, userName = displayName))
     }
 
     suspend fun resolveAuthorIdByPid(pid: String, phpSessId: String = ""): Pair<String, String>? =
@@ -203,6 +268,7 @@ class PixivAccountClient {
                     .post(form)
             }
                 .header("User-Agent", DESKTOP_UA)
+                .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
                 .header("Cookie", "PHPSESSID=$sessId")
                 .header("x-csrf-token", token)
                 .header("Origin", "https://www.pixiv.net")
@@ -210,13 +276,21 @@ class PixivAccountClient {
                 .header("Accept", "application/json")
                 .build()
 
-            val (code, respBody) = runCatching {
+            val triple = runCatching {
                 client.newCall(req).execute().use { resp ->
-                    resp.code to resp.body.string()
+                    Triple(resp.code, resp.body.string(), resp.request.url.toString().lowercase())
                 }
             }.getOrElse { exc ->
                 lastError = exc
                 continue
+            }
+            val (code, respBody, finalUrl) = triple
+            if ("return_to=" in finalUrl || "accounts.pixiv.net/login" in finalUrl) {
+                csrfMutex.withLock {
+                    cachedSessHash = 0
+                    cachedCsrfToken = ""
+                }
+                return@withContext Result.failure(IllegalStateException("Pixiv 登录态已失效，请重新登录"))
             }
 
             if ((code == 400 || code == 403) && attempt == 0) {
@@ -250,21 +324,28 @@ class PixivAccountClient {
         if (!forceRefresh && cachedSessHash == hash && cachedCsrfToken.isNotBlank()) {
             return@withLock cachedCsrfToken
         }
-        val (code, html) = httpGet(
-            url = pageUrl,
-            phpSessId = phpSessId,
-            referer = "https://www.pixiv.net/",
-            acceptJson = false,
-        )
-        if (code !in 200..299 || html.isBlank()) return@withLock null
-        val tok = extractCsrfTokenFromHtml(html)
-        if (tok.isNotBlank()) {
-            cachedSessHash = hash
-            cachedCsrfToken = tok
-            tok
-        } else {
-            null
+        val candidates = listOf(pageUrl, "https://www.pixiv.net/").distinct()
+        for (url in candidates) {
+            val (code, html) = httpGet(
+                url = url,
+                phpSessId = phpSessId,
+                referer = "https://www.pixiv.net/",
+                acceptJson = false,
+            )
+            if (code !in 200..299 || html.isBlank()) continue
+            val state = parsePixivPageAuthState(html)
+            if (state.isLoggedIn == false) {
+                cachedSessHash = 0
+                cachedCsrfToken = ""
+                return@withLock null
+            }
+            if (state.csrfToken.isNotBlank()) {
+                cachedSessHash = hash
+                cachedCsrfToken = state.csrfToken
+                return@withLock state.csrfToken
+            }
         }
+        null
     }
 
     private fun httpGet(
@@ -276,6 +357,7 @@ class PixivAccountClient {
         val builder = Request.Builder()
             .url(url)
             .header("User-Agent", DESKTOP_UA)
+            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
             .header("Referer", referer)
             .header("Accept", if (acceptJson) "application/json" else "text/html,application/xhtml+xml")
         if (phpSessId.isNotBlank()) {
@@ -295,23 +377,42 @@ class PixivAccountClient {
 
         private val PHPSESSID_PAIR_RE = Regex("""(?:^|[;\s])PHPSESSID=([^;\s]+)""", RegexOption.IGNORE_CASE)
         private val UID_PREFIX_RE = Regex("""^(\d+)_""")
+        private val NEXT_DATA_SCRIPT_RE = Regex(
+            """<script\b[^>]*\bid=["']__NEXT_DATA__["'][^>]*>(.*?)</script>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
         private val CSRF_PATTERNS = listOf(
-            Regex(""""token"\s*:\s*"([a-fA-F0-9]{32})""""),
-            Regex("""&quot;token&quot;\s*:\s*&quot;([a-fA-F0-9]{32})&quot;"""),
-            Regex("""token\s*=\s*['"]([a-fA-F0-9]{32})['"]"""),
+            Regex("""\\"token\\"\s*:\s*\\"([a-fA-F0-9]{32,64})\\["]"""),
+            Regex("""["]token["]\s*:\s*["]([a-fA-F0-9]{32,64})["]"""),
+            Regex("""&quot;token&quot;\s*:\s*&quot;([a-fA-F0-9]{32,64})&quot;"""),
+            Regex("""<input\b[^>]*\bname=["']tt["'][^>]*\bvalue=["']([a-fA-F0-9]{32,64})["']""", RegexOption.IGNORE_CASE),
+            Regex("""<input\b[^>]*\bvalue=["']([a-fA-F0-9]{32,64})["'][^>]*\bname=["']tt["']""", RegexOption.IGNORE_CASE),
+            Regex("""token\s*=\s*['"]([a-fA-F0-9]{32,64})['"]"""),
         )
 
         fun normalizePhpSessId(raw: String): String {
             val trimmed = raw.trim()
             if (trimmed.isEmpty()) return ""
-            PHPSESSID_PAIR_RE.find(trimmed)?.let { return it.groupValues[1].trim() }
+            val candidates = mutableListOf<String>()
+            for (m in PHPSESSID_PAIR_RE.findAll(trimmed)) {
+                val valStr = m.groupValues[1].trim()
+                if (valStr.isNotEmpty() && valStr !in candidates) {
+                    candidates.add(valStr)
+                }
+            }
             if (trimmed.contains(';')) {
                 for (part in trimmed.split(';')) {
                     val clean = part.trim()
                     if (clean.startsWith("PHPSESSID=", ignoreCase = true)) {
-                        return clean.substringAfter('=').trim()
+                        val valStr = clean.substringAfter('=').trim()
+                        if (valStr.isNotEmpty() && valStr !in candidates) {
+                            candidates.add(valStr)
+                        }
                     }
                 }
+            }
+            if (candidates.isNotEmpty()) {
+                return candidates.firstOrNull { UID_PREFIX_RE.containsMatchIn(it) } ?: candidates.first()
             }
             return trimmed.removePrefix("PHPSESSID=").removePrefix("phpsessid=").trim()
         }
@@ -321,7 +422,7 @@ class PixivAccountClient {
             return UID_PREFIX_RE.find(norm)?.groupValues?.getOrNull(1).orEmpty()
         }
 
-        fun extractCsrfTokenFromHtml(html: String): String {
+        private fun extractCsrfRegex(html: String): String {
             if (html.isBlank()) return ""
             for (re in CSRF_PATTERNS) {
                 val m = re.find(html)
@@ -329,6 +430,54 @@ class PixivAccountClient {
             }
             return ""
         }
+
+        fun parsePixivPageAuthState(html: String): PixivPageAuthState {
+            if (html.isBlank()) {
+                return PixivPageAuthState(csrfToken = "", isLoggedIn = null, userId = "", userName = "")
+            }
+            val nextMatch = NEXT_DATA_SCRIPT_RE.find(html)
+            if (nextMatch != null) {
+                val nd = runCatching { Json.parseToJsonElement(nextMatch.groupValues[1]) as? JsonObject }.getOrNull()
+                if (nd != null) {
+                    val props = nd["props"] as? JsonObject
+                    val pp = props?.get("pageProps") as? JsonObject
+                    val ga = pp?.get("gaUserData") as? JsonObject
+                    val rawState = pp?.get("serverSerializedPreloadedState")
+                    val state: JsonObject? = when (rawState) {
+                        is JsonObject -> rawState
+                        is JsonPrimitive -> rawState.contentOrNull?.let { raw ->
+                            runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+                        }
+                        else -> null
+                    }
+                    val apiBlock = state?.get("api") as? JsonObject
+                    val apiToken = apiBlock?.str("token").orEmpty().ifBlank { state?.str("token").orEmpty() }
+                    val userData = state?.get("userData") as? JsonObject
+                    val selfUser = userData?.get("self") as? JsonObject
+                    val selfId = selfUser?.str("id").orEmpty().ifBlank { ga?.str("userId").orEmpty() }
+                    val selfName = selfUser?.str("name").orEmpty().ifBlank { selfUser?.str("pixivId").orEmpty() }
+                    val isLoggedIn: Boolean? = (pp?.get("isLoggedIn") as? JsonPrimitive)?.booleanOrNull
+                        ?: (ga?.get("login") as? JsonPrimitive)?.booleanOrNull
+                        ?: if (selfId.isNotBlank()) true else null
+                    val csrf = apiToken.ifBlank { extractCsrfRegex(html) }
+                    return PixivPageAuthState(
+                        csrfToken = csrf,
+                        isLoggedIn = isLoggedIn,
+                        userId = selfId,
+                        userName = selfName,
+                    )
+                }
+            }
+            return PixivPageAuthState(
+                csrfToken = extractCsrfRegex(html),
+                isLoggedIn = null,
+                userId = "",
+                userName = "",
+            )
+        }
+
+        fun extractCsrfTokenFromHtml(html: String): String =
+            parsePixivPageAuthState(html).csrfToken
 
         fun parsePixivUserDetailJson(jsonBody: String): PixivUserFollowInfo? {
             if (jsonBody.isBlank()) return null

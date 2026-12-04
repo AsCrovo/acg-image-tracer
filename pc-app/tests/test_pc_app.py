@@ -43,8 +43,10 @@ from core.scorer import score_image
 from core.social_accounts import (
     extract_pixiv_csrf_token,
     normalize_pixiv_phpsessid,
+    parse_pixiv_page_auth_state,
     parse_pixiv_user_detail,
     resolve_follow_target_from_item,
+    select_best_pixiv_phpsessid,
 )
 from core.store import PcTracerStore, StoredBatchItem
 from core.verifier import _select_verification_candidates, classify_thumbnail_match
@@ -1482,3 +1484,79 @@ def test_social_accounts_parsing_and_gui_follow_controls(tmp_path):
     assert "已关注 Pixiv" in win.btn_social_follow.text()
     win.close()
     app.processEvents()
+
+
+def test_pixiv_next_data_csrf_and_auth_state_parsing():
+    next_logged_in = (
+        '<script id="__NEXT_DATA__" type="application/json">'
+        + json.dumps(
+            {
+                "props": {
+                    "pageProps": {
+                        "isLoggedIn": True,
+                        "gaUserData": {"login": True, "userId": "123456"},
+                        "serverSerializedPreloadedState": json.dumps(
+                            {
+                                "api": {"token": "b9362f6ecec3aaed6ca37e86c0562f43"},
+                                "userData": {"self": {"id": "123456", "name": "DemoUser"}},
+                            }
+                        ),
+                    }
+                }
+            }
+        )
+        + "</script>"
+    )
+    assert extract_pixiv_csrf_token(next_logged_in) == "b9362f6ecec3aaed6ca37e86c0562f43"
+    state_in = parse_pixiv_page_auth_state(next_logged_in)
+    assert state_in == {
+        "csrf_token": "b9362f6ecec3aaed6ca37e86c0562f43",
+        "is_logged_in": True,
+        "user_id": "123456",
+        "user_name": "DemoUser",
+    }
+
+    next_logged_out = (
+        '<script id="__NEXT_DATA__" type="application/json">'
+        + json.dumps(
+            {
+                "props": {
+                    "pageProps": {
+                        "isLoggedIn": False,
+                        "gaUserData": {"login": False, "userId": ""},
+                        "serverSerializedPreloadedState": json.dumps(
+                            {
+                                "api": {"token": "a092ff2d0ec751ce043281be334e94f2"},
+                                "userData": {"self": None},
+                            }
+                        ),
+                    }
+                }
+            }
+        )
+        + "</script>"
+    )
+    state_out = parse_pixiv_page_auth_state(next_logged_out)
+    assert state_out["is_logged_in"] is False
+    assert state_out["csrf_token"] == "a092ff2d0ec751ce043281be334e94f2"
+
+    # Backslash-escaped JSON snippet (non-__NEXT_DATA__) & hidden <input name="tt">
+    assert (
+        extract_pixiv_csrf_token(r'{\"token\":\"b9362f6ecec3aaed6ca37e86c0562f43\"}')
+        == "b9362f6ecec3aaed6ca37e86c0562f43"
+    )
+    assert (
+        extract_pixiv_csrf_token('<form><input type="hidden" name="tt" value="0123456789abcdef0123456789abcdef"/></form>')
+        == "0123456789abcdef0123456789abcdef"
+    )
+
+    # Multi-PHPSESSID preference (UID-prefixed on .pixiv.net beats guest or accounts.pixiv.net)
+    assert normalize_pixiv_phpsessid("PHPSESSID=guest_only; PHPSESSID=123456_real") == "123456_real"
+    best_sess = select_best_pixiv_phpsessid(
+        [
+            {"name": "PHPSESSID", "value": "guest_abc", "domain": ".pixiv.net"},
+            {"name": "PHPSESSID", "value": "123456_accounts", "domain": "accounts.pixiv.net"},
+            {"name": "PHPSESSID", "value": "123456_main", "domain": ".pixiv.net"},
+        ]
+    )
+    assert best_sess == "123456_main"
