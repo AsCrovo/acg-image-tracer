@@ -9,9 +9,12 @@ from typing import Any
 from .engines.fast_engines import EngineHit
 from .filename_parser import FilenameClue
 
-_PIXIV_URL_RE = re.compile(r"pixiv\.net/(?:artworks/|member_illust\.php\?.*illust_id=)(\d+)", re.IGNORECASE)
+_PIXIV_URL_RE = re.compile(r"pixiv\.net/(?:[a-z]{2}/)?(?:artworks/|member_illust\.php\?.*illust_id=)(\d+)", re.IGNORECASE)
+_PIXIV_USER_URL_RE = re.compile(r"pixiv\.net/(?:[a-z]{2}/)?(?:users/|member\.php\?[^#]*\bid=)(\d+)", re.IGNORECASE)
 _TWITTER_URL_RE = re.compile(r"(?:twitter|x)\.com/([^/]+)/status/(\d+)", re.IGNORECASE)
-_DANBOORU_URL_RE = re.compile(r"danbooru\.donmai\.us/posts/(\d+)", re.IGNORECASE)
+_TWITTER_PROFILE_RE = re.compile(r"(?:twitter|x)\.com/([A-Za-z0-9_]{1,30})(?:[/?#]|$)", re.IGNORECASE)
+_DANBOORU_URL_RE = re.compile(r"(?:danbooru|safebooru)\.donmai\.us/posts/(\d+)", re.IGNORECASE)
+_BOORU_SHOW_URL_RE = re.compile(r"(?:yande\.re|konachan\.(?:com|net))/post/show/(\d+)|gelbooru\.com/index\.php\?[^#]*\bid=(\d+)", re.IGNORECASE)
 
 
 @dataclass(slots=True)
@@ -27,6 +30,10 @@ class ScoredImageResult:
     best_character: str = ""
     best_title: str = ""
     best_source_url: str = ""
+    best_pid: str = ""
+    best_author_id: str = ""
+    best_original_source_url: str = ""
+    best_booru_url: str = ""
     tags: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -83,7 +90,53 @@ def _hit_priority_score(hit: EngineHit) -> float:
     return base
 
 
+def extract_ids_from_hit(hit: EngineHit) -> tuple[str, str]:
+    """Extract (pid, author_id) from hit.extra and URL fields."""
+    extra = hit.extra or {}
+    pid = str(extra.get("pid") or "").strip()
+    author_id = str(extra.get("author_id") or "").strip()
+    urls = [
+        str(extra.get("original_source_url") or ""),
+        hit.source_url,
+        hit.post_url,
+        str(extra.get("author_url") or ""),
+    ]
+    for url in urls:
+        if not url:
+            continue
+        if not pid:
+            m = _PIXIV_URL_RE.search(url)
+            if m:
+                pid = m.group(1)
+            else:
+                mt = _TWITTER_URL_RE.search(url)
+                if mt:
+                    pid = mt.group(2)
+                else:
+                    md = _DANBOORU_URL_RE.search(url)
+                    if md:
+                        pid = md.group(1)
+                    else:
+                        mb = _BOORU_SHOW_URL_RE.search(url)
+                        if mb:
+                            pid = next((g for g in mb.groups() if g), "")
+        if not author_id:
+            mu = _PIXIV_USER_URL_RE.search(url)
+            if mu:
+                author_id = mu.group(1)
+            else:
+                mt = _TWITTER_URL_RE.search(url)
+                if mt and mt.group(1).lower() != "i":
+                    author_id = mt.group(1)
+                else:
+                    mp = _TWITTER_PROFILE_RE.search(url)
+                    if mp and mp.group(1).lower() not in {"i", "home", "search"}:
+                        author_id = mp.group(1)
+    return pid, author_id
+
+
 def filename_clue_to_hit(clue: FilenameClue) -> EngineHit:
+    resolved_src = clue.original_source_url or clue.source_url
     return EngineHit(
         engine="FilenameParser",
         title=clue.title,
@@ -91,9 +144,18 @@ def filename_clue_to_hit(clue: FilenameClue) -> EngineHit:
         work=clue.work,
         character=clue.character,
         similarity=100.0 if clue.high_confidence else None,
-        source_url=clue.source_url,
+        source_url=resolved_src,
         post_url=clue.post_url,
-        extra={"note": clue.note, "pid": clue.pid, "platform": clue.platform, "tags": clue.tags},
+        extra={
+            "note": clue.note,
+            "pid": clue.pid,
+            "author_id": clue.author_id,
+            "platform": clue.platform,
+            "tags": clue.tags,
+            "original_source_url": clue.original_source_url,
+            "original_platform": clue.original_platform,
+            "danbooru_post_url": clue.post_url if clue.original_source_url and clue.post_url != clue.original_source_url else "",
+        },
     )
 
 
@@ -170,7 +232,34 @@ def score_image(
                 if not best_char and h.character.strip():
                     best_char = h.character.strip()
     best_title = next((h.title for h in trusted_for_meta if h.title.strip()), "")
-    best_url = next((h.source_url or h.post_url for h in trusted_for_meta if (h.source_url or h.post_url).strip()), "")
+    best_original_source_url = next(
+        (str((h.extra or {}).get("original_source_url") or "").strip() for h in trusted_for_meta if (h.extra or {}).get("original_source_url")),
+        (filename_clue.original_source_url if filename_clue else ""),
+    )
+    best_booru_url = next(
+        (str((h.extra or {}).get("danbooru_post_url") or "").strip() for h in trusted_for_meta if (h.extra or {}).get("danbooru_post_url")),
+        (
+            filename_clue.post_url
+            if filename_clue and filename_clue.original_source_url and filename_clue.post_url != filename_clue.original_source_url
+            else ""
+        ),
+    )
+    best_url = best_original_source_url or next(
+        (h.source_url or h.post_url for h in trusted_for_meta if (h.source_url or h.post_url).strip()),
+        "",
+    )
+    best_pid = ""
+    best_author_id = ""
+    for h in trusted_for_meta:
+        hp, ha = extract_ids_from_hit(h)
+        if not best_pid and hp:
+            best_pid = hp
+        if not best_author_id and ha:
+            best_author_id = ha
+    if not best_pid and filename_clue and filename_clue.pid:
+        best_pid = filename_clue.pid
+    if not best_author_id and filename_clue and filename_clue.author_id:
+        best_author_id = filename_clue.author_id
     best_sim = (
         top.similarity
         if top.similarity is not None
@@ -199,7 +288,11 @@ def score_image(
             best_work=best_work or filename_clue.work,
             best_character=best_char or filename_clue.character,
             best_title=best_title or filename_clue.title,
-            best_source_url=best_url or filename_clue.source_url,
+            best_source_url=best_url or filename_clue.original_source_url or filename_clue.source_url,
+            best_pid=best_pid or filename_clue.pid,
+            best_author_id=best_author_id or filename_clue.author_id,
+            best_original_source_url=best_original_source_url or filename_clue.original_source_url,
+            best_booru_url=best_booru_url,
             tags=tags,
         )
 
@@ -244,6 +337,11 @@ def score_image(
 
     if is_matched:
         chosen = matched_hit or top
+        chosen_pid, chosen_author_id = extract_ids_from_hit(chosen)
+        chosen_extra = chosen.extra or {}
+        chosen_orig = str(chosen_extra.get("original_source_url") or "").strip() or best_original_source_url
+        chosen_booru = str(chosen_extra.get("danbooru_post_url") or "").strip() or best_booru_url
+        chosen_url = chosen_orig or (chosen.source_url or chosen.post_url).strip() or best_url
         return ScoredImageResult(
             tier="MATCHED",
             reason=reason,
@@ -253,7 +351,11 @@ def score_image(
             best_work=chosen.work.strip() or best_work,
             best_character=chosen.character.strip() or best_char,
             best_title=chosen.title.strip() or best_title,
-            best_source_url=(chosen.source_url or chosen.post_url).strip() or best_url,
+            best_source_url=chosen_url,
+            best_pid=chosen_pid or best_pid,
+            best_author_id=chosen_author_id or best_author_id,
+            best_original_source_url=chosen_orig,
+            best_booru_url=chosen_booru,
             tags=tags,
         )
 
@@ -268,6 +370,10 @@ def score_image(
             best_character=best_char,
             best_title=best_title,
             best_source_url=best_url,
+            best_pid=best_pid,
+            best_author_id=best_author_id,
+            best_original_source_url=best_original_source_url,
+            best_booru_url=best_booru_url,
             tags=tags,
         )
 
@@ -282,6 +388,10 @@ def score_image(
             best_character=best_char,
             best_title=best_title,
             best_source_url=best_url,
+            best_pid=best_pid,
+            best_author_id=best_author_id,
+            best_original_source_url=best_original_source_url,
+            best_booru_url=best_booru_url,
             tags=tags,
         )
 

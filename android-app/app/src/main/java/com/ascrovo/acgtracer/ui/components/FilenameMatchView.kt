@@ -47,6 +47,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.ascrovo.acgtracer.network.OriginalImageDownloader
+import com.ascrovo.acgtracer.util.ExternalAppLauncher
 import com.ascrovo.acgtracer.util.FilenameClue
 import com.ascrovo.acgtracer.util.PreparedSearchImage
 
@@ -58,11 +59,19 @@ fun FilenameMatchPrimaryView(
     enabledSiteCount: Int,
     onContinueWebSearch: () -> Unit,
     onOpenCrop: () -> Unit,
+    onOpenUrl: ((String) -> Unit)? = null,
+    onCopyText: ((label: String, value: String) -> Unit)? = null,
     onDownloadOriginal: ((sourceUrl: String, artist: String) -> Unit)? = null,
     onFavoriteArtist: ((artist: String, platform: String, url: String) -> Unit)? = null,
     isArtistFavorited: Boolean = false,
 ) {
     val context = LocalContext.current
+    val launchUrl: (String) -> Unit = { target ->
+        if (onOpenUrl != null) onOpenUrl(target) else openExternalUrl(context, target)
+    }
+    val copyField: (String, String) -> Unit = { label, value ->
+        if (onCopyText != null) onCopyText(label, value) else copyTextToClipboard(context, label, value)
+    }
 
     Column(
         modifier = Modifier
@@ -186,19 +195,47 @@ fun FilenameMatchPrimaryView(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
 
-                ClueInfoRow("来源平台", clue.platform)
+                val platformDisplay = if (clue.originalPlatform.isNotBlank() &&
+                    !clue.originalPlatform.equals(clue.platform, ignoreCase = true)
+                ) {
+                    "${clue.platform} → ${clue.originalPlatform}"
+                } else {
+                    clue.platform
+                }
+                CopyableInfoRow("来源平台", platformDisplay)
                 val pidDisplay = buildString {
                     if (clue.pid.isNotBlank()) {
                         append(clue.pid)
                         if (clue.pageIndex != null) append(" (p${clue.pageIndex})")
                     }
                 }
-                ClueInfoRow("作品编号", pidDisplay)
-                ClueInfoRow("画师", clue.artist)
-                ClueInfoRow("标题", clue.title)
-                ClueInfoRow("所属作品", clue.work)
-                ClueInfoRow("角色", clue.character)
-                ClueInfoRow("原帖地址", clue.primaryUrl)
+                CopyableInfoRow("作品 PID", pidDisplay, copyLabel = "PID", copyValue = clue.pid, onCopy = copyField)
+                CopyableInfoRow("作者 ID", clue.authorId, copyLabel = "作者ID", copyValue = clue.authorId, onCopy = copyField)
+                CopyableInfoRow("用户名/画师", clue.artist, copyLabel = "用户名", copyValue = clue.artist, onCopy = copyField)
+                CopyableInfoRow("标题", clue.title)
+                CopyableInfoRow("所属作品", clue.work)
+                CopyableInfoRow("角色", clue.character)
+                CopyableInfoRow(
+                    label = if (clue.originalSourceUrl.isNotBlank()) "原始出处" else "原帖地址",
+                    value = clue.primaryUrl,
+                    copyLabel = "出处链接",
+                    copyValue = clue.primaryUrl,
+                    onCopy = copyField,
+                )
+                CopyableInfoRow(
+                    label = "Danbooru",
+                    value = clue.booruPostUrl,
+                    copyLabel = "图站链接",
+                    copyValue = clue.booruPostUrl,
+                    onCopy = copyField,
+                )
+
+                CopyableIdChipsRow(
+                    pid = clue.pid,
+                    authorId = clue.authorId,
+                    username = clue.artist,
+                    onCopy = copyField,
+                )
 
                 if (clue.tags.isNotEmpty()) {
                     FlowRow(
@@ -231,7 +268,7 @@ fun FilenameMatchPrimaryView(
         // 3. Direct Open & Copy Actions
         if (clue.primaryUrl.isNotBlank()) {
             Button(
-                onClick = { openExternalUrl(context, clue.primaryUrl) },
+                onClick = { launchUrl(clue.primaryUrl) },
                 shape = RoundedCornerShape(14.dp),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                 modifier = Modifier
@@ -245,7 +282,7 @@ fun FilenameMatchPrimaryView(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "打开原帖 / 作品页",
+                    text = ExternalAppLauncher.openButtonLabelForUrl(clue.primaryUrl),
                     maxLines = 1,
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis,
@@ -254,9 +291,10 @@ fun FilenameMatchPrimaryView(
             }
         }
 
-        if (clue.postUrl.isNotBlank() && clue.postUrl != clue.primaryUrl) {
+        val secondaryUrl = clue.booruPostUrl
+        if (secondaryUrl.isNotBlank()) {
             OutlinedButton(
-                onClick = { openExternalUrl(context, clue.postUrl) },
+                onClick = { launchUrl(secondaryUrl) },
                 shape = RoundedCornerShape(14.dp),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                 modifier = Modifier
@@ -270,7 +308,7 @@ fun FilenameMatchPrimaryView(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "打开图站页面",
+                    text = "打开图站页面 (${clue.platform.ifBlank { "Danbooru" }})",
                     maxLines = 1,
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis,
@@ -278,22 +316,15 @@ fun FilenameMatchPrimaryView(
             }
         }
 
-        val idOrArtistValue = clue.pid.ifBlank { clue.artist.ifBlank { image.displayName } }
-        val idOrArtistLabel = when {
-            clue.pid.isNotBlank() -> "复制编号"
-            clue.artist.isNotBlank() -> "复制画师"
-            else -> "复制文件名"
-        }
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(IntrinsicSize.Min),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            if (clue.primaryUrl.isNotBlank()) {
+        if (clue.primaryUrl.isNotBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Min),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 OutlinedButton(
-                    onClick = { copyTextToClipboard(context, "出处链接", clue.primaryUrl) },
+                    onClick = { copyField("出处链接", clue.primaryUrl) },
                     shape = RoundedCornerShape(14.dp),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                     modifier = Modifier
@@ -308,39 +339,43 @@ fun FilenameMatchPrimaryView(
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = "复制链接",
+                        text = if (clue.originalSourceUrl.isNotBlank()) "复制原始链接" else "复制链接",
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-            }
 
-            OutlinedButton(
-                onClick = { copyTextToClipboard(context, idOrArtistLabel, idOrArtistValue) },
-                shape = RoundedCornerShape(14.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .heightIn(min = 46.dp),
-            ) {
-                Icon(
-                    imageVector = TracerIcons.Copy,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = idOrArtistLabel,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (secondaryUrl.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = { copyField("图站链接", secondaryUrl) },
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .heightIn(min = 46.dp),
+                    ) {
+                        Icon(
+                            imageVector = TracerIcons.Copy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "复制图站链接",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
             }
         }
 
-        val hdUrl = clue.sourceUrl.ifBlank { clue.postUrl }
+        val hdUrl = listOf(clue.primaryUrl, clue.sourceUrl, clue.postUrl)
+            .firstOrNull { it.isNotBlank() && OriginalImageDownloader.parseHdTargetUrl(it) != null }
+            .orEmpty()
         val supportsHd = hdUrl.isNotBlank() && OriginalImageDownloader.parseHdTargetUrl(hdUrl) != null
         val canFavArtist = clue.artist.isNotBlank() && onFavoriteArtist != null
         if ((supportsHd && onDownloadOriginal != null) || canFavArtist) {
@@ -436,10 +471,25 @@ fun FilenameMatchCompactBanner(
     isEnriching: Boolean,
     canReturnToMatchCard: Boolean,
     onReturnToMatchCard: () -> Unit,
+    onOpenUrl: ((String) -> Unit)? = null,
+    onCopyText: ((label: String, value: String) -> Unit)? = null,
 ) {
     val context = LocalContext.current
+    val launchUrl: (String) -> Unit = { target ->
+        if (onOpenUrl != null) onOpenUrl(target) else openExternalUrl(context, target)
+    }
+    val copyField: (String, String) -> Unit = { label, value ->
+        if (onCopyText != null) onCopyText(label, value) else copyTextToClipboard(context, label, value)
+    }
+    val platformText = if (clue.originalPlatform.isNotBlank() &&
+        !clue.originalPlatform.equals(clue.platform, ignoreCase = true)
+    ) {
+        "${clue.platform}→${clue.originalPlatform}"
+    } else {
+        clue.platform
+    }
     val headline = buildString {
-        append("文件名命中 ${clue.platform}")
+        append("文件名命中 $platformText")
         if (clue.pid.isNotBlank()) append(" #${clue.pid}")
         if (clue.artist.isNotBlank()) append(" · ${clue.artist}")
     }
@@ -450,70 +500,77 @@ fun FilenameMatchCompactBanner(
         tonalElevation = 2.dp,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Icon(
-                imageVector = TracerIcons.Bolt,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(16.dp),
-            )
-            Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = headline,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    if (isEnriching) {
-                        CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.8.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = TracerIcons.Bolt,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = headline,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (isEnriching) {
+                            CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.8.dp)
+                        }
+                    }
+                    if (subline.isNotBlank()) {
+                        Text(
+                            text = subline,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
-                if (subline.isNotBlank()) {
-                    Text(
-                        text = subline,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+
+                if (canReturnToMatchCard) {
+                    TextButton(
+                        onClick = onReturnToMatchCard,
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        Text("详情", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+
+                if (clue.primaryUrl.isNotBlank()) {
+                    TextButton(
+                        onClick = { launchUrl(clue.primaryUrl) },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        Text("打开", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
+                    }
                 }
             }
 
-            if (canReturnToMatchCard) {
-                TextButton(
-                    onClick = onReturnToMatchCard,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                ) {
-                    Text("详情", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
-                }
-            }
-
-            if (clue.primaryUrl.isNotBlank()) {
-                TextButton(
-                    onClick = { openExternalUrl(context, clue.primaryUrl) },
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                ) {
-                    Text("打开", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
-                }
-                TextButton(
-                    onClick = { copyTextToClipboard(context, "出处链接", clue.primaryUrl) },
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                ) {
-                    Text("复制", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
-                }
-            }
+            CopyableIdChipsRow(
+                pid = clue.pid,
+                authorId = clue.authorId,
+                username = clue.artist,
+                onCopy = copyField,
+                compact = true,
+            )
         }
     }
 }

@@ -490,6 +490,10 @@ class AcgTracerPcWindow(QMainWindow):
         self._orca_refresh_worker: OrcaRefreshThread | None = None
         self._orca_dispatch_worker: OrcaDispatchThread | None = None
         self._hd_worker: HdDownloadThread | None = None
+        self._sel_pid: str = ""
+        self._sel_author_id: str = ""
+        self._sel_username: str = ""
+        self._sel_origin_url: str = ""
         self._live_refresh_timer = QTimer(self)
         self._live_refresh_timer.setSingleShot(True)
         self._live_refresh_timer.setInterval(150)
@@ -764,6 +768,26 @@ class AcgTracerPcWindow(QMainWindow):
         action_row.addWidget(self.btn_open_ascii2d)
         action_row.addWidget(btn_open_folder)
         detail_layout.addLayout(action_row)
+
+        copy_row = QHBoxLayout()
+        copy_row.setSpacing(6)
+        self.btn_copy_pid = QPushButton("📋 复制 PID")
+        self.btn_copy_pid.setEnabled(False)
+        self.btn_copy_pid.clicked.connect(lambda: self._copy_detail_field("PID", self._sel_pid))
+        self.btn_copy_author_id = QPushButton("📋 复制作者ID")
+        self.btn_copy_author_id.setEnabled(False)
+        self.btn_copy_author_id.clicked.connect(lambda: self._copy_detail_field("作者ID", self._sel_author_id))
+        self.btn_copy_username = QPushButton("📋 复制用户名")
+        self.btn_copy_username.setEnabled(False)
+        self.btn_copy_username.clicked.connect(lambda: self._copy_detail_field("用户名", self._sel_username))
+        self.btn_open_origin = QPushButton("🔗 打开原出处")
+        self.btn_open_origin.setEnabled(False)
+        self.btn_open_origin.clicked.connect(self._open_selected_origin)
+        copy_row.addWidget(self.btn_copy_pid)
+        copy_row.addWidget(self.btn_copy_author_id)
+        copy_row.addWidget(self.btn_copy_username)
+        copy_row.addWidget(self.btn_open_origin)
+        detail_layout.addLayout(copy_row)
 
         self.detail_browser = QTextBrowser()
         self.detail_browser.setOpenExternalLinks(True)
@@ -1470,6 +1494,19 @@ class AcgTracerPcWindow(QMainWindow):
         path = sel[0].data(Qt.ItemDataRole.UserRole)
         return self._items_by_path.get(path) or next((x for x in self.current_items if x.file_path == path), None)
 
+    def _copy_detail_field(self, label: str, value: str) -> None:
+        clean = (value or "").strip()
+        if not clean:
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(clean)
+        self.stats_label.setText(f"✅ 已复制{label}: {clean}")
+
+    def _open_selected_origin(self) -> None:
+        if self._sel_origin_url:
+            QDesktopServices.openUrl(QUrl(self._sel_origin_url))
+
     def _on_table_selection_changed(self) -> None:
         it = self._selected_item()
         if it is None:
@@ -1482,6 +1519,48 @@ class AcgTracerPcWindow(QMainWindow):
             self.preview_label.setText("无法预览该图片")
 
         scored = it.scored or {}
+        clue = it.filename_clue or {}
+
+        from core.engines.fast_engines import EngineHit
+        from core.scorer import extract_ids_from_hit
+
+        pid = str(scored.get("best_pid") or clue.get("pid") or "").strip()
+        author_id = str(scored.get("best_author_id") or clue.get("author_id") or "").strip()
+        username = str(scored.get("best_artist") or clue.get("artist") or "").strip()
+        origin_url = str(
+            scored.get("best_original_source_url")
+            or scored.get("best_source_url")
+            or clue.get("original_source_url")
+            or clue.get("source_url")
+            or ""
+        ).strip()
+        booru_url = str(scored.get("best_booru_url") or "").strip()
+        for raw_h in it.engine_hits:
+            hp, ha = extract_ids_from_hit(EngineHit.from_dict(raw_h))
+            if not pid and hp:
+                pid = hp
+            if not author_id and ha:
+                author_id = ha
+            if not origin_url:
+                origin_url = str((raw_h.get("extra") or {}).get("original_source_url") or raw_h.get("source_url") or "").strip()
+
+        self._sel_pid = pid
+        self._sel_author_id = author_id
+        self._sel_username = username
+        self._sel_origin_url = origin_url
+
+        self.btn_copy_pid.setEnabled(bool(pid))
+        self.btn_copy_pid.setText(f"📋 PID: {pid}" if pid else "📋 复制 PID")
+        self.btn_copy_pid.setToolTip(f"一键复制 PID: {pid}" if pid else "暂无可复制的 PID")
+        self.btn_copy_author_id.setEnabled(bool(author_id))
+        self.btn_copy_author_id.setText(f"📋 作者ID: {author_id}" if author_id else "📋 复制作者ID")
+        self.btn_copy_author_id.setToolTip(f"一键复制作者ID: {author_id}" if author_id else "暂无可复制的作者 ID")
+        self.btn_copy_username.setEnabled(bool(username))
+        self.btn_copy_username.setText(f"📋 用户名: {username[:14]}" if username else "📋 复制用户名")
+        self.btn_copy_username.setToolTip(f"一键复制用户名/画师: {username}" if username else "暂无可复制的用户名")
+        self.btn_open_origin.setEnabled(bool(origin_url))
+        self.btn_open_origin.setToolTip(f"打开原始出处: {origin_url}" if origin_url else "暂无可打开的出处链接")
+
         reason_text = scored.get("reason") or "-"
         lines = [
             f"<h3>{it.file_name}</h3>",
@@ -1489,25 +1568,39 @@ class AcgTracerPcWindow(QMainWindow):
             f"<b>尺寸:</b> {it.width}x{it.height} | <b>分级:</b> {scored.get('tier', 'UNMATCHED')}<br/>",
             f"<b>判定说明:</b> {reason_text}</p>",
         ]
+        meta_bits = []
+        if pid:
+            meta_bits.append(f"<b>PID:</b> {pid}")
+        if author_id:
+            meta_bits.append(f"<b>作者ID:</b> {author_id}")
+        if username:
+            meta_bits.append(f"<b>用户名/画师:</b> {username}")
+        if meta_bits:
+            lines.append(f"<p>{' | '.join(meta_bits)}</p>")
+        if origin_url:
+            lines.append(f'<p><b>原始出处:</b> <a href="{origin_url}">{origin_url}</a></p>')
+        if booru_url and booru_url != origin_url:
+            lines.append(f'<p><b>Danbooru 图站页:</b> <a href="{booru_url}">{booru_url}</a></p>')
         if it.ai_local_note:
             lines.append(f"<p><b>本地 AI 元数据:</b> {it.ai_local_note}</p>")
-        clue = it.filename_clue or {}
         if clue.get("matched"):
             lines.append(f"<p><b>⚡ 文件名识别:</b> {clue.get('note', '')}</p>")
 
         lines.append("<h4>全部候选来源:</h4><ul>")
         for h in it.engine_hits:
-            url = h.get("source_url") or h.get("post_url") or ""
+            extra = h.get("extra") or {}
+            orig_hit_url = str(extra.get("original_source_url") or "").strip()
+            url = orig_hit_url or h.get("source_url") or h.get("post_url") or ""
             sim = f" ({h['similarity']}%)" if h.get("similarity") is not None else ""
             title = h.get("title") or h.get("artist") or url or "匹配条目"
-            extra = h.get("extra") or {}
             verify_badge = ""
             if extra.get("thumb_verified"):
                 verify_badge = f" <span style='color:#6EE7B7;'>✓ 视觉一致(dist={extra.get('thumb_dhash_dist')})</span>"
             elif extra.get("visual_rejected"):
                 verify_badge = f" <span style='color:#FCA5A5;'>✗ 构图差异大(dist={extra.get('thumb_dhash_dist')})</span>"
+            orig_badge = f" <span style='color:#93C5FD;'>[提取出处: {extra.get('original_platform') or '原帖'}]</span>" if orig_hit_url else ""
             if url:
-                lines.append(f'<li><b>[{h.get("engine")}]</b>{sim}{verify_badge} {title} — <a href="{url}">{url}</a></li>')
+                lines.append(f'<li><b>[{h.get("engine")}]</b>{sim}{verify_badge}{orig_badge} {title} — <a href="{url}">{url}</a></li>')
             else:
                 lines.append(f'<li><b>[{h.get("engine")}]</b>{sim}{verify_badge} {title}</li>')
         lines.append("</ul>")
@@ -1610,11 +1703,14 @@ class AcgTracerPcWindow(QMainWindow):
         clue = it.filename_clue or {}
         url_pairs: list[tuple[str, str]] = []
         best_url = str(scored.get("best_source_url") or "").strip()
+        best_booru = str(scored.get("best_booru_url") or "").strip()
         if best_url:
-            url_pairs.append((best_url, str(clue.get("post_url") or best_url)))
+            url_pairs.append((best_url, best_booru or str(clue.get("post_url") or best_url)))
+        if best_booru:
+            url_pairs.append((best_booru, best_booru))
         for h in it.engine_hits:
             su = str(h.get("source_url") or "").strip()
-            pu = str(h.get("post_url") or su).strip()
+            pu = str(h.get("post_url") or (h.get("extra") or {}).get("danbooru_post_url") or su).strip()
             if su or pu:
                 url_pairs.append((su, pu))
         if not url_pairs and not clue.get("md5") and not clue.get("pid"):

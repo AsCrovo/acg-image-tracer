@@ -19,7 +19,17 @@ data class TraceHistoryEntry(
     val similarity: Int = 0,
     val createdAtMs: Long = 0L,
     val starred: Boolean = false,
-)
+    val pid: String = "",
+    val authorId: String = "",
+    val originalSourceUrl: String = "",
+    val originalPlatform: String = "",
+) {
+    val preferredOpenUrl: String
+        get() = originalSourceUrl.ifBlank { sourceUrl }
+
+    val booruPostUrl: String
+        get() = sourceUrl.takeIf { originalSourceUrl.isNotBlank() && it != originalSourceUrl }.orEmpty()
+}
 
 data class FavoriteArtistEntry(
     val id: Long = 0L,
@@ -73,7 +83,11 @@ object TraceHistoryLogic {
                 entry.artist.lowercase().contains(q) ||
                 entry.platform.lowercase().contains(q) ||
                 entry.title.lowercase().contains(q) ||
-                entry.sourceUrl.lowercase().contains(q)
+                entry.sourceUrl.lowercase().contains(q) ||
+                entry.pid.lowercase().contains(q) ||
+                entry.authorId.lowercase().contains(q) ||
+                entry.originalSourceUrl.lowercase().contains(q) ||
+                entry.originalPlatform.lowercase().contains(q)
         }
     }
 
@@ -81,8 +95,10 @@ object TraceHistoryLogic {
         artistName: String,
         platform: String,
         sourceUrl: String = "",
+        authorId: String = "",
     ): String {
         val cleanArtist = artistName.trim()
+        val cleanAuthorId = authorId.trim()
         val lowerPlatform = platform.trim().lowercase()
         if (sourceUrl.startsWith("http", ignoreCase = true) &&
             (sourceUrl.contains("/users/", ignoreCase = true) ||
@@ -91,8 +107,13 @@ object TraceHistoryLogic {
             return sourceUrl
         }
         return when {
+            lowerPlatform.contains("pixiv") && cleanAuthorId.isNotEmpty() && cleanAuthorId.all { it.isDigit() } ->
+                "https://www.pixiv.net/users/$cleanAuthorId"
             lowerPlatform.contains("pixiv") && cleanArtist.isNotEmpty() ->
                 "https://www.pixiv.net/search_user.php?s_mode=s_usr&nick=${encodeQueryComponent(cleanArtist)}"
+            (lowerPlatform.contains("twitter") || lowerPlatform == "x" || lowerPlatform.contains("x/")) &&
+                cleanAuthorId.isNotEmpty() ->
+                "https://x.com/${cleanAuthorId.removePrefix("@")}"
             lowerPlatform.contains("danbooru") && cleanArtist.isNotEmpty() ->
                 "https://danbooru.donmai.us/posts?tags=${encodeQueryComponent(cleanArtist)}"
             lowerPlatform.contains("safebooru") && cleanArtist.isNotEmpty() ->
@@ -134,7 +155,11 @@ class TraceHistoryDatabase(
                 source_method TEXT NOT NULL DEFAULT '',
                 similarity INTEGER NOT NULL DEFAULT 0,
                 created_at_ms INTEGER NOT NULL,
-                starred INTEGER NOT NULL DEFAULT 0
+                starred INTEGER NOT NULL DEFAULT 0,
+                pid TEXT NOT NULL DEFAULT '',
+                author_id TEXT NOT NULL DEFAULT '',
+                original_source_url TEXT NOT NULL DEFAULT '',
+                original_platform TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent(),
         )
@@ -158,6 +183,24 @@ class TraceHistoryDatabase(
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         onCreate(db)
+        val existingCols = hashSetOf<String>()
+        db.rawQuery("PRAGMA table_info($TABLE_HISTORY)", null).use { cursor ->
+            val nameIdx = cursor.getColumnIndex("name")
+            while (cursor.moveToNext()) {
+                if (nameIdx >= 0) existingCols += cursor.getString(nameIdx).orEmpty()
+            }
+        }
+        val extraCols = listOf(
+            "pid" to "TEXT NOT NULL DEFAULT ''",
+            "author_id" to "TEXT NOT NULL DEFAULT ''",
+            "original_source_url" to "TEXT NOT NULL DEFAULT ''",
+            "original_platform" to "TEXT NOT NULL DEFAULT ''",
+        )
+        for ((col, def) in extraCols) {
+            if (col !in existingCols) {
+                db.execSQL("ALTER TABLE $TABLE_HISTORY ADD COLUMN $col $def")
+            }
+        }
     }
 
     fun upsertHistory(
@@ -175,10 +218,26 @@ class TraceHistoryDatabase(
             var existingSourceUrl = ""
             var existingTitle = ""
             var existingSimilarity = 0
+            var existingPid = ""
+            var existingAuthorId = ""
+            var existingOriginalSourceUrl = ""
+            var existingOriginalPlatform = ""
 
             db.query(
                 TABLE_HISTORY,
-                arrayOf("starred", "thumb_path", "artist", "platform", "source_url", "title", "similarity"),
+                arrayOf(
+                    "starred",
+                    "thumb_path",
+                    "artist",
+                    "platform",
+                    "source_url",
+                    "title",
+                    "similarity",
+                    "pid",
+                    "author_id",
+                    "original_source_url",
+                    "original_platform",
+                ),
                 "image_key = ?",
                 arrayOf(entry.imageKey),
                 null,
@@ -193,6 +252,10 @@ class TraceHistoryDatabase(
                     existingSourceUrl = cursor.getString(4).orEmpty()
                     existingTitle = cursor.getString(5).orEmpty()
                     existingSimilarity = cursor.getInt(6)
+                    existingPid = cursor.getString(7).orEmpty()
+                    existingAuthorId = cursor.getString(8).orEmpty()
+                    existingOriginalSourceUrl = cursor.getString(9).orEmpty()
+                    existingOriginalPlatform = cursor.getString(10).orEmpty()
                 }
             }
 
@@ -208,6 +271,18 @@ class TraceHistoryDatabase(
             } else {
                 maxOf(entry.similarity, existingSimilarity)
             }
+            val resolvedPid = if (isDifferentSource) entry.pid else entry.pid.ifBlank { existingPid }
+            val resolvedAuthorId = if (isDifferentSource) entry.authorId else entry.authorId.ifBlank { existingAuthorId }
+            val resolvedOriginalSourceUrl = if (isDifferentSource) {
+                entry.originalSourceUrl
+            } else {
+                entry.originalSourceUrl.ifBlank { existingOriginalSourceUrl }
+            }
+            val resolvedOriginalPlatform = if (isDifferentSource) {
+                entry.originalPlatform
+            } else {
+                entry.originalPlatform.ifBlank { existingOriginalPlatform }
+            }
 
             val values = ContentValues().apply {
                 put("image_key", entry.imageKey)
@@ -221,6 +296,10 @@ class TraceHistoryDatabase(
                 put("similarity", resolvedSimilarity)
                 put("created_at_ms", if (entry.createdAtMs > 0L) entry.createdAtMs else System.currentTimeMillis())
                 put("starred", if (existingStarred || entry.starred) 1 else 0)
+                put("pid", resolvedPid)
+                put("author_id", resolvedAuthorId)
+                put("original_source_url", resolvedOriginalSourceUrl)
+                put("original_platform", resolvedOriginalPlatform)
             }
 
             db.insertWithOnConflict(TABLE_HISTORY, null, values, SQLiteDatabase.CONFLICT_REPLACE)
@@ -428,6 +507,10 @@ class TraceHistoryDatabase(
                 "similarity",
                 "created_at_ms",
                 "starred",
+                "pid",
+                "author_id",
+                "original_source_url",
+                "original_platform",
             ),
             null,
             null,
@@ -449,6 +532,10 @@ class TraceHistoryDatabase(
                     similarity = cursor.getInt(9),
                     createdAtMs = cursor.getLong(10),
                     starred = cursor.getInt(11) != 0,
+                    pid = cursor.getString(12).orEmpty(),
+                    authorId = cursor.getString(13).orEmpty(),
+                    originalSourceUrl = cursor.getString(14).orEmpty(),
+                    originalPlatform = cursor.getString(15).orEmpty(),
                 )
             }
         }
@@ -457,7 +544,7 @@ class TraceHistoryDatabase(
 
     companion object {
         const val DB_NAME = "acg_tracer_history.db"
-        const val DB_VERSION = 1
+        const val DB_VERSION = 2
         private const val TABLE_HISTORY = "trace_history"
         private const val TABLE_FAVORITE_ARTISTS = "favorite_artists"
     }

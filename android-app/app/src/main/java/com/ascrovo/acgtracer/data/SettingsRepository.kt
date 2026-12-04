@@ -41,6 +41,8 @@ class SettingsRepository(private val context: Context) {
         val TOTAL_TRAFFIC_BYTES = longPreferencesKey("total_traffic_bytes")
         val SKIP_WEB_ON_FILENAME_MATCH = booleanPreferencesKey("skip_web_on_filename_match")
         val ENRICH_FILENAME_METADATA = booleanPreferencesKey("enrich_filename_metadata")
+        val PREFER_NATIVE_APP = booleanPreferencesKey("prefer_native_app")
+        val PREFERRED_PIXIV_PACKAGE = stringPreferencesKey("preferred_pixiv_package")
     }
 
     val searchSitesFlow: Flow<List<SearchSiteConfig>> = context.dataStore.data.map { prefs ->
@@ -79,6 +81,13 @@ class SettingsRepository(private val context: Context) {
         FilenameMatchSettings(
             skipWebSearchOnMatch = prefs[Keys.SKIP_WEB_ON_FILENAME_MATCH] ?: true,
             enrichMetadataOnline = prefs[Keys.ENRICH_FILENAME_METADATA] ?: true,
+        )
+    }
+
+    val appLaunchSettingsFlow: Flow<AppLaunchSettings> = context.dataStore.data.map { prefs ->
+        AppLaunchSettings(
+            preferNativeApp = prefs[Keys.PREFER_NATIVE_APP] ?: true,
+            preferredPixivPackage = prefs[Keys.PREFERRED_PIXIV_PACKAGE].orEmpty(),
         )
     }
 
@@ -121,6 +130,13 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit { prefs ->
             prefs[Keys.SKIP_WEB_ON_FILENAME_MATCH] = skipWebSearchOnMatch
             prefs[Keys.ENRICH_FILENAME_METADATA] = enrichMetadataOnline
+        }
+    }
+
+    suspend fun saveAppLaunchSettings(preferNativeApp: Boolean, preferredPixivPackage: String) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.PREFER_NATIVE_APP] = preferNativeApp
+            prefs[Keys.PREFERRED_PIXIV_PACKAGE] = preferredPixivPackage.trim()
         }
     }
 

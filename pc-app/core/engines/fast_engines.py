@@ -7,6 +7,7 @@ import base64
 import io
 import logging
 import math
+import re
 import time
 from collections import deque
 from dataclasses import asdict, dataclass, field
@@ -283,6 +284,18 @@ async def search_saucenao_with_quota(
         if isinstance(author, list):
             author = ", ".join(str(x) for x in author)
         title = body.get("title") or body.get("material") or body.get("source") or hdr.get("index_name") or ""
+        sn_extra: dict[str, Any] = {}
+        raw_pid = pixiv_id or body.get("danbooru_id") or body.get("gelbooru_id") or body.get("yandere_id") or body.get("konachan_id")
+        if raw_pid:
+            sn_extra["pid"] = str(raw_pid)
+        raw_author_id = (
+            body.get("member_id")
+            or body.get("author_id")
+            or body.get("twitter_user_handle")
+            or body.get("twitter_user_id")
+        )
+        if raw_author_id:
+            sn_extra["author_id"] = str(raw_author_id)
         hits.append(
             EngineHit(
                 engine="SauceNAO",
@@ -294,6 +307,7 @@ async def search_saucenao_with_quota(
                 source_url=source_url,
                 post_url=ext_urls[1] if len(ext_urls) > 1 else source_url,
                 preview_url=str(hdr.get("thumbnail") or ""),
+                extra=sn_extra,
             )
         )
     return hits, quota
@@ -639,11 +653,29 @@ def _parse_ascii2d_html(
         title = links[0].get_text(" ", strip=True)
         source_url = str(links[0].get("href") or "")
         artist = links[1].get_text(" ", strip=True) if len(links) > 1 else ""
+        author_url = str(links[1].get("href") or "") if len(links) > 1 else ""
+        pid = ""
+        m_pid = re.search(r"pixiv\.net/(?:artworks/|member_illust\.php\?.*illust_id=)(\d+)|(?:x|twitter)\.com/[^/]+/status/(\d+)|donmai\.us/posts/(\d+)", source_url, re.IGNORECASE)
+        if m_pid:
+            pid = next((g for g in m_pid.groups() if g), "")
+        author_id = ""
+        m_uid = re.search(r"pixiv\.net/(?:[a-z]{2}/)?users/(\d+)|member\.php\?[^#]*\bid=(\d+)|(?:x|twitter)\.com/([A-Za-z0-9_]{1,30})(?:[/?#]|$)", author_url, re.IGNORECASE)
+        if m_uid:
+            cand_id = next((g for g in m_uid.groups() if g), "")
+            if cand_id and cand_id.lower() not in {"i", "home", "search"}:
+                author_id = cand_id
         img = box.select_one("div.image-box img")
         thumb = ""
         if img and img.get("src"):
             src = str(img["src"])
             thumb = f"https://ascii2d.net{src}" if src.startswith("/") else src
+        a2_extra: dict[str, Any] = {"ascii2d_mode": mode}
+        if pid:
+            a2_extra["pid"] = pid
+        if author_id:
+            a2_extra["author_id"] = author_id
+        if author_url:
+            a2_extra["author_url"] = author_url
         hits.append(
             EngineHit(
                 engine="Ascii2d",
@@ -652,7 +684,7 @@ def _parse_ascii2d_html(
                 source_url=source_url,
                 post_url=page_url,
                 preview_url=thumb,
-                extra={"ascii2d_mode": mode},
+                extra=a2_extra,
             )
         )
         if len(hits) >= limit:

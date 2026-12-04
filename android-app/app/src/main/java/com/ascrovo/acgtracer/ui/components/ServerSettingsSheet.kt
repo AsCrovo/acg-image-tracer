@@ -37,19 +37,23 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.ascrovo.acgtracer.data.AppLaunchSettings
 import com.ascrovo.acgtracer.data.ConnectionMode
 import com.ascrovo.acgtracer.data.FilenameMatchSettings
 import com.ascrovo.acgtracer.data.ServerConnectionSettings
 import com.ascrovo.acgtracer.data.SshAuthType
 import com.ascrovo.acgtracer.network.ProxyVpnStatus
+import com.ascrovo.acgtracer.util.ExternalAppLauncher
 
 @Composable
 fun ServerSettingsSheet(
     serverSettings: ServerConnectionSettings,
     filenameMatchSettings: FilenameMatchSettings,
+    appLaunchSettings: AppLaunchSettings = AppLaunchSettings(),
     relayEnabled: Boolean,
     autoDisableOnVpn: Boolean,
     autoDisableOnBackground: Boolean,
@@ -61,11 +65,14 @@ fun ServerSettingsSheet(
     onDismiss: () -> Unit,
     onSaveServerSettings: (ServerConnectionSettings) -> Unit,
     onSaveFilenameMatchSettings: (skipWeb: Boolean, enrichOnline: Boolean) -> Unit,
+    onSaveAppLaunchSettings: (preferNativeApp: Boolean, preferredPixivPackage: String) -> Unit = { _, _ -> },
     onToggleRelay: (Boolean) -> Unit,
     onSaveSafetyFlags: (autoVpn: Boolean, autoBg: Boolean) -> Unit,
     onResetSessionTraffic: () -> Unit,
     onTestConnection: (ServerConnectionSettings) -> Unit,
 ) {
+    val context = LocalContext.current
+    val detectedPixivApps = remember(context) { ExternalAppLauncher.detectInstalledPixivApps(context) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var draft by remember(serverSettings) { mutableStateOf(serverSettings) }
     var draftPort by remember(serverSettings) { mutableStateOf(serverSettings.sshPort.toString()) }
@@ -224,7 +231,7 @@ fun ServerSettingsSheet(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("自动联网补全画师与作品/角色信息", style = MaterialTheme.typography.bodyMedium)
                             Text(
-                                text = "命中 PID 或 32 位 MD5 时查 Safebooru/Danbooru/Pixiv 公开 JSON，极省流量",
+                                text = "命中 PID 或 32 位 MD5 时查 Safebooru/Danbooru/Pixiv 公开 JSON，并提取 Danbooru 原帖 (Pixiv/X) 与作者 ID",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -235,6 +242,89 @@ fun ServerSettingsSheet(
                                 onSaveFilenameMatchSettings(filenameMatchSettings.skipWebSearchOnMatch, it)
                             },
                         )
+                    }
+                }
+            }
+
+            // Native App Wake-up preferences
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                ),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "🔗 链接直达与 App 唤醒",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("优先唤醒对应的本地 App", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = "点击 Pixiv / X 等出处链接或网页内跳转时，优先唤醒 Pixiv Viewer / X 等客户端（未安装则自动回退浏览器）",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = appLaunchSettings.preferNativeApp,
+                            onCheckedChange = {
+                                onSaveAppLaunchSettings(it, appLaunchSettings.preferredPixivPackage)
+                            },
+                        )
+                    }
+
+                    if (appLaunchSettings.preferNativeApp) {
+                        Text(
+                            text = if (detectedPixivApps.isNotEmpty()) {
+                                "已检测到的 Pixiv 客户端（默认优先 Pixiv Viewer）："
+                            } else {
+                                "未检测到独立 Pixiv 客户端（点击 P 站链接将交由系统默认方式打开）"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (detectedPixivApps.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                FilterChip(
+                                    selected = appLaunchSettings.preferredPixivPackage.isBlank(),
+                                    onClick = { onSaveAppLaunchSettings(true, "") },
+                                    label = {
+                                        Text(
+                                            text = "自动优先 Pixiv Viewer",
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    },
+                                )
+                                detectedPixivApps.forEach { app ->
+                                    FilterChip(
+                                        selected = appLaunchSettings.preferredPixivPackage == app.packageName,
+                                        onClick = { onSaveAppLaunchSettings(true, app.packageName) },
+                                        label = {
+                                            Text(
+                                                text = app.label,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -20,6 +20,7 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import com.ascrovo.acgtracer.data.SearchSiteConfig
 import com.ascrovo.acgtracer.data.UploadStrategy
+import com.ascrovo.acgtracer.util.ExternalAppLauncher
 import com.ascrovo.acgtracer.util.PreparedSearchImage
 import com.ascrovo.acgtracer.util.WebExtractedCandidate
 import com.ascrovo.acgtracer.util.WebResultExtractor
@@ -83,6 +84,9 @@ class ParallelWebViewPool(
 
     @Volatile
     var manualPickNextChooser: Boolean = false
+
+    @Volatile
+    var onTryOpenNativeApp: ((String) -> Boolean)? = null
 
     private val _tabStates = MutableStateFlow<Map<String, SiteTabRuntimeState>>(emptyMap())
     val tabStates: StateFlow<Map<String, SiteTabRuntimeState>> = _tabStates.asStateFlow()
@@ -293,6 +297,30 @@ class ParallelWebViewPool(
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url?.toString() ?: return false
                 if (url.startsWith("http://") || url.startsWith("https://")) {
+                    if (request.isForMainFrame && request.hasGesture() &&
+                        ExternalAppLauncher.shouldPreferNativeAppFromWebView(url)
+                    ) {
+                        val navLink = WebResultExtractor.parseSourceLink(url)
+                        val img = currentImage
+                        if (img != null && navLink != null && navLink.isArtworkPage) {
+                            _extractedResults.tryEmit(
+                                img to WebExtractedCandidate(
+                                    siteId = site.id,
+                                    siteName = site.name,
+                                    sourceUrl = navLink.canonicalUrl,
+                                    platform = navLink.platform,
+                                    pid = navLink.pid,
+                                    artist = navLink.artistHint,
+                                    authorId = navLink.authorIdHint,
+                                    title = "",
+                                    confirmedByNavigation = true,
+                                ),
+                            )
+                        }
+                        if (onTryOpenNativeApp?.invoke(url) == true) {
+                            return true
+                        }
+                    }
                     return false
                 }
                 val slot = slots[site.id]
@@ -408,6 +436,7 @@ class ParallelWebViewPool(
                                     platform = navLink.platform,
                                     pid = navLink.pid,
                                     artist = navLink.artistHint,
+                                    authorId = navLink.authorIdHint,
                                     title = WebResultExtractor.cleanPageTitle(view?.title.orEmpty()),
                                     confirmedByNavigation = true,
                                 ),

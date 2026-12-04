@@ -57,6 +57,10 @@ class TraceHistoryRepository(
         similarity: Int = 0,
         starred: Boolean = false,
         stableSeed: String = "",
+        pid: String = "",
+        authorId: String = "",
+        originalSourceUrl: String = "",
+        originalPlatform: String = "",
     ) = withContext(Dispatchers.IO) {
         val seed = stableSeed.ifBlank {
             "${imageFile?.name.orEmpty()}_${imageFile?.length() ?: 0L}_${sourceUrl}"
@@ -77,6 +81,10 @@ class TraceHistoryRepository(
                     similarity = similarity,
                     createdAtMs = System.currentTimeMillis(),
                     starred = starred,
+                    pid = pid.trim(),
+                    authorId = authorId.trim(),
+                    originalSourceUrl = originalSourceUrl.trim(),
+                    originalPlatform = originalPlatform.trim(),
                 ),
             )
             _historyFlow.value = db.listHistory()

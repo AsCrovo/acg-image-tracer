@@ -6,8 +6,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -18,6 +20,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -53,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import com.ascrovo.acgtracer.data.FavoriteArtistEntry
 import com.ascrovo.acgtracer.data.TraceHistoryEntry
 import com.ascrovo.acgtracer.data.TraceHistoryLogic
+import com.ascrovo.acgtracer.network.OriginalImageDownloader
 import com.ascrovo.acgtracer.util.WebResultExtractor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -84,6 +88,10 @@ fun HistoryFavoritesSheet(
     var searchQuery by remember { mutableStateOf("") }
     var starredOnly by remember { mutableStateOf(false) }
     var showAddArtistDialog by remember { mutableStateOf(false) }
+    var showClearConfirmDialog by remember { mutableStateOf(false) }
+
+    val unstarredCount = remember(historyEntries) { historyEntries.count { !it.starred } }
+    val starredCount = historyEntries.size - unstarredCount
 
     val favoriteArtistKeys = remember(favoriteArtists) {
         favoriteArtists.map { it.artistKey }.toHashSet()
@@ -181,10 +189,15 @@ fun HistoryFavoritesSheet(
                         label = { Text("仅看星标") },
                     )
                     TextButton(
-                        onClick = onClearUnstarredHistory,
-                        enabled = historyEntries.any { !it.starred },
+                        onClick = { showClearConfirmDialog = true },
+                        enabled = unstarredCount > 0,
                     ) {
-                        Text("清理未星标")
+                        Text(
+                            text = "清理未星标",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
 
@@ -218,13 +231,17 @@ fun HistoryFavoritesSheet(
                                 onOpenUrl = onOpenUrl,
                                 onCopyText = onCopyText,
                                 onSaveArtist = {
+                                    val parsedOpen = WebResultExtractor.parseSourceLink(entry.preferredOpenUrl)
+                                    val effectiveAuthorId = entry.authorId.ifBlank { parsedOpen?.authorIdHint.orEmpty() }
+                                    val effectivePlatform = entry.originalPlatform.ifBlank { entry.platform }
                                     onSaveFavoriteArtist(
                                         entry.artist,
-                                        entry.platform,
+                                        effectivePlatform,
                                         TraceHistoryLogic.guessArtistProfileUrl(
                                             entry.artist,
-                                            entry.platform,
-                                            entry.sourceUrl,
+                                            effectivePlatform,
+                                            entry.preferredOpenUrl,
+                                            effectiveAuthorId,
                                         ),
                                     )
                                 },
@@ -283,6 +300,53 @@ fun HistoryFavoritesSheet(
             onConfirm = { name, platform, url ->
                 onSaveFavoriteArtist(name, platform, url)
                 showAddArtistDialog = false
+            },
+        )
+    }
+
+    if (showClearConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirmDialog = false },
+            title = {
+                Text(
+                    text = "确认清理未星标记录？",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            text = {
+                Text(
+                    text = "将永久删除 $unstarredCount 条未星标历史记录（已星标的 $starredCount 条记录与画师收藏会完整保留），清理后无法恢复。",
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearConfirmDialog = false
+                        onClearUnstarredHistory()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                ) {
+                    Text(
+                        text = "确认清理",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirmDialog = false }) {
+                    Text(
+                        text = "取消",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             },
         )
     }
@@ -371,7 +435,14 @@ private fun HistoryItemCard(
                         )
                     }
                     val subtitle = buildString {
-                        if (entry.platform.isNotBlank()) append(entry.platform)
+                        val platformLabel = if (entry.originalPlatform.isNotBlank() &&
+                            !entry.originalPlatform.equals(entry.platform, ignoreCase = true)
+                        ) {
+                            "${entry.platform}→${entry.originalPlatform}"
+                        } else {
+                            entry.platform
+                        }
+                        if (platformLabel.isNotBlank()) append(platformLabel)
                         if (entry.similarity > 0) {
                             if (isNotEmpty()) append(" · ")
                             append("${entry.similarity}%")
@@ -412,24 +483,66 @@ private fun HistoryItemCard(
                 }
             }
 
-            if (entry.sourceUrl.isNotBlank() || entry.artist.isNotBlank()) {
+            val parsedOpen = WebResultExtractor.parseSourceLink(entry.preferredOpenUrl)
+            val effectivePid = entry.pid.ifBlank { parsedOpen?.pid.orEmpty() }
+            val effectiveAuthorId = entry.authorId.ifBlank { parsedOpen?.authorIdHint.orEmpty() }
+
+            if (effectivePid.isNotBlank() || effectiveAuthorId.isNotBlank() || entry.artist.isNotBlank()) {
+                CopyableIdChipsRow(
+                    pid = effectivePid,
+                    authorId = effectiveAuthorId,
+                    username = entry.artist,
+                    onCopy = onCopyText,
+                    compact = true,
+                )
+            }
+
+            val openUrlTarget = entry.preferredOpenUrl
+            val booruUrlTarget = entry.booruPostUrl
+            val hdUrlTarget = listOf(openUrlTarget, entry.sourceUrl)
+                .firstOrNull { it.isNotBlank() && OriginalImageDownloader.parseHdTargetUrl(it) != null }
+                .orEmpty()
+
+            if (openUrlTarget.isNotBlank() || entry.artist.isNotBlank()) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    if (entry.sourceUrl.isNotBlank()) {
+                    if (openUrlTarget.isNotBlank()) {
+                        val openLabel = when {
+                            entry.originalPlatform.isNotBlank() -> "打开${entry.originalPlatform}"
+                            openUrlTarget.contains("pixiv.net", ignoreCase = true) -> "打开Pixiv"
+                            openUrlTarget.contains("x.com/", ignoreCase = true) ||
+                                openUrlTarget.contains("twitter.com/", ignoreCase = true) -> "打开X"
+                            else -> "打开出处"
+                        }
                         OutlinedButton(
-                            onClick = { onOpenUrl(entry.sourceUrl) },
-                            modifier = Modifier.weight(1f),
+                            onClick = { onOpenUrl(openUrlTarget) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minWidth = 1.dp, minHeight = 34.dp),
                         ) {
-                            Text("打开出处", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                            Text(openLabel, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                         }
                     }
-                    if (onDownloadOriginal != null && entry.sourceUrl.isNotBlank()) {
+                    if (booruUrlTarget.isNotBlank()) {
                         OutlinedButton(
-                            onClick = { onDownloadOriginal(entry.sourceUrl, entry.artist) },
-                            modifier = Modifier.weight(1f),
+                            onClick = { onOpenUrl(booruUrlTarget) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.defaultMinSize(minWidth = 1.dp, minHeight = 34.dp),
+                        ) {
+                            Text("图站", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    if (onDownloadOriginal != null && hdUrlTarget.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = { onDownloadOriginal(hdUrlTarget, entry.artist) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minWidth = 1.dp, minHeight = 34.dp),
                         ) {
                             Text("存原图", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                         }
@@ -438,15 +551,18 @@ private fun HistoryItemCard(
                         OutlinedButton(
                             onClick = {
                                 if (isArtistFavorited) {
-                                    onCopyText("画师名称", entry.artist)
+                                    onCopyText("用户名", entry.artist)
                                 } else {
                                     onSaveArtist()
                                 }
                             },
-                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minWidth = 1.dp, minHeight = 34.dp),
                         ) {
                             Text(
-                                text = if (isArtistFavorited) "已藏(复制)" else "收藏画师",
+                                text = if (isArtistFavorited) "已藏画师" else "收藏画师",
                                 maxLines = 1,
                                 softWrap = false,
                                 overflow = TextOverflow.Ellipsis,

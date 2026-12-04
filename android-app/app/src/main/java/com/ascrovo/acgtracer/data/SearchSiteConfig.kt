@@ -79,6 +79,12 @@ data class FilenameMatchSettings(
     val enrichMetadataOnline: Boolean = true,
 )
 
+@Serializable
+data class AppLaunchSettings(
+    val preferNativeApp: Boolean = true,
+    val preferredPixivPackage: String = "",
+)
+
 object DefaultSearchSites {
     fun builtInSites(): List<SearchSiteConfig> = listOf(
         SearchSiteConfig(

@@ -48,6 +48,7 @@ import com.ascrovo.acgtracer.network.Stage1Result
 import com.ascrovo.acgtracer.network.Stage2Result
 import com.ascrovo.acgtracer.network.TunnelState
 import com.ascrovo.acgtracer.network.TunnelStatus
+import com.ascrovo.acgtracer.util.ExternalAppLauncher
 import kotlin.math.roundToInt
 
 @Composable
@@ -66,8 +67,12 @@ fun AiAssistBottomSheet(
     onRunStage2: (forceRefresh: Boolean) -> Unit,
     onSearchKeywordInWebView: (query: String) -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenUrl: ((String) -> Unit)? = null,
 ) {
     val context = LocalContext.current
+    val launchUrl: (String) -> Unit = { url ->
+        if (onOpenUrl != null) onOpenUrl(url) else openExternalUrl(context, url)
+    }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     ModalBottomSheet(
@@ -187,7 +192,7 @@ fun AiAssistBottomSheet(
                             result = stage1Result,
                             onCopy = { txt -> copyText(context, txt) },
                             onSearchKeyword = onSearchKeywordInWebView,
-                            onOpenUrl = { url -> openExternalUrl(context, url) },
+                            onOpenUrl = launchUrl,
                         )
                     }
                 }
@@ -275,7 +280,7 @@ fun AiAssistBottomSheet(
                                 Surface(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable { openExternalUrl(context, link.url) },
+                                        .clickable { launchUrl(link.url) },
                                     shape = RoundedCornerShape(8.dp),
                                     color = MaterialTheme.colorScheme.secondaryContainer,
                                 ) {
@@ -525,15 +530,18 @@ private fun copyText(context: Context, text: String) {
     Toast.makeText(context, "已复制: $text", Toast.LENGTH_SHORT).show()
 }
 
-fun openExternalUrl(context: Context, url: String) {
-    if (url.isBlank()) return
-    runCatching {
-        context.startActivity(
-            Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            },
-        )
-    }
+fun openExternalUrl(
+    context: Context,
+    url: String,
+    preferNativeApp: Boolean = true,
+    preferredPixivPackage: String = "",
+) {
+    ExternalAppLauncher.openUrl(
+        context = context,
+        rawUrl = url,
+        preferNativeApp = preferNativeApp,
+        preferredPixivPackage = preferredPixivPackage,
+    )
 }
 
 fun formatTrafficSize(bytes: Long): String {

@@ -346,7 +346,14 @@ object WebViewUploadScripts {
                 function extractCandidates() {
                   var curUrl = location.href || '';
                   if (ARTWORK_URL_RE.test(curUrl)) {
-                    return [{ url: curUrl, artist: '', title: cleanText(document.title), similarity: 100, bestMatch: true }];
+                    var navArtist = '';
+                    var navAuthorUrl = '';
+                    var authorLink = document.querySelector("a[href*='/users/'], a[href*='member.php?id=']");
+                    if (authorLink) {
+                      navAuthorUrl = absUrl(authorLink.getAttribute('href') || '');
+                      navArtist = cleanText(authorLink.textContent);
+                    }
+                    return [{ url: curUrl, artist: navArtist, authorId: '', authorUrl: navAuthorUrl, title: cleanText(document.title), similarity: 100, bestMatch: true }];
                   }
 
                   var results = [];
@@ -364,9 +371,15 @@ object WebViewUploadScripts {
                       var col = row.querySelector('.resultcontentcolumn') || row;
                       var colText = (col.innerText || col.textContent || '');
                       var artist = '';
+                      var authorId = '';
+                      var authorUrl = '';
                       var artMatch = colText.match(/(?:Creator|Member|Author|Artist)\s*:\s*([^\n\r]+)/i);
                       if (artMatch && artMatch[1]) {
                         artist = cleanText(artMatch[1]);
+                      }
+                      var idMatch = colText.match(/(?:Member\s*ID|Creator\s*ID|Author\s*ID)\s*:\s*(\d+)/i);
+                      if (idMatch && idMatch[1]) {
+                        authorId = cleanText(idMatch[1]);
                       }
                       var anchors = row.querySelectorAll('.resultcontentcolumn a[href], .resulttable a[href]');
                       var bestUrl = '';
@@ -374,9 +387,20 @@ object WebViewUploadScripts {
                       for (var j = 0; j < anchors.length; j++) {
                         var href = absUrl(anchors[j].getAttribute('href') || '');
                         if (!href || /saucenao\.com/i.test(href)) continue;
-                        if (!artist && /pixiv\.net\/(?:[a-z]{2}\/)?users\/|member\.php\?id=|x\.com\/|twitter\.com\//i.test(href)) {
+                        if (/pixiv\.net\/(?:[a-z]{2}\/)?users\/(\d+)|member\.php\?[^#]*\bid=(\d+)/i.test(href)) {
+                          if (!authorUrl) authorUrl = href;
+                          var pm = href.match(/(?:users\/|id=)(\d+)/i);
+                          if (pm && pm[1] && !authorId) authorId = pm[1];
                           var aTxt = cleanText(anchors[j].textContent);
-                          if (aTxt && aTxt.length <= 60) artist = aTxt;
+                          if (!artist && aTxt && aTxt.length <= 60) artist = aTxt;
+                        } else if (/(?:x|twitter)\.com\/([A-Za-z0-9_]{1,30})/i.test(href)) {
+                          if (!authorUrl) authorUrl = href;
+                          var xm = href.match(/(?:x|twitter)\.com\/([A-Za-z0-9_]{1,30})/i);
+                          if (xm && xm[1] && !/^(?:i|home|search)$/i.test(xm[1]) && !authorId) {
+                            authorId = xm[1];
+                          }
+                          var xTxt = cleanText(anchors[j].textContent);
+                          if (!artist && xTxt && xTxt.length <= 60) artist = xTxt;
                         }
                         if (!bestUrl && isArtworkLink(href)) {
                           bestUrl = href;
@@ -387,6 +411,8 @@ object WebViewUploadScripts {
                       results.push({
                         url: bestUrl || fallbackUrl,
                         artist: artist,
+                        authorId: authorId,
+                        authorUrl: authorUrl,
                         title: title,
                         similarity: sim,
                         bestMatch: i === 0
@@ -400,6 +426,8 @@ object WebViewUploadScripts {
                       var primaryUrl = '';
                       var title = '';
                       var artist = '';
+                      var authorUrl = '';
+                      var authorId = '';
                       for (var j = 0; j < links.length; j++) {
                         var href = absUrl(links[j].getAttribute('href') || '');
                         var txt = cleanText(links[j].textContent);
@@ -407,12 +435,19 @@ object WebViewUploadScripts {
                         if (!primaryUrl && isArtworkLink(href)) {
                           primaryUrl = href;
                           if (txt) title = txt;
+                        } else if (!authorUrl && /pixiv\.net\/(?:[a-z]{2}\/)?users\/(\d+)|(?:x|twitter)\.com\/([A-Za-z0-9_]{1,30})/i.test(href)) {
+                          authorUrl = href;
+                          var apm = href.match(/pixiv\.net\/(?:[a-z]{2}\/)?users\/(\d+)/i);
+                          if (apm && apm[1]) authorId = apm[1];
+                          var axm = href.match(/(?:x|twitter)\.com\/([A-Za-z0-9_]{1,30})/i);
+                          if (!authorId && axm && axm[1] && !/^(?:i|home|search)$/i.test(axm[1])) authorId = axm[1];
+                          if (!artist && txt && !/^(pixiv|twitter|x|detail|show)$/i.test(txt)) artist = txt;
                         } else if (!artist && txt && !/^(pixiv|twitter|x|detail|show)$/i.test(txt)) {
                           artist = txt;
                         }
                       }
                       if (primaryUrl) {
-                        results.push({ url: primaryUrl, artist: artist, title: title, similarity: null, bestMatch: false });
+                        results.push({ url: primaryUrl, artist: artist, authorId: authorId, authorUrl: authorUrl, title: title, similarity: null, bestMatch: false });
                       }
                     }
                   } else if (siteId === 'iqdb' || siteId === 'iqdb_3d') {

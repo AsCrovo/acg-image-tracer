@@ -8,6 +8,7 @@ data class FilenameClue(
     val pid: String = "",
     val pageIndex: Int? = null,
     val artist: String = "",
+    val authorId: String = "",
     val title: String = "",
     val work: String = "",
     val character: String = "",
@@ -15,12 +16,17 @@ data class FilenameClue(
     val md5: String = "",
     val sourceUrl: String = "",
     val postUrl: String = "",
+    val originalSourceUrl: String = "",
+    val originalPlatform: String = "",
     val note: String = "",
     val highConfidence: Boolean = false,
     val enriched: Boolean = false,
 ) {
     val primaryUrl: String
-        get() = sourceUrl.ifBlank { postUrl }
+        get() = originalSourceUrl.ifBlank { sourceUrl.ifBlank { postUrl } }
+
+    val booruPostUrl: String
+        get() = postUrl.takeIf { it.isNotBlank() && it != primaryUrl }.orEmpty()
 }
 
 /**
@@ -252,6 +258,7 @@ object FilenameSourceParser {
                 platform = "X/Twitter",
                 pid = tweetId,
                 artist = "@$handle",
+                authorId = handle,
                 title = "X/@$handle ($tweetId)",
                 sourceUrl = url,
                 postUrl = url,

@@ -33,7 +33,7 @@ from core.engines.picimagesearch_adapter import (
     _normalize_copyseeker_items,
     _normalize_ehentai_items,
 )
-from core.filename_parser import parse_filename_clue
+from core.filename_parser import extract_danbooru_origin, parse_filename_clue
 from core.hd_fetcher import HdImageCandidate, download_hd_image, parse_hd_target
 from core.metadata_writer import ImageProvenanceMetadata, write_image_metadata
 from core.orca_bridge import OrcaBridge
@@ -1203,6 +1203,7 @@ def test_rerun_unresolved_only_preserves_matched_and_resets_ambiguous(tmp_path):
         enabled_fast_engines=["iqdb"],
         enable_browser_fallback=False,
         enable_thumbnail_dhash_verify=False,
+        enrich_filename_metadata=False,
     )
     store = PcTracerStore(cfg.db_path)
     run_id = "run_test_rerun"
@@ -1277,3 +1278,118 @@ def test_rerun_unresolved_only_preserves_matched_and_resets_ambiguous(tmp_path):
         assert by_path[p_ambig_res].scored["best_source_url"] == "https://danbooru.donmai.us/posts/777777"
     finally:
         store.close()
+
+
+def test_danbooru_origin_and_pc_copy_buttons(tmp_path):
+    # 1. Danbooru post pointing to X/Twitter status + Pixiv CDN
+    x_origin = extract_danbooru_origin(
+        {
+            "id": 7654321,
+            "pixiv_id": None,
+            "tag_string_artist": "ask_(askzy)",
+            "tag_string_character": "surtr",
+            "tag_string_copyright": "arknights",
+            "source": "https://twitter.com/askzy/status/1890123456789012345/photo/1",
+        }
+    )
+    assert x_origin["original_source_url"] == "https://x.com/askzy/status/1890123456789012345"
+    assert x_origin["original_platform"] == "X/Twitter"
+    assert x_origin["pid"] == "1890123456789012345"
+    assert x_origin["author_id"] == "askzy"
+    assert x_origin["post_url"] == "https://danbooru.donmai.us/posts/7654321"
+
+    pixiv_origin = extract_danbooru_origin(
+        {
+            "id": 888999,
+            "pixiv_id": 151703767,
+            "tag_string_artist": "mika_pikazo",
+            "source": "https://i.pximg.net/img-original/img/151703767_p0.png",
+        }
+    )
+    assert pixiv_origin["original_source_url"] == "https://www.pixiv.net/artworks/151703767"
+    assert pixiv_origin["original_platform"] == "Pixiv"
+    assert pixiv_origin["pid"] == "151703767"
+
+    # 2. Ascii2d HTML extracts pid & Pixiv author_id
+    html = """
+    <html><body>
+      <div class="item-box"><div class="detail-box"><h6>
+        <a href="https://www.pixiv.net/artworks/151703767">Neon</a>
+        <a href="https://www.pixiv.net/users/1039353">MikaPikazo</a>
+      </h6></div></div>
+    </body></html>
+    """
+    a2_hits = _parse_ascii2d_html(html, "https://ascii2d.net/search/color/xyz")
+    assert len(a2_hits) == 1
+    assert a2_hits[0].extra["pid"] == "151703767"
+    assert a2_hits[0].extra["author_id"] == "1039353"
+
+    # 3. Scorer surfaces pid, author_id, original_source_url, and booru_post_url
+    scored = score_image(
+        [
+            EngineHit(
+                engine="SauceNAO",
+                similarity=95.0,
+                artist="MikaPikazo",
+                source_url="https://www.pixiv.net/artworks/151703767",
+                post_url="https://danbooru.donmai.us/posts/888999",
+                extra={
+                    "pid": "151703767",
+                    "author_id": "1039353",
+                    "original_source_url": "https://www.pixiv.net/artworks/151703767",
+                    "original_platform": "Pixiv",
+                    "danbooru_post_url": "https://danbooru.donmai.us/posts/888999",
+                },
+            )
+        ]
+    )
+    assert scored.best_pid == "151703767"
+    assert scored.best_author_id == "1039353"
+    assert scored.best_original_source_url == "https://www.pixiv.net/artworks/151703767"
+    assert scored.best_booru_url == "https://danbooru.donmai.us/posts/888999"
+
+    # 4. GUI quick copy buttons update dynamically when selecting an item
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from ui.main_window import AcgTracerPcWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = AcgTracerPcWindow(config=PcTracerConfig(db_path=str(tmp_path / "copy_gui.db")), auto_refresh_orca=False)
+    sample_item = StoredBatchItem(
+        run_id="run_copy",
+        file_path=str(tmp_path / "sample_copy.png"),
+        file_name="sample_copy.png",
+        file_size=100,
+        width=64,
+        height=64,
+        sha256="sha_copy",
+        dhash_hex="1",
+        duplicate_of=None,
+        ai_local_note="",
+        filename_clue={},
+        status="done",
+        engine_hits=[],
+        scored=scored.to_dict(),
+    )
+    win._on_batch_progress(
+        BatchProgress(
+            stage="完成",
+            completed=1,
+            total=1,
+            matched=1,
+            ambiguous=0,
+            ai_local=0,
+            unmatched=0,
+            updated_items=[sample_item],
+        )
+    )
+    win.table.selectRow(0)
+    app.processEvents()
+    assert win.btn_copy_pid.isEnabled() and "151703767" in win.btn_copy_pid.text()
+    assert win.btn_copy_author_id.isEnabled() and "1039353" in win.btn_copy_author_id.text()
+    assert win.btn_copy_username.isEnabled() and "MikaPikazo" in win.btn_copy_username.text()
+    assert win.btn_open_origin.isEnabled()
+    win._copy_detail_field("PID", "151703767")
+    assert QApplication.clipboard().text() == "151703767"
+    win.close()
+    app.processEvents()

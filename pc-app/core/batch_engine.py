@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import math
+import re
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -26,7 +27,7 @@ from .engines.fast_engines import (
     search_tracemoe,
 )
 from .engines.picimagesearch_adapter import search_baidu, search_copyseeker, search_ehentai
-from .filename_parser import FilenameClue, enrich_filename_clue
+from .filename_parser import FilenameClue, enrich_danbooru_post_url, enrich_filename_clue
 from .scanner import ScanSummary, ScannedImage, scan_folders
 from .scorer import ScoredImageResult, filename_clue_to_hit, score_image
 from .store import PcTracerStore, StoredBatchItem
@@ -75,6 +76,71 @@ class BatchSearchRunner:
         self._manual_suspended_engines: set[str] = set()
         self._engine_notices: dict[str, str] = {}
         self._saucenao_pool: SauceNaoKeyPool | None = None
+        self._danbooru_cache: dict[str, dict[str, str] | None] = {}
+        self._danbooru_lock = asyncio.Lock()
+
+    async def _enrich_danbooru_hits(self, hits: list[EngineHit]) -> list[EngineHit]:
+        """Resolve Danbooru/Safebooru hit URLs into underlying X/Pixiv source links & author IDs."""
+        if not self.config.enrich_filename_metadata or not hits:
+            return hits
+        danbooru_re = re.compile(r"https?://(?:danbooru|safebooru)\.donmai\.us/posts/\d+", re.IGNORECASE)
+        targets: list[str] = []
+        for h in hits:
+            cand = h.source_url or h.post_url
+            m = danbooru_re.search(cand or "")
+            if m and not (h.extra or {}).get("original_source_url"):
+                u = m.group(0)
+                if u not in targets:
+                    targets.append(u)
+                    if len(targets) >= 3:
+                        break
+        if not targets:
+            return hits
+
+        resolved: dict[str, dict[str, str] | None] = {}
+        for url in targets:
+            async with self._danbooru_lock:
+                cached_hit = url in self._danbooru_cache
+                cached_val = self._danbooru_cache.get(url)
+            if cached_hit:
+                resolved[url] = cached_val
+            else:
+                info = await enrich_danbooru_post_url(url, proxy_url=self.config.proxy_url)
+                async with self._danbooru_lock:
+                    self._danbooru_cache[url] = info
+                resolved[url] = info
+
+        enriched_hits: list[EngineHit] = []
+        for h in hits:
+            cand = h.source_url or h.post_url
+            m = danbooru_re.search(cand or "")
+            info = resolved.get(m.group(0)) if m else None
+            if info:
+                new_extra = dict(h.extra or {})
+                danbooru_url = info.get("post_url") or m.group(0)
+                orig_url = info.get("original_source_url") or ""
+                if orig_url:
+                    new_extra["original_source_url"] = orig_url
+                    new_extra["original_platform"] = info.get("original_platform") or ""
+                    new_extra["danbooru_post_url"] = danbooru_url
+                if info.get("pid"):
+                    new_extra["pid"] = info["pid"]
+                if info.get("author_id"):
+                    new_extra["author_id"] = info["author_id"]
+                enriched_hits.append(
+                    replace(
+                        h,
+                        artist=h.artist or info.get("artist") or "",
+                        work=h.work or info.get("work") or "",
+                        character=h.character or info.get("character") or "",
+                        source_url=orig_url or h.source_url,
+                        post_url=danbooru_url,
+                        extra=new_extra,
+                    )
+                )
+            else:
+                enriched_hits.append(h)
+        return enriched_hits
 
     def set_engine_suspended(self, engine_name: str, suspended: bool) -> None:
         key = engine_name.strip().lower()
@@ -260,7 +326,7 @@ class BatchSearchRunner:
             # Stage 0.5: Filename fast-path (e.g. 151703767_p0.png, drawn_by_...)
             if clue.matched:
                 if self.config.enrich_filename_metadata and (
-                    clue.md5 or (clue.platform == "Pixiv" and not clue.artist)
+                    clue.md5 or clue.platform in ("Pixiv", "Danbooru", "Safebooru")
                 ):
                     clue = await enrich_filename_clue(clue, self.config.proxy_url)
 
@@ -293,6 +359,7 @@ class BatchSearchRunner:
                     proxy_url=self.config.proxy_url,
                     max_hamming=self.config.thumbnail_max_hamming,
                 )
+            hits = await self._enrich_danbooru_hits(hits)
             scored = score_image(hits, item.ai_local_note, clue)
             hits_dicts = [h.to_dict() for h in hits]
             scored_dict = scored.to_dict()
@@ -391,6 +458,7 @@ class BatchSearchRunner:
                                         max_hamming=self.config.thumbnail_max_hamming,
                                     )
                                 clue = FilenameClue.from_dict(it.filename_clue)
+                                combined = await self._enrich_danbooru_hits(combined)
                                 scored = score_image(combined, it.ai_local_note, clue)
                                 hits_dicts = [h.to_dict() for h in combined]
                                 scored_dict = scored.to_dict()

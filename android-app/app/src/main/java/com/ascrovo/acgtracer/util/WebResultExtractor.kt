@@ -14,16 +14,29 @@ data class WebExtractedCandidate(
     val platform: String = "",
     val pid: String = "",
     val artist: String = "",
+    val authorId: String = "",
     val title: String = "",
     val similarity: Int = 0,
     val confirmedByNavigation: Boolean = false,
-)
+    val originalSourceUrl: String = "",
+    val originalPlatform: String = "",
+) {
+    val preferredOpenUrl: String
+        get() = originalSourceUrl.ifBlank { sourceUrl }
+
+    val preferredPlatform: String
+        get() = originalPlatform.ifBlank { platform.ifBlank { siteName } }
+
+    val booruPostUrl: String
+        get() = sourceUrl.takeIf { originalSourceUrl.isNotBlank() && it != originalSourceUrl }.orEmpty()
+}
 
 data class ParsedSourceLink(
     val canonicalUrl: String,
     val platform: String,
     val pid: String = "",
     val artistHint: String = "",
+    val authorIdHint: String = "",
     val isArtworkPage: Boolean = false,
 )
 
@@ -31,6 +44,8 @@ data class ParsedSourceLink(
 private data class ExtractedCandidateDto(
     val url: String = "",
     val artist: String = "",
+    val authorId: String = "",
+    val authorUrl: String = "",
     val title: String = "",
     val similarity: Double? = null,
     val bestMatch: Boolean = false,
@@ -59,6 +74,19 @@ object WebResultExtractor {
         """https?://(?:www\.)?pixiv\.net/member_illust\.php\?[^#]*\billust_id=(\d+)""",
         RegexOption.IGNORE_CASE,
     )
+    private val PIXIV_USER_RE = Regex(
+        """https?://(?:www\.)?pixiv\.net/(?:[a-z]{2}/)?users/(\d+)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val PIXIV_MEMBER_RE = Regex(
+        """https?://(?:www\.)?pixiv\.net/member\.php\?[^#]*\bid=(\d+)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val X_AUTHOR_URL_RE = Regex(
+        """https?://(?:www\.|mobile\.)?(?:twitter|x)\.com/([A-Za-z0-9_]{1,30})(?:[/?#]|$)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val RESERVED_X_HANDLES = setOf("i", "home", "search", "explore", "intent", "hashtag", "settings")
     private val PIXIV_CDN_RE = Regex(
         """https?://i\.pximg\.net/.*/(\d{5,})_p\d+""",
         RegexOption.IGNORE_CASE,
@@ -252,12 +280,15 @@ object WebResultExtractor {
         TWITTER_STATUS_RE.find(unwrapped)?.let { m ->
             val handle = m.groupValues[1]
             val statusId = m.groupValues[2]
-            val artistHint = if (handle.equals("i", ignoreCase = true)) "" else "@$handle"
+            val isGeneric = handle.equals("i", ignoreCase = true)
+            val artistHint = if (isGeneric) "" else "@$handle"
+            val authorIdHint = if (isGeneric) "" else handle
             return ParsedSourceLink(
                 canonicalUrl = "https://x.com/$handle/status/$statusId",
                 platform = "X/Twitter",
                 pid = statusId,
                 artistHint = artistHint,
+                authorIdHint = authorIdHint,
                 isArtworkPage = true,
             )
         }
@@ -384,6 +415,22 @@ object WebResultExtractor {
         return title
     }
 
+    fun extractAuthorIdFromUrl(rawUrl: String): String {
+        val unwrapped = unwrapRedirectUrl(rawUrl)
+        if (unwrapped.isBlank()) return ""
+        PIXIV_USER_RE.find(unwrapped)?.let { return it.groupValues[1] }
+        PIXIV_MEMBER_RE.find(unwrapped)?.let { return it.groupValues[1] }
+        TWITTER_STATUS_RE.find(unwrapped)?.let { m ->
+            val handle = m.groupValues[1]
+            if (!handle.equals("i", ignoreCase = true)) return handle
+        }
+        X_AUTHOR_URL_RE.find(unwrapped)?.let { m ->
+            val handle = m.groupValues[1]
+            if (handle.lowercase() !in RESERVED_X_HANDLES) return handle
+        }
+        return ""
+    }
+
     fun parseExtractedPayload(
         siteId: String,
         siteName: String,
@@ -398,13 +445,19 @@ object WebResultExtractor {
 
         val navLink = parseSourceLink(payload.pageUrl)
         if (navLink != null && navLink.isArtworkPage) {
+            val firstDto = payload.candidates.firstOrNull()
+            val navArtist = firstDto?.artist?.trim().orEmpty().ifBlank { navLink.artistHint }
+            val navAuthorId = firstDto?.authorId?.trim().orEmpty()
+                .ifBlank { extractAuthorIdFromUrl(firstDto?.authorUrl.orEmpty()) }
+                .ifBlank { navLink.authorIdHint }
             return WebExtractedCandidate(
                 siteId = siteId,
                 siteName = siteName,
                 sourceUrl = navLink.canonicalUrl,
                 platform = navLink.platform,
                 pid = navLink.pid,
-                artist = navLink.artistHint,
+                artist = navArtist,
+                authorId = navAuthorId,
                 title = cleanPageTitle(payload.pageTitle),
                 similarity = 0,
                 confirmedByNavigation = true,
@@ -416,6 +469,9 @@ object WebResultExtractor {
             val parsed = if (dto.url.isNotBlank()) parseSourceLink(dto.url) else null
             val sim = (dto.similarity ?: 0.0).roundToInt().coerceIn(0, 100)
             val cleanArtist = dto.artist.trim().ifBlank { parsed?.artistHint.orEmpty() }
+            val cleanAuthorId = dto.authorId.trim()
+                .ifBlank { extractAuthorIdFromUrl(dto.authorUrl) }
+                .ifBlank { parsed?.authorIdHint.orEmpty() }
             val cleanTitle = dto.title.trim()
 
             val passes = when (siteId) {
@@ -437,6 +493,7 @@ object WebResultExtractor {
                 platform = parsed?.platform.orEmpty().ifBlank { siteName },
                 pid = parsed?.pid.orEmpty(),
                 artist = cleanArtist,
+                authorId = cleanAuthorId,
                 title = cleanTitle,
                 similarity = sim,
                 confirmedByNavigation = false,
@@ -459,6 +516,7 @@ object WebResultExtractor {
             else -> 110 + if (candidate.platform in HIGH_TRUST_PLATFORMS) 25 else 0
         }
         if (candidate.pid.isNotBlank()) score += 15
+        if (candidate.authorId.isNotBlank()) score += 8
         if (candidate.artist.isNotBlank()) score += 15
         if (candidate.title.isNotBlank()) score += 10
         return score
@@ -476,24 +534,29 @@ object WebResultExtractor {
         if (!incoming.confirmedByNavigation && existing.confirmedByNavigation) return false
         if (existing.sourceUrl.isNotBlank() && existing.sourceUrl == incoming.sourceUrl) {
             val addsArtist = existing.artist.isBlank() && incoming.artist.isNotBlank()
+            val addsAuthorId = existing.authorId.isBlank() && incoming.authorId.isNotBlank()
             val addsTitle = existing.title.isBlank() && incoming.title.isNotBlank()
+            val addsOriginal = existing.originalSourceUrl.isBlank() && incoming.originalSourceUrl.isNotBlank()
             val raisesSim = incoming.similarity > existing.similarity
-            if (addsArtist || addsTitle || raisesSim) return true
+            if (addsArtist || addsAuthorId || addsTitle || addsOriginal || raisesSim) return true
         }
         return candidateQualityScore(incoming) > candidateQualityScore(existing)
     }
 
     fun toFilenameClueForEnrichment(candidate: WebExtractedCandidate): FilenameClue? {
-        if (candidate.artist.isNotBlank() || candidate.pid.isBlank()) return null
-        val enrichPlatform = when (candidate.platform) {
-            "Pixiv" -> "Pixiv"
-            "Danbooru", "Safebooru" -> "Danbooru"
-            else -> return null
-        }
+        if (candidate.pid.isBlank()) return null
+        val isBooruNeedingOrigin = candidate.platform in setOf("Danbooru", "Safebooru") &&
+            candidate.originalSourceUrl.isBlank()
+        val isPixivNeedingMeta = candidate.platform == "Pixiv" &&
+            (candidate.artist.isBlank() || candidate.authorId.isBlank())
+        if (!isBooruNeedingOrigin && !isPixivNeedingMeta) return null
+
         return FilenameClue(
             matched = true,
-            platform = enrichPlatform,
+            platform = candidate.platform,
             pid = candidate.pid,
+            artist = candidate.artist,
+            authorId = candidate.authorId,
             sourceUrl = candidate.sourceUrl,
             postUrl = candidate.sourceUrl,
             title = candidate.title,

@@ -27,6 +27,16 @@ _DRAWN_BY_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Source URL patterns for Danbooru origin canonicalization
+_X_WEB_STATUS_RE = re.compile(r"https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/i/web/status/(\d+)", re.IGNORECASE)
+_X_STATUS_RE = re.compile(r"https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/([A-Za-z0-9_]{1,30})/status/(\d+)", re.IGNORECASE)
+_X_PROFILE_RE = re.compile(r"https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/([A-Za-z0-9_]{1,30})(?:[/?#]|$)", re.IGNORECASE)
+_PIXIV_ARTWORK_URL_RE = re.compile(r"https?://(?:www\.)?pixiv\.net/(?:[a-z]{2}/)?artworks/(\d+)", re.IGNORECASE)
+_PIXIV_LEGACY_URL_RE = re.compile(r"https?://(?:www\.)?pixiv\.net/member_illust\.php\?[^#]*\billust_id=(\d+)", re.IGNORECASE)
+_PIXIV_CDN_URL_RE = re.compile(r"https?://i\.pximg\.net/.*/(\d{5,})_p\d+", re.IGNORECASE)
+_DANBOORU_POST_URL_RE = re.compile(r"https?://(danbooru|safebooru)\.donmai\.us/posts/(\d+)", re.IGNORECASE)
+_RESERVED_X_HANDLES = {"i", "home", "search", "explore", "intent", "hashtag", "settings"}
+
 # Booru post ID patterns
 _YANDERE_RE = re.compile(r"^yande\.re[\s_]+(\d+)(?:[\s_]+(.+))?$", re.IGNORECASE)
 _KONACHAN_RE = re.compile(r"^Konachan\.(?:com|net)[\s\-_]+(\d+)(?:[\s\-_]+(.+))?$", re.IGNORECASE)
@@ -51,6 +61,7 @@ class FilenameClue:
     pid: str = ""
     page_index: int | None = None
     artist: str = ""
+    author_id: str = ""
     title: str = ""
     work: str = ""
     character: str = ""
@@ -58,6 +69,8 @@ class FilenameClue:
     md5: str = ""
     source_url: str = ""
     post_url: str = ""
+    original_source_url: str = ""
+    original_platform: str = ""
     note: str = ""
     high_confidence: bool = False
 
@@ -229,6 +242,7 @@ def parse_filename_clue(path_or_name: str | Path) -> FilenameClue:
             platform="X/Twitter",
             pid=tweet_id,
             artist=f"@{handle}",
+            author_id=handle,
             title=f"X/@{handle} ({tweet_id})",
             source_url=url,
             post_url=url,
@@ -251,10 +265,162 @@ def parse_filename_clue(path_or_name: str | Path) -> FilenameClue:
     return FilenameClue()
 
 
+def extract_danbooru_origin(post: dict[str, Any], fallback_host: str = "danbooru.donmai.us") -> dict[str, str]:
+    """Extract canonical Pixiv / X original source, PID, author handle, and tags from a Danbooru post dict."""
+    post_id = str(post.get("id") or "").strip()
+    pixiv_id = str(post.get("pixiv_id") or "").strip()
+    raw_source = str(post.get("source") or "").strip()
+    artist = str(post.get("tag_string_artist") or "").strip().replace(" ", ", ")
+    character = str(post.get("tag_string_character") or "").strip().replace(" ", ", ")
+    work = str(post.get("tag_string_copyright") or "").strip().replace(" ", ", ")
+    post_url = f"https://{fallback_host}/posts/{post_id}" if post_id else ""
+
+    orig_url = ""
+    orig_platform = ""
+    pid = ""
+    author_id = ""
+
+    m_xweb = _X_WEB_STATUS_RE.search(raw_source)
+    m_xstat = _X_STATUS_RE.search(raw_source)
+    if m_xweb:
+        tid = m_xweb.group(1)
+        orig_url = f"https://x.com/i/status/{tid}"
+        orig_platform = "X/Twitter"
+        pid = tid
+    elif m_xstat:
+        handle, tid = m_xstat.group(1), m_xstat.group(2)
+        orig_url = f"https://x.com/{handle}/status/{tid}"
+        orig_platform = "X/Twitter"
+        pid = tid
+        if handle.lower() != "i":
+            author_id = handle
+    elif pixiv_id.isdigit():
+        orig_url = f"https://www.pixiv.net/artworks/{pixiv_id}"
+        orig_platform = "Pixiv"
+        pid = pixiv_id
+    elif raw_source.lower().startswith(("http://", "https://")) and "donmai.us" not in raw_source.lower():
+        for regex in (_PIXIV_ARTWORK_URL_RE, _PIXIV_LEGACY_URL_RE, _PIXIV_CDN_URL_RE):
+            pm = regex.search(raw_source)
+            if pm:
+                pid = pm.group(1)
+                orig_url = f"https://www.pixiv.net/artworks/{pid}"
+                orig_platform = "Pixiv"
+                break
+        if not orig_url:
+            xm_prof = _X_PROFILE_RE.search(raw_source)
+            if xm_prof and xm_prof.group(1).lower() not in _RESERVED_X_HANDLES:
+                handle = xm_prof.group(1)
+                orig_url = f"https://x.com/{handle}"
+                orig_platform = "X/Twitter"
+                author_id = handle
+        if not orig_url:
+            orig_url = raw_source
+            low = raw_source.lower()
+            if "yande.re" in low:
+                orig_platform = "Yande.re"
+            elif "konachan" in low:
+                orig_platform = "Konachan"
+            elif "gelbooru" in low:
+                orig_platform = "Gelbooru"
+            elif "bilibili.com" in low:
+                orig_platform = "Bilibili"
+            elif "artstation.com" in low:
+                orig_platform = "ArtStation"
+
+    return {
+        "post_id": post_id,
+        "post_url": post_url,
+        "original_source_url": orig_url,
+        "original_platform": orig_platform,
+        "pid": pid,
+        "author_id": author_id,
+        "artist": artist,
+        "work": work,
+        "character": character,
+    }
+
+
+async def fetch_pixiv_ajax_meta(client: httpx.AsyncClient, pid: str) -> dict[str, str]:
+    """Fetch userId, userName, and illustTitle from Pixiv's public ajax endpoint."""
+    if not pid or not pid.isdigit():
+        return {}
+    resp = await client.get(
+        f"https://www.pixiv.net/ajax/illust/{pid}",
+        headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.pixiv.net/"},
+    )
+    if resp.status_code != 200:
+        return {}
+    data = resp.json()
+    body = data.get("body") or {}
+    if data.get("error") or not isinstance(body, dict):
+        return {}
+    return {
+        "author_id": str(body.get("userId") or "").strip(),
+        "artist": str(body.get("userName") or "").strip(),
+        "title": str(body.get("illustTitle") or "").strip(),
+    }
+
+
+async def enrich_danbooru_post_url(
+    url: str,
+    proxy_url: str = "",
+    client: httpx.AsyncClient | None = None,
+) -> dict[str, str] | None:
+    """Resolve a Danbooru / Safebooru post URL into its original X/Pixiv source link and artist metadata."""
+    m = _DANBOORU_POST_URL_RE.search(url or "")
+    if not m:
+        return None
+    sub, post_id = m.group(1).lower(), m.group(2)
+    hosts = ["safebooru.donmai.us", "danbooru.donmai.us"] if sub == "safebooru" else ["danbooru.donmai.us", "safebooru.donmai.us"]
+
+    owns_client = client is None
+    if owns_client:
+        kwargs: dict[str, Any] = {
+            "timeout": 8.0,
+            "follow_redirects": True,
+            "headers": {"User-Agent": "AcgImageTracer-PC/1.0"},
+        }
+        if proxy_url.strip():
+            kwargs["proxy"] = proxy_url.strip()
+        client = httpx.AsyncClient(**kwargs)
+
+    try:
+        origin: dict[str, str] | None = None
+        for host in hosts:
+            try:
+                resp = await client.get(f"https://{host}/posts/{post_id}.json")
+                if resp.status_code == 200:
+                    post = resp.json()
+                    if isinstance(post, dict) and post.get("id"):
+                        origin = extract_danbooru_origin(post, fallback_host=host)
+                        break
+            except Exception:
+                continue
+
+        if origin is None:
+            return None
+
+        if origin["original_platform"] == "Pixiv" and origin["pid"].isdigit() and not origin["author_id"]:
+            try:
+                pix = await fetch_pixiv_ajax_meta(client, origin["pid"])
+                if pix.get("author_id"):
+                    origin["author_id"] = pix["author_id"]
+                if not origin["artist"] and pix.get("artist"):
+                    origin["artist"] = pix["artist"]
+                if pix.get("title"):
+                    origin["title"] = pix["title"]
+            except Exception:
+                pass
+        return origin
+    finally:
+        if owns_client and client is not None:
+            await client.aclose()
+
+
 async def enrich_filename_clue(clue: FilenameClue, proxy_url: str = "") -> FilenameClue:
     """
-    Optionally enrich Pixiv PID or Danbooru MD5 filename clues with artist/character/work
-    metadata using lightweight JSON endpoints (consumes zero reverse-image search quota).
+    Optionally enrich Pixiv PID, Danbooru/Safebooru post, or MD5 filename clues with
+    original X/Pixiv source links, artist/character/work metadata, and author user IDs.
     """
     if not clue.matched:
         return clue
@@ -270,96 +436,126 @@ async def enrich_filename_clue(clue: FilenameClue, proxy_url: str = "") -> Filen
     try:
         async with httpx.AsyncClient(**kwargs) as client:
             if clue.md5:
-                for base in ("https://safebooru.donmai.us/posts.json", "https://danbooru.donmai.us/posts.json"):
-                    resp = await client.get(base, params={"tags": f"md5:{clue.md5}", "limit": 1})
+                for base_host in ("safebooru.donmai.us", "danbooru.donmai.us"):
+                    resp = await client.get(f"https://{base_host}/posts.json", params={"tags": f"md5:{clue.md5}", "limit": 1})
                     if resp.status_code == 200:
                         posts = resp.json()
                         if isinstance(posts, list) and posts:
-                            post = posts[0]
-                            post_id = post.get("id")
-                            pixiv_id = post.get("pixiv_id")
-                            artist = post.get("tag_string_artist", "").replace(" ", ", ") or clue.artist
-                            char = post.get("tag_string_character", "").replace(" ", ", ")
-                            work = post.get("tag_string_copyright", "").replace(" ", ", ")
-                            src = post.get("source") or ""
-                            if pixiv_id and not src:
-                                src = f"https://www.pixiv.net/artworks/{pixiv_id}"
-                            post_url = f"https://danbooru.donmai.us/posts/{post_id}" if post_id else clue.post_url
+                            origin = extract_danbooru_origin(posts[0], fallback_host=base_host)
+                            author_id = origin["author_id"] or clue.author_id
+                            artist = origin["artist"] or clue.artist
+                            title = clue.title or (f"Danbooru #{origin['post_id']}" if origin["post_id"] else "")
+                            if origin["original_platform"] == "Pixiv" and origin["pid"].isdigit() and not author_id:
+                                pix = await fetch_pixiv_ajax_meta(client, origin["pid"])
+                                author_id = pix.get("author_id") or author_id
+                                artist = artist or pix.get("artist") or ""
+                                if pix.get("title"):
+                                    title = pix["title"]
+                            post_url = origin["post_url"] or clue.post_url
+                            resolved_src = origin["original_source_url"] or post_url
                             return FilenameClue(
                                 matched=True,
                                 platform="Danbooru" if clue.platform == "MD5" else clue.platform,
-                                pid=str(pixiv_id or post_id or clue.pid),
+                                pid=origin["pid"] or origin["post_id"] or clue.pid,
                                 page_index=clue.page_index,
                                 artist=artist,
-                                title=clue.title or f"Danbooru #{post_id}",
-                                work=work,
-                                character=char,
+                                author_id=author_id,
+                                title=title,
+                                work=origin["work"],
+                                character=origin["character"],
                                 tags=clue.tags,
                                 md5=clue.md5,
-                                source_url=src or post_url,
+                                source_url=resolved_src,
                                 post_url=post_url,
+                                original_source_url=origin["original_source_url"],
+                                original_platform=origin["original_platform"],
                                 note=f"{clue.note} (已通过 Danbooru MD5 补全元数据)",
                                 high_confidence=True,
                             )
 
-            if clue.platform == "Pixiv" and clue.pid and not clue.artist:
-                # 1) Try Danbooru pixiv:<pid> index first (fast, includes character/copyright)
-                for base in ("https://safebooru.donmai.us/posts.json", "https://danbooru.donmai.us/posts.json"):
-                    resp = await client.get(base, params={"tags": f"pixiv:{clue.pid}", "limit": 1})
-                    if resp.status_code == 200:
-                        posts = resp.json()
-                        if isinstance(posts, list) and posts:
-                            post = posts[0]
-                            artist = post.get("tag_string_artist", "").replace(" ", ", ")
-                            char = post.get("tag_string_character", "").replace(" ", ", ")
-                            work = post.get("tag_string_copyright", "").replace(" ", ", ")
-                            if artist or char or work:
-                                return FilenameClue(
-                                    matched=True,
-                                    platform="Pixiv",
-                                    pid=clue.pid,
-                                    page_index=clue.page_index,
-                                    artist=artist,
-                                    title=clue.title,
-                                    work=work,
-                                    character=char,
-                                    tags=clue.tags,
-                                    source_url=clue.source_url,
-                                    post_url=clue.post_url,
-                                    note=f"{clue.note} (已补全画师/角色)",
-                                    high_confidence=True,
-                                )
-
-                # 2) Fallback to Pixiv public ajax metadata endpoint
-                resp = await client.get(
-                    f"https://www.pixiv.net/ajax/illust/{clue.pid}",
-                    headers={
-                        "User-Agent": "Mozilla/5.0",
-                        "Referer": "https://www.pixiv.net/",
-                    },
+            if clue.platform in ("Danbooru", "Safebooru") and clue.pid:
+                target_host = "safebooru.donmai.us" if clue.platform == "Safebooru" else "danbooru.donmai.us"
+                origin = await enrich_danbooru_post_url(
+                    f"https://{target_host}/posts/{clue.pid}",
+                    client=client,
                 )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    body = data.get("body") or {}
-                    if not data.get("error") and isinstance(body, dict):
-                        user_name = str(body.get("userName") or "").strip()
-                        illust_title = str(body.get("illustTitle") or "").strip()
-                        if user_name or illust_title:
-                            return FilenameClue(
-                                matched=True,
-                                platform="Pixiv",
-                                pid=clue.pid,
-                                page_index=clue.page_index,
-                                artist=user_name,
-                                title=illust_title or clue.title,
-                                work=clue.work,
-                                character=clue.character,
-                                tags=clue.tags,
-                                source_url=clue.source_url,
-                                post_url=clue.post_url,
-                                note=f"{clue.note} (已从 Pixiv 补全画师与标题)",
-                                high_confidence=True,
-                            )
+                if origin is not None:
+                    resolved_pid = (
+                        origin["pid"]
+                        if origin["original_platform"] in ("Pixiv", "X/Twitter") and origin["pid"]
+                        else clue.pid
+                    )
+                    return FilenameClue(
+                        matched=True,
+                        platform=clue.platform,
+                        pid=resolved_pid,
+                        page_index=clue.page_index,
+                        artist=clue.artist or origin["artist"],
+                        author_id=origin["author_id"] or clue.author_id,
+                        title=origin.get("title") or clue.title,
+                        work=origin["work"] or clue.work,
+                        character=origin["character"] or clue.character,
+                        tags=clue.tags,
+                        md5=clue.md5,
+                        source_url=origin["original_source_url"] or clue.source_url,
+                        post_url=origin["post_url"] or clue.post_url,
+                        original_source_url=origin["original_source_url"],
+                        original_platform=origin["original_platform"],
+                        note=f"{clue.note} (已提取 {origin['original_platform'] or '图站'} 元数据)",
+                        high_confidence=True,
+                    )
+
+            if clue.platform == "Pixiv" and clue.pid:
+                artist = clue.artist
+                author_id = clue.author_id
+                work = clue.work
+                character = clue.character
+                title = clue.title
+                enriched = False
+
+                if not artist or not work or not character:
+                    for base_host in ("safebooru.donmai.us", "danbooru.donmai.us"):
+                        resp = await client.get(
+                            f"https://{base_host}/posts.json",
+                            params={"tags": f"pixiv:{clue.pid}", "limit": 1},
+                        )
+                        if resp.status_code == 200:
+                            posts = resp.json()
+                            if isinstance(posts, list) and posts:
+                                origin = extract_danbooru_origin(posts[0], fallback_host=base_host)
+                                if origin["artist"] or origin["character"] or origin["work"]:
+                                    artist = artist or origin["artist"]
+                                    work = work or origin["work"]
+                                    character = character or origin["character"]
+                                    enriched = True
+                                    break
+
+                if not author_id or not artist or title.startswith("Pixiv #"):
+                    pix = await fetch_pixiv_ajax_meta(client, clue.pid)
+                    if pix:
+                        author_id = pix.get("author_id") or author_id
+                        artist = pix.get("artist") or artist
+                        if pix.get("title"):
+                            title = pix["title"]
+                        enriched = True
+
+                if enriched:
+                    return FilenameClue(
+                        matched=True,
+                        platform="Pixiv",
+                        pid=clue.pid,
+                        page_index=clue.page_index,
+                        artist=artist,
+                        author_id=author_id,
+                        title=title,
+                        work=work,
+                        character=character,
+                        tags=clue.tags,
+                        source_url=clue.source_url,
+                        post_url=clue.post_url,
+                        note=f"{clue.note} (已补全画师与 ID)",
+                        high_confidence=True,
+                    )
     except Exception as exc:
         logger.debug("Filename metadata enrichment skipped for %s: %s", clue.pid or clue.md5, exc)
 

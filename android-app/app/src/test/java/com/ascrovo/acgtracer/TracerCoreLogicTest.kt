@@ -9,6 +9,7 @@ import com.ascrovo.acgtracer.data.UploadStrategy
 import com.ascrovo.acgtracer.network.FilenameMetadataEnricher
 import com.ascrovo.acgtracer.network.OriginalImageDownloader
 import com.ascrovo.acgtracer.ui.webview.WebViewUploadScripts
+import com.ascrovo.acgtracer.util.ExternalAppLauncher
 import com.ascrovo.acgtracer.util.FilenameSourceParser
 import com.ascrovo.acgtracer.util.ShareImageIngestor
 import com.ascrovo.acgtracer.util.WebExtractedCandidate
@@ -457,5 +458,148 @@ class TracerCoreLogicTest {
         val script = WebViewUploadScripts.buildResultExtractScript("saucenao", "tok1")
         assertTrue(script.contains("AcgTracerBridge.onExtractedResults"))
         assertTrue(script.contains("tok1"))
+        assertTrue(script.contains("authorId"))
+    }
+
+    @Test
+    fun danbooruOriginAndPixivUserIdExtractionWorksAcrossFilenameAndWeb() {
+        // 1. Danbooru post pointing to X/Twitter status (including /photo/1 suffix)
+        val danbooruXJson = """
+            {
+              "id": 7654321,
+              "pixiv_id": null,
+              "tag_string_artist": "ask_(askzy)",
+              "tag_string_character": "surtr_(arknights)",
+              "tag_string_copyright": "arknights",
+              "source": "https://twitter.com/askzy/status/1890123456789012345/photo/1"
+            }
+        """.trimIndent()
+        val danbooruClue = FilenameSourceParser.parse("danbooru_7654321.jpg")
+        val enrichedX = FilenameMetadataEnricher.applyDanbooruPostJson(danbooruClue, danbooruXJson, isMd5Lookup = false)
+        assertNotNull(enrichedX)
+        assertEquals("https://x.com/askzy/status/1890123456789012345", enrichedX!!.originalSourceUrl)
+        assertEquals("X/Twitter", enrichedX.originalPlatform)
+        assertEquals("1890123456789012345", enrichedX.pid)
+        assertEquals("askzy", enrichedX.authorId)
+        assertEquals("ask_(askzy)", enrichedX.artist)
+        assertEquals("https://x.com/askzy/status/1890123456789012345", enrichedX.primaryUrl)
+        assertEquals("https://danbooru.donmai.us/posts/7654321", enrichedX.booruPostUrl)
+
+        // 2. Danbooru post with pixiv_id + i.pximg.net CDN source
+        val danbooruPixivJson = """
+            {
+              "id": 888999,
+              "pixiv_id": 151703767,
+              "tag_string_artist": "mika_pikazo",
+              "tag_string_character": "hakos_baelz",
+              "tag_string_copyright": "hololive",
+              "source": "https://i.pximg.net/img-original/img/2025/01/01/00/00/00/151703767_p0.png"
+            }
+        """.trimIndent()
+        val parsedPixivOrigin = FilenameMetadataEnricher.parseDanbooruPostJson(danbooruPixivJson)
+        assertNotNull(parsedPixivOrigin)
+        assertEquals("https://www.pixiv.net/artworks/151703767", parsedPixivOrigin!!.originalSourceUrl)
+        assertEquals("Pixiv", parsedPixivOrigin.originalPlatform)
+        assertEquals("151703767", parsedPixivOrigin.pid)
+
+        // 3. Pixiv Ajax JSON extracts userId (authorId), userName (artist), and title
+        val pixivClue = FilenameSourceParser.parse("151703767_p0.png")
+        val ajaxWithUid = """
+            {"error": false, "body": {"userId": "1039353", "userName": "MikaPikazo", "illustTitle": "Neon Star"}}
+        """.trimIndent()
+        val enrichedPixiv = FilenameMetadataEnricher.applyPixivAjaxJson(pixivClue, ajaxWithUid)
+        assertNotNull(enrichedPixiv)
+        assertEquals("1039353", enrichedPixiv!!.authorId)
+        assertEquals("MikaPikazo", enrichedPixiv.artist)
+        assertEquals("Neon Star", enrichedPixiv.title)
+
+        // 4. WebResultExtractor extracts authorId from SauceNAO & Ascii2d and triggers Danbooru enrichment even if artist is present
+        val sauceWithAuthorUrl = WebResultExtractor.parseExtractedPayload(
+            siteId = "saucenao",
+            siteName = "SauceNAO",
+            jsonPayload = """{"pageUrl":"https://saucenao.com/search.php","pageTitle":"SauceNAO","candidates":[{"url":"https://danbooru.donmai.us/posts/7654321","artist":"ask_(askzy)","authorId":"445566","title":"Demo","similarity":96.0}]}""",
+        )
+        assertNotNull(sauceWithAuthorUrl)
+        assertEquals("445566", sauceWithAuthorUrl!!.authorId)
+        val booruEnrichClue = WebResultExtractor.toFilenameClueForEnrichment(sauceWithAuthorUrl)
+        assertNotNull(booruEnrichClue)
+        assertEquals("Danbooru", booruEnrichClue!!.platform)
+        assertEquals("7654321", booruEnrichClue.pid)
+
+        val asciiAuthorUrl = WebResultExtractor.parseExtractedPayload(
+            siteId = "ascii2d",
+            siteName = "Ascii2d",
+            jsonPayload = """{"pageUrl":"https://ascii2d.net/search/color/abc","pageTitle":"Ascii2d","candidates":[{"url":"https://www.pixiv.net/artworks/151703767","artist":"MikaPikazo","authorUrl":"https://www.pixiv.net/users/1039353","title":"Neon"}]}""",
+        )
+        assertNotNull(asciiAuthorUrl)
+        assertEquals("1039353", asciiAuthorUrl!!.authorId)
+
+        val historyEntries = listOf(
+            TraceHistoryEntry(
+                id = 10L,
+                imageKey = "hk1",
+                displayName = "art.png",
+                artist = "ask_(askzy)",
+                platform = "Danbooru",
+                sourceUrl = "https://danbooru.donmai.us/posts/7654321",
+                pid = "1890123456789012345",
+                authorId = "askzy",
+                originalSourceUrl = "https://x.com/askzy/status/1890123456789012345",
+                originalPlatform = "X/Twitter",
+            ),
+        )
+        assertEquals(1, TraceHistoryLogic.filterHistoryEntries(historyEntries, query = "askzy").size)
+        assertEquals(1, TraceHistoryLogic.filterHistoryEntries(historyEntries, query = "1890123456").size)
+        assertEquals(
+            "https://www.pixiv.net/users/1039353",
+            TraceHistoryLogic.guessArtistProfileUrl("MikaPikazo", "Pixiv", authorId = "1039353"),
+        )
+    }
+
+    @Test
+    fun externalAppLauncherNormalizesUrlsAndRanksPixivViewerFirst() {
+        assertEquals(
+            "https://www.pixiv.net/artworks/151703767",
+            ExternalAppLauncher.normalizeUrlForLaunch("https://www.pixiv.net/member_illust.php?mode=medium&illust_id=151703767"),
+        )
+        assertEquals(
+            "https://www.pixiv.net/artworks/151703767",
+            ExternalAppLauncher.normalizeUrlForLaunch("https://i.pximg.net/img-original/img/151703767_p0.png"),
+        )
+        assertEquals(
+            "https://x.com/askzy/status/123456789012345",
+            ExternalAppLauncher.normalizeUrlForLaunch("https://mobile.twitter.com/askzy/status/123456789012345"),
+        )
+
+        val uris = ExternalAppLauncher.buildPixivCandidateUris("https://www.pixiv.net/artworks/151703767")
+        assertEquals(
+            listOf(
+                "https://www.pixiv.net/artworks/151703767",
+                "pixiv://illusts/151703767",
+                "pxvek://artworks/151703767",
+            ),
+            uris,
+        )
+
+        val rPref = ExternalAppLauncher.rankPixivHandlerPackage("ceui.lisa.pixiv", "Shaft", preferredPackage = "ceui.lisa.pixiv")
+        val rViewer = ExternalAppLauncher.rankPixivHandlerPackage(ExternalAppLauncher.PKG_PIXIV_VIEWER, "Pixiv Viewer")
+        val rShaft = ExternalAppLauncher.rankPixivHandlerPackage("ceui.lisa.pixiv", "Pixiv-Shaft")
+        val rOfficial = ExternalAppLauncher.rankPixivHandlerPackage("jp.pxv.android", "pixiv")
+        assertTrue(rPref < rViewer)
+        assertTrue(rViewer < rShaft)
+        assertTrue(rShaft < rOfficial)
+
+        assertTrue(ExternalAppLauncher.shouldPreferNativeAppFromWebView("https://www.pixiv.net/artworks/151703767"))
+        assertTrue(ExternalAppLauncher.shouldPreferNativeAppFromWebView("https://x.com/askzy/status/1890123456789012345"))
+        assertFalse(ExternalAppLauncher.shouldPreferNativeAppFromWebView("https://saucenao.com/search.php"))
+
+        assertEquals(
+            "在 Pixiv App / Viewer 打开",
+            ExternalAppLauncher.openButtonLabelForUrl("https://www.pixiv.net/artworks/151703767"),
+        )
+        assertEquals(
+            "在 X App 打开",
+            ExternalAppLauncher.openButtonLabelForUrl("https://x.com/askzy/status/1890123456789012345"),
+        )
     }
 }

@@ -1,5 +1,9 @@
 package com.ascrovo.acgtracer.ui.components
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -36,6 +40,7 @@ import coil3.compose.AsyncImage
 import com.ascrovo.acgtracer.data.TraceHistoryLogic
 import com.ascrovo.acgtracer.network.OriginalImageDownloader
 import com.ascrovo.acgtracer.network.ProxyRelayResponse
+import com.ascrovo.acgtracer.util.WebResultExtractor
 
 @Composable
 fun RelayResultsSheet(
@@ -46,11 +51,25 @@ fun RelayResultsSheet(
     onDismiss: () -> Unit,
     onRunRelaySearch: () -> Unit,
     onDisableRelay: () -> Unit,
+    onOpenUrl: ((String) -> Unit)? = null,
+    onCopyText: ((label: String, value: String) -> Unit)? = null,
     onDownloadOriginal: ((sourceUrl: String, artist: String) -> Unit)? = null,
     onFavoriteArtist: ((artist: String, platform: String, url: String) -> Unit)? = null,
     favoriteArtistKeys: Set<String> = emptySet(),
 ) {
     val context = LocalContext.current
+    val launchUrl: (String) -> Unit = { url ->
+        if (onOpenUrl != null) onOpenUrl(url) else openExternalUrl(context, url)
+    }
+    val copyField: (String, String) -> Unit = { label, value ->
+        if (onCopyText != null) {
+            onCopyText(label, value)
+        } else {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText(label, value))
+            Toast.makeText(context, "已复制$label", Toast.LENGTH_SHORT).show()
+        }
+    }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     ModalBottomSheet(
@@ -133,13 +152,17 @@ fun RelayResultsSheet(
                         }
                         engineResult.items.forEach { item ->
                             val targetUrl = item.urls.firstOrNull().orEmpty().ifBlank { item.sourceUrl }
+                            val parsedTarget = WebResultExtractor.parseSourceLink(targetUrl)
+                            val extractedAuthorId = item.urls.firstNotNullOfOrNull { u ->
+                                WebResultExtractor.extractAuthorIdFromUrl(u).takeIf { it.isNotBlank() }
+                            }.orEmpty().ifBlank { parsedTarget?.authorIdHint.orEmpty() }
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
                                 color = MaterialTheme.colorScheme.surface,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable(enabled = targetUrl.isNotBlank()) {
-                                        openExternalUrl(context, targetUrl)
+                                        launchUrl(targetUrl)
                                     },
                             ) {
                                 Row(
@@ -184,6 +207,13 @@ fun RelayResultsSheet(
                                                 overflow = TextOverflow.Ellipsis,
                                             )
                                         }
+                                        CopyableIdChipsRow(
+                                            pid = parsedTarget?.pid.orEmpty(),
+                                            authorId = extractedAuthorId,
+                                            username = item.author,
+                                            onCopy = copyField,
+                                            compact = true,
+                                        )
                                         val supportsHd = targetUrl.isNotBlank() &&
                                             OriginalImageDownloader.parseHdTargetUrl(targetUrl) != null &&
                                             onDownloadOriginal != null
