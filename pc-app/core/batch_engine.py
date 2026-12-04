@@ -29,7 +29,8 @@ from .engines.fast_engines import (
 from .engines.picimagesearch_adapter import search_baidu, search_copyseeker, search_ehentai
 from .filename_parser import FilenameClue, enrich_danbooru_post_url, enrich_filename_clue
 from .scanner import ScanSummary, ScannedImage, scan_folders
-from .scorer import ScoredImageResult, filename_clue_to_hit, score_image
+from .scorer import ScoredImageResult, extract_ids_from_hit, filename_clue_to_hit, score_image
+from .social_accounts import resolve_pixiv_author_by_pid
 from .store import PcTracerStore, StoredBatchItem
 from .verifier import verify_ambiguous_hits
 
@@ -78,6 +79,65 @@ class BatchSearchRunner:
         self._saucenao_pool: SauceNaoKeyPool | None = None
         self._danbooru_cache: dict[str, dict[str, str] | None] = {}
         self._danbooru_lock = asyncio.Lock()
+        self._pixiv_cache: dict[str, tuple[str, str]] = {}
+        self._pixiv_lock = asyncio.Lock()
+
+    async def _enrich_pixiv_hits(self, hits: list[EngineHit]) -> list[EngineHit]:
+        """Resolve Pixiv artwork hits lacking artist or author_id via /ajax/illust/{pid}."""
+        if not self.config.enrich_filename_metadata or not hits:
+            return hits
+        targets: list[str] = []
+        for h in hits:
+            url_l = (h.source_url or h.post_url or "").lower()
+            if "pixiv.net" not in url_l:
+                continue
+            pid, author_id = extract_ids_from_hit(h)
+            if pid and pid.isdigit() and (not h.artist.strip() or not author_id):
+                if pid not in targets:
+                    targets.append(pid)
+                    if len(targets) >= 3:
+                        break
+        if not targets:
+            return hits
+
+        resolved: dict[str, tuple[str, str]] = {}
+        for pid in targets:
+            async with self._pixiv_lock:
+                cached_hit = pid in self._pixiv_cache
+                cached_val = self._pixiv_cache.get(pid, ("", ""))
+            if cached_hit:
+                resolved[pid] = cached_val
+            else:
+                pair = await resolve_pixiv_author_by_pid(
+                    pid,
+                    phpsessid=self.config.pixiv_phpsessid,
+                    proxy_url=self.config.proxy_url,
+                )
+                async with self._pixiv_lock:
+                    self._pixiv_cache[pid] = pair
+                resolved[pid] = pair
+
+        enriched: list[EngineHit] = []
+        for h in hits:
+            url_l = (h.source_url or h.post_url or "").lower()
+            pid, author_id = extract_ids_from_hit(h)
+            info = resolved.get(pid) if ("pixiv.net" in url_l and pid) else None
+            if info and (info[0] or info[1]):
+                uid, uname = info
+                new_extra = dict(h.extra or {})
+                if uid and not new_extra.get("author_id"):
+                    new_extra["author_id"] = uid
+                    new_extra.setdefault("author_url", f"https://www.pixiv.net/users/{uid}")
+                enriched.append(
+                    replace(
+                        h,
+                        artist=h.artist or uname,
+                        extra=new_extra,
+                    )
+                )
+            else:
+                enriched.append(h)
+        return enriched
 
     async def _enrich_danbooru_hits(self, hits: list[EngineHit]) -> list[EngineHit]:
         """Resolve Danbooru/Safebooru hit URLs into underlying X/Pixiv source links & author IDs."""
@@ -165,6 +225,7 @@ class BatchSearchRunner:
         resume_run_id: str | None = None,
         on_human_verify: HumanVerifyCallback | None = None,
         rerun_unresolved_only: bool = False,
+        on_human_verify_resolved: Callable[[str], None] | None = None,
     ) -> tuple[str, list[StoredBatchItem]]:
         self._pause_requested = False
         self._cancel_requested = False
@@ -360,44 +421,152 @@ class BatchSearchRunner:
                     max_hamming=self.config.thumbnail_max_hamming,
                 )
             hits = await self._enrich_danbooru_hits(hits)
+            hits = await self._enrich_pixiv_hits(hits)
             scored = score_image(hits, item.ai_local_note, clue)
             hits_dicts = [h.to_dict() for h in hits]
             scored_dict = scored.to_dict()
             self.store.save_cache(item.sha256, dhash_int, hits_dicts, scored_dict)
             return _commit_rep_and_dups(item, hits_dicts, scored_dict, clue.to_dict())
 
-        if rep_pending:
-            queue: asyncio.Queue[StoredBatchItem] = asyncio.Queue()
-            for it in rep_pending:
-                queue.put_nowait(it)
-            worker_count = min(max(1, self.config.max_concurrency), len(rep_pending))
+        want_live_ascii2d = bool(
+            self.config.enable_browser_fallback
+            and "ascii2d" in set(self.config.enabled_browser_engines)
+        )
+        ascii2d_queue: asyncio.Queue[StoredBatchItem | None] = asyncio.Queue()
+        ascii2d_queued_paths: set[str] = set()
 
-            async def _worker() -> None:
-                while not self._pause_requested and not self._cancel_requested:
+        def _enqueue_for_ascii2d(it: StoredBatchItem) -> None:
+            if (
+                want_live_ascii2d
+                and it.duplicate_of is None
+                and it.file_path not in ascii2d_queued_paths
+                and (it.scored or {}).get("tier") in ("AMBIGUOUS", "UNMATCHED")
+                and not any(h.get("engine") == "Ascii2d" for h in (it.engine_hits or []))
+            ):
+                ascii2d_queued_paths.add(it.file_path)
+                ascii2d_queue.put_nowait(it)
+
+        for done_it in already_done:
+            _enqueue_for_ascii2d(done_it)
+
+        async def _ascii2d_live_worker() -> None:
+            if not want_live_ascii2d:
+                return
+            ascii2d_browser: PlaywrightFallbackSearcher | None = None
+            ascii2d_browser_skipped = False
+            try:
+                while True:
+                    item = await ascii2d_queue.get()
                     try:
-                        it = queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        return
-                    try:
-                        newly_updated = await _process_rep(it)
-                        if newly_updated:
+                        if (
+                            item is None
+                            or self._pause_requested
+                            or self._cancel_requested
+                            or ascii2d_browser_skipped
+                        ):
+                            if item is None:
+                                return
+                            continue
+                        if ascii2d_browser is None:
+                            ascii2d_browser = PlaywrightFallbackSearcher(
+                                proxy_url=self.config.proxy_url,
+                                headless=False,
+                                on_human_verify=on_human_verify,
+                                launch_main_browser=False,
+                                on_human_verify_resolved=on_human_verify_resolved,
+                            )
+                            await ascii2d_browser.__aenter__()
+
+                        latest_item = items_by_path.get(item.file_path, item)
+                        if (latest_item.scored or {}).get("tier") not in ("AMBIGUOUS", "UNMATCHED"):
+                            continue
+                        if any(h.get("engine") == "Ascii2d" for h in (latest_item.engine_hits or [])):
+                            continue
+
+                        await self._rate_limiters["browser_ascii2d"].acquire()
+                        dhash_int = int(latest_item.dhash_hex, 16) if latest_item.dhash_hex else 0
+                        a2_hits = await ascii2d_browser.search_ascii2d(
+                            Path(latest_item.file_path),
+                            orig_dhash=dhash_int,
+                            max_hamming=self.config.thumbnail_max_hamming,
+                        )
+                        if a2_hits:
+                            existing_hits = [EngineHit.from_dict(d) for d in latest_item.engine_hits]
+                            combined = existing_hits + a2_hits
+                            if self.config.enable_thumbnail_dhash_verify and dhash_int != 0:
+                                combined = await verify_ambiguous_hits(
+                                    dhash_int,
+                                    combined,
+                                    proxy_url=self.config.proxy_url,
+                                    max_hamming=self.config.thumbnail_max_hamming,
+                                )
+                            clue = FilenameClue.from_dict(latest_item.filename_clue)
+                            combined = await self._enrich_danbooru_hits(combined)
+                            combined = await self._enrich_pixiv_hits(combined)
+                            scored = score_image(combined, latest_item.ai_local_note, clue)
+                            hits_dicts = [h.to_dict() for h in combined]
+                            scored_dict = scored.to_dict()
+                            self.store.save_cache(latest_item.sha256, dhash_int, hits_dicts, scored_dict)
+                            newly_updated = _commit_rep_and_dups(latest_item, hits_dicts, scored_dict)
                             emit(
-                                "快速引擎批搜中",
+                                "Ascii2d 浏览器补搜中",
                                 list(items_by_path.values()),
-                                current=it.file_name,
+                                current=latest_item.file_name,
                                 updated_items=newly_updated,
                             )
+                    except EngineRateLimitedError as exc:
+                        ascii2d_browser_skipped = True
+                        self._engine_notices["browser_ascii2d"] = str(exc)
+                    except Exception as exc:
+                        logger.warning("Ascii2d live fallback error: %s", exc)
+                        self._engine_notices["browser_ascii2d"] = f"Ascii2d 浏览器补搜异常: {exc}"
+                        ascii2d_browser_skipped = True
                     finally:
-                        queue.task_done()
+                        ascii2d_queue.task_done()
+            finally:
+                if ascii2d_browser is not None:
+                    await ascii2d_browser.__aexit__(None, None, None)
 
-            await asyncio.gather(*[_worker() for _ in range(worker_count)])
+        live_ascii2d_task = asyncio.create_task(_ascii2d_live_worker()) if want_live_ascii2d else None
+        try:
+            if rep_pending:
+                queue: asyncio.Queue[StoredBatchItem] = asyncio.Queue()
+                for it in rep_pending:
+                    queue.put_nowait(it)
+                worker_count = min(max(1, self.config.max_concurrency), len(rep_pending))
 
-        # Tier 2: Playwright fallback ONLY for unmatched / ambiguous representatives
+                async def _worker() -> None:
+                    while not self._pause_requested and not self._cancel_requested:
+                        try:
+                            it = queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            return
+                        try:
+                            newly_updated = await _process_rep(it)
+                            if newly_updated:
+                                _enqueue_for_ascii2d(newly_updated[0])
+                                emit(
+                                    "快速引擎批搜中",
+                                    list(items_by_path.values()),
+                                    current=it.file_name,
+                                    updated_items=newly_updated,
+                                )
+                        finally:
+                            queue.task_done()
+
+                await asyncio.gather(*[_worker() for _ in range(worker_count)])
+        finally:
+            if live_ascii2d_task is not None:
+                await ascii2d_queue.put(None)
+                await live_ascii2d_task
+
+        # Tier 2: Playwright fallback ONLY for remaining unmatched / ambiguous representatives (Google Lens / Yandex)
+        other_br = [e for e in self.config.enabled_browser_engines if e != "ascii2d"]
         if (
             not self._pause_requested
             and not self._cancel_requested
             and self.config.enable_browser_fallback
-            and self.config.enabled_browser_engines
+            and other_br
         ):
             items = self.store.list_run_items(run_id)
             fallback_targets = [
@@ -408,21 +577,18 @@ class BatchSearchRunner:
                 and (it.scored or {}).get("tier") in ("UNMATCHED", "AMBIGUOUS")
             ]
             if fallback_targets:
-                enabled_br = set(self.config.enabled_browser_engines)
-                use_ascii2d = "ascii2d" in enabled_br
-                effective_headless = False if use_ascii2d else self.config.browser_headless
+                enabled_br = set(other_br)
                 br_names = [
                     lbl
-                    for key, lbl in [("google_lens", "Google"), ("yandex", "Yandex"), ("ascii2d", "Ascii2d")]
+                    for key, lbl in [("google_lens", "Google"), ("yandex", "Yandex")]
                     if key in enabled_br
                 ]
                 br_stage = f"浏览器补充搜图中 ({'/'.join(br_names)})" if br_names else "浏览器补充搜图中"
                 emit(br_stage, items, notice=f"仅补搜未锁定项 {len(fallback_targets)} 张")
-                ascii2d_browser_skipped = False
                 try:
                     async with PlaywrightFallbackSearcher(
                         proxy_url=self.config.proxy_url,
-                        headless=effective_headless,
+                        headless=self.config.browser_headless,
                         on_human_verify=on_human_verify,
                     ) as browser:
                         for it in fallback_targets:
@@ -437,15 +603,6 @@ class BatchSearchRunner:
                             if "yandex" in enabled_br:
                                 await self._rate_limiters["yandex"].acquire()
                                 extra_hits.extend(await browser.search_yandex(p))
-                            if use_ascii2d and not ascii2d_browser_skipped and not (
-                                self._pause_requested or self._cancel_requested
-                            ):
-                                await self._rate_limiters["browser_ascii2d"].acquire()
-                                try:
-                                    extra_hits.extend(await browser.search_ascii2d(p))
-                                except EngineRateLimitedError as exc:
-                                    ascii2d_browser_skipped = True
-                                    self._engine_notices["browser_ascii2d"] = str(exc)
 
                             if extra_hits:
                                 combined = existing_hits + extra_hits
@@ -459,6 +616,7 @@ class BatchSearchRunner:
                                     )
                                 clue = FilenameClue.from_dict(it.filename_clue)
                                 combined = await self._enrich_danbooru_hits(combined)
+                                combined = await self._enrich_pixiv_hits(combined)
                                 scored = score_image(combined, it.ai_local_note, clue)
                                 hits_dicts = [h.to_dict() for h in combined]
                                 scored_dict = scored.to_dict()

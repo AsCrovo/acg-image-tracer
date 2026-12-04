@@ -9,7 +9,7 @@ from typing import Any
 from .engines.fast_engines import EngineHit
 from .filename_parser import FilenameClue
 
-_PIXIV_URL_RE = re.compile(r"pixiv\.net/(?:[a-z]{2}/)?(?:artworks/|member_illust\.php\?.*illust_id=)(\d+)", re.IGNORECASE)
+_PIXIV_URL_RE = re.compile(r"pixiv\.net/(?:[a-z]{2}/)?(?:artworks/|i/|member_illust\.php\?.*illust_id=)(\d+)", re.IGNORECASE)
 _PIXIV_USER_URL_RE = re.compile(r"pixiv\.net/(?:[a-z]{2}/)?(?:users/|member\.php\?[^#]*\bid=)(\d+)", re.IGNORECASE)
 _TWITTER_URL_RE = re.compile(r"(?:twitter|x)\.com/([^/]+)/status/(\d+)", re.IGNORECASE)
 _TWITTER_PROFILE_RE = re.compile(r"(?:twitter|x)\.com/([A-Za-z0-9_]{1,30})(?:[/?#]|$)", re.IGNORECASE)
@@ -211,6 +211,7 @@ def score_image(
             return True
         if h.engine == "Ascii2d" and (
             "pixiv.net/artworks/" in h.source_url
+            or "pixiv.net/i/" in h.source_url
             or "pixiv.net/member_illust" in h.source_url
             or "x.com/" in h.source_url
             or "twitter.com/" in h.source_url
@@ -315,6 +316,7 @@ def score_image(
             break
         if h.engine == "Ascii2d" and (
             "pixiv.net/artworks/" in h.source_url
+            or "pixiv.net/i/" in h.source_url
             or "pixiv.net/member_illust" in h.source_url
             or "x.com/" in h.source_url
             or "twitter.com/" in h.source_url

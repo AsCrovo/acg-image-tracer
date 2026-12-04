@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -66,9 +67,13 @@ from core.config import (
     PcTracerConfig,
     parse_api_keys,
 )
+from core.engines.browser_engines import PlaywrightFallbackSearcher
+from core.engines.fast_engines import EngineHit, EngineRateLimitedError
+from core.filename_parser import enrich_danbooru_post_url
 from core.hd_fetcher import HdDownloadResult, download_hd_image, resolve_hd_image_info
 from core.orca_bridge import OrcaBridge, OrcaDispatchResult, OrcaInstalledAgent, OrcaSessionInfo, OrcaWorktreeInfo
 from core.organizer import apply_organize_plan
+from core.scorer import extract_ids_from_hit, score_image
 from core.social_accounts import (
     check_pixiv_follow,
     clear_x_profile_session,
@@ -253,6 +258,15 @@ QLabel#humanVerifyLabel {
     color: #DCE3FF;
     font-weight: 600;
 }
+QStatusBar {
+    background-color: #151924;
+    border-top: 1px solid #2A3044;
+    padding: 2px 10px;
+}
+QLabel#noticeLabel {
+    color: #B9C7F0;
+    font-size: 12px;
+}
 QScrollBar:horizontal {
     height: 12px;
     background: #141822;
@@ -324,6 +338,7 @@ class _ContrastCheckBox(QCheckBox):
 class BatchWorkerThread(QThread):
     progress_signal = Signal(object)
     human_verify_signal = Signal(str, str)
+    human_verify_resolved_signal = Signal(str)
     finished_signal = Signal(str, list, object)
     error_signal = Signal(str)
 
@@ -378,6 +393,7 @@ class BatchWorkerThread(QThread):
                     resume_run_id=self.resume_run_id,
                     on_human_verify=_await_human_verify,
                     rerun_unresolved_only=self.rerun_unresolved_only,
+                    on_human_verify_resolved=lambda site: self.human_verify_resolved_signal.emit(site),
                 )
             )
             bundle = generate_handoff_bundle(run_id, items, self.output_dir)
@@ -386,6 +402,139 @@ class BatchWorkerThread(QThread):
             self.error_signal.emit(str(exc))
         finally:
             store.close()
+
+
+class SingleAscii2dThread(QThread):
+    human_verify_signal = Signal(str, str)
+    human_verify_resolved_signal = Signal(str)
+    done_signal = Signal(str, list, str)
+
+    def __init__(
+        self,
+        *,
+        file_path: str,
+        dhash_hex: str,
+        proxy_url: str,
+        enrich_metadata: bool,
+        pixiv_phpsessid: str,
+        max_hamming: int,
+    ) -> None:
+        super().__init__()
+        self._file_path = file_path
+        self._dhash_hex = dhash_hex
+        self._proxy_url = proxy_url
+        self._enrich_metadata = enrich_metadata
+        self._pixiv_phpsessid = pixiv_phpsessid
+        self._max_hamming = max_hamming
+        self._verify_event = threading.Event()
+        self._verify_continue = False
+        self._cancelled = False
+
+    def resolve_human_verify(self, should_continue: bool) -> None:
+        self._verify_continue = bool(should_continue)
+        self._verify_event.set()
+
+    def request_cancel(self) -> None:
+        self._cancelled = True
+        self.resolve_human_verify(False)
+
+    def run(self) -> None:
+        async def _await_verify(site_name: str, message: str) -> bool:
+            if self._cancelled:
+                return False
+            self._verify_continue = False
+            self._verify_event.clear()
+            self.human_verify_signal.emit(site_name, message)
+            await asyncio.to_thread(self._verify_event.wait)
+            return self._verify_continue and not self._cancelled
+
+        async def _work() -> list[dict[str, Any]]:
+            dhash_int = int(self._dhash_hex, 16) if self._dhash_hex else 0
+            async with PlaywrightFallbackSearcher(
+                proxy_url=self._proxy_url,
+                headless=False,
+                on_human_verify=_await_verify,
+                launch_main_browser=False,
+                on_human_verify_resolved=lambda site: self.human_verify_resolved_signal.emit(site),
+            ) as searcher:
+                hits = await searcher.search_ascii2d(
+                    Path(self._file_path),
+                    orig_dhash=dhash_int,
+                    max_hamming=self._max_hamming,
+                )
+            if hits and self._enrich_metadata:
+                enriched: list[EngineHit] = []
+                for h in hits:
+                    cur = h
+                    cand_url = cur.source_url or cur.post_url
+                    if re.search(
+                        r"https?://(?:danbooru|safebooru)\.donmai\.us/posts/\d+",
+                        cand_url or "",
+                        re.IGNORECASE,
+                    ):
+                        info = await enrich_danbooru_post_url(cand_url, proxy_url=self._proxy_url)
+                        if info:
+                            new_extra = dict(cur.extra or {})
+                            orig_url = info.get("original_source_url") or ""
+                            if orig_url:
+                                new_extra["original_source_url"] = orig_url
+                                new_extra["original_platform"] = info.get("original_platform") or ""
+                                new_extra["danbooru_post_url"] = info.get("post_url") or cand_url
+                            if info.get("pid"):
+                                new_extra["pid"] = info["pid"]
+                            if info.get("author_id"):
+                                new_extra["author_id"] = info["author_id"]
+                            cur = EngineHit(
+                                engine=cur.engine,
+                                title=cur.title,
+                                artist=cur.artist or info.get("artist") or "",
+                                work=cur.work or info.get("work") or "",
+                                character=cur.character or info.get("character") or "",
+                                similarity=cur.similarity,
+                                source_url=orig_url or cur.source_url,
+                                post_url=info.get("post_url") or cur.post_url,
+                                preview_url=cur.preview_url,
+                                extra=new_extra,
+                            )
+                    hp, ha = extract_ids_from_hit(cur)
+                    if (
+                        hp
+                        and "pixiv.net" in (cur.source_url or cur.post_url or "").lower()
+                        and (not cur.artist.strip() or not ha)
+                    ):
+                        uid, uname = await resolve_pixiv_author_by_pid(
+                            hp,
+                            phpsessid=self._pixiv_phpsessid,
+                            proxy_url=self._proxy_url,
+                        )
+                        if uid or uname:
+                            new_extra = dict(cur.extra or {})
+                            if uid and not new_extra.get("author_id"):
+                                new_extra["author_id"] = uid
+                                new_extra.setdefault("author_url", f"https://www.pixiv.net/users/{uid}")
+                            cur = EngineHit(
+                                engine=cur.engine,
+                                title=cur.title,
+                                artist=cur.artist or uname,
+                                work=cur.work,
+                                character=cur.character,
+                                similarity=cur.similarity,
+                                source_url=cur.source_url,
+                                post_url=cur.post_url,
+                                preview_url=cur.preview_url,
+                                extra=new_extra,
+                            )
+                    enriched.append(cur)
+                hits = enriched
+            return [h.to_dict() for h in hits]
+
+        try:
+            res = asyncio.run(_work())
+            self.done_signal.emit(self._file_path, res, "")
+        except EngineRateLimitedError as exc:
+            self.done_signal.emit(self._file_path, [], str(exc))
+        except Exception as exc:
+            self.done_signal.emit(self._file_path, [], str(exc))
 
 
 class OrcaRefreshThread(QThread):
@@ -602,6 +751,7 @@ class AcgTracerPcWindow(QMainWindow):
         self._orca_refresh_worker: OrcaRefreshThread | None = None
         self._orca_dispatch_worker: OrcaDispatchThread | None = None
         self._hd_worker: HdDownloadThread | None = None
+        self._single_ascii2d_worker: SingleAscii2dThread | None = None
         self._social_action_worker: SocialActionThread | None = None
         self._social_login_worker: SocialBrowserLoginThread | None = None
         self._social_login_wait_event: threading.Event | None = None
@@ -633,10 +783,13 @@ class AcgTracerPcWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         if self._batch_worker is not None and self._batch_worker.isRunning():
             self._batch_worker.request_pause()
+        if self._single_ascii2d_worker is not None and self._single_ascii2d_worker.isRunning():
+            self._single_ascii2d_worker.request_cancel()
         if self._social_login_cancel_event is not None:
             self._social_login_cancel_event.set()
         for w in (
             self._batch_worker,
+            self._single_ascii2d_worker,
             self._orca_refresh_worker,
             self._orca_dispatch_worker,
             self._hd_worker,
@@ -765,6 +918,23 @@ class AcgTracerPcWindow(QMainWindow):
         self.tabs.addTab(self._build_settings_tab(), "3. 引擎与代理设置")
         main_layout.addWidget(self.tabs, 1)
 
+        sb = self.statusBar()
+        sb.setSizeGripEnabled(False)
+        self.notice_label = QLabel("💬 就绪 · 操作消息与引擎提醒将显示在此处，不会覆盖上方进度")
+        self.notice_label.setObjectName("noticeLabel")
+        sb.addWidget(self.notice_label, 1)
+
+    def _show_notice(self, message: str, level: str = "info") -> None:
+        colors = {
+            "info": "#B9C7F0",
+            "success": "#7EE2B8",
+            "warn": "#FFD099",
+            "error": "#FF9B9B",
+        }
+        color = colors.get(level, "#B9C7F0")
+        self.notice_label.setStyleSheet(f"color: {color}; font-size: 12px;")
+        self.notice_label.setText(message)
+
     def _build_results_tab(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -884,8 +1054,10 @@ class AcgTracerPcWindow(QMainWindow):
         btn_mark_unmatched.clicked.connect(lambda: self._override_selected_tier("UNMATCHED"))
         self.btn_download_hd = QPushButton("⬇ 下载高清原图")
         self.btn_download_hd.clicked.connect(self._download_selected_hd)
-        self.btn_open_ascii2d = QPushButton("🌐 Ascii2d 网页")
-        self.btn_open_ascii2d.setToolTip("自动复制选中原图到剪贴板并打开 Ascii2d 网页（可直接 Ctrl+V 粘贴查图）")
+        self.btn_open_ascii2d = QPushButton("🌐 Ascii2d 搜此图")
+        self.btn_open_ascii2d.setToolTip(
+            "自动在可见浏览器上传当前原图至 Ascii2d 并回填结果；批搜运行中则复制原图路径供网页「选择文件」Ctrl+V 上传"
+        )
         self.btn_open_ascii2d.clicked.connect(self._open_selected_in_ascii2d)
         btn_open_folder = QPushButton("打开所在文件夹")
         btn_open_folder.clicked.connect(self._reveal_selected_file)
@@ -1359,19 +1531,27 @@ class AcgTracerPcWindow(QMainWindow):
     def _on_human_verify_requested(self, site_name: str, message: str) -> None:
         self.human_verify_label.setText(f"🔐 {message}")
         self.human_verify_banner.show()
-        self.stats_label.setText(f"等待人工验证 [{site_name}]：请在弹出的浏览器窗口中点击验证后点下方「继续」")
+        self._show_notice(f"🔐 等待人工验证 [{site_name}]：请在弹出的浏览器窗口完成验证", "warn")
         QApplication.beep()
         QApplication.alert(self)
 
+    def _on_human_verify_resolved(self, site_name: str) -> None:
+        self.human_verify_banner.hide()
+        self._show_notice(f"✅ {site_name} 人机验证已通过，正在自动继续查图...", "success")
+
     def _on_verify_continue(self) -> None:
         self.human_verify_banner.hide()
-        if self._batch_worker is not None:
+        if self._batch_worker is not None and self._batch_worker.isRunning():
             self._batch_worker.resolve_human_verify(True)
+        if self._single_ascii2d_worker is not None and self._single_ascii2d_worker.isRunning():
+            self._single_ascii2d_worker.resolve_human_verify(True)
 
     def _on_verify_skip(self) -> None:
         self.human_verify_banner.hide()
-        if self._batch_worker is not None:
+        if self._batch_worker is not None and self._batch_worker.isRunning():
             self._batch_worker.resolve_human_verify(False)
+        if self._single_ascii2d_worker is not None and self._single_ascii2d_worker.isRunning():
+            self._single_ascii2d_worker.resolve_human_verify(False)
 
     def _launch_batch_worker(
         self,
@@ -1407,6 +1587,7 @@ class AcgTracerPcWindow(QMainWindow):
         )
         self._batch_worker.progress_signal.connect(self._on_batch_progress)
         self._batch_worker.human_verify_signal.connect(self._on_human_verify_requested)
+        self._batch_worker.human_verify_resolved_signal.connect(self._on_human_verify_resolved)
         self._batch_worker.finished_signal.connect(self._on_batch_finished)
         self._batch_worker.error_signal.connect(self._on_batch_error)
         self._batch_worker.start()
@@ -1458,7 +1639,7 @@ class AcgTracerPcWindow(QMainWindow):
         if self._batch_worker is not None:
             self._batch_worker.request_pause()
             self.btn_pause.setEnabled(False)
-            self.stats_label.setText("正在保存断点并暂停...")
+            self._show_notice("⏸ 正在保存断点并暂停...", "warn")
 
     def _on_batch_progress(self, prog: BatchProgress) -> None:
         if prog.run_id:
@@ -1500,11 +1681,13 @@ class AcgTracerPcWindow(QMainWindow):
                 self.quota_alert_banner.hide()
 
         alert_note = prog.notice or (prog.saucenao_alert if not (prog.saucenao_exhausted or prog.saucenao_paused) else "")
-        note = f" · {alert_note}" if alert_note else ""
         cur = f" [{prog.current_file}]" if prog.current_file else ""
         self.stats_label.setText(
-            f"{prog.stage}{cur}: {prog.completed}/{prog.total} | 🟢{prog.matched} 🟡{prog.ambiguous} 🤖{prog.ai_local} 🔴{prog.unmatched}{note}"
+            f"{prog.stage}{cur}: {prog.completed}/{prog.total} | 🟢{prog.matched} 🟡{prog.ambiguous} 🤖{prog.ai_local} 🔴{prog.unmatched}"
         )
+        if alert_note:
+            lvl = "warn" if any(k in alert_note for k in ("验证", "停用", "用尽", "跳过", "失败")) else "info"
+            self._show_notice(alert_note, lvl)
 
     def _on_batch_finished(self, run_id: str, items: list[StoredBatchItem], bundle: BundlePaths) -> None:
         if self._live_refresh_timer.isActive():
@@ -1690,7 +1873,7 @@ class AcgTracerPcWindow(QMainWindow):
         cb = QApplication.clipboard()
         if cb is not None:
             cb.setText(clean)
-        self.stats_label.setText(f"✅ 已复制{label}: {clean}")
+        self._show_notice(f"✅ 已复制{label}: {clean}", "success")
 
     def _open_selected_origin(self) -> None:
         if self._sel_origin_url:
@@ -2008,7 +2191,7 @@ class AcgTracerPcWindow(QMainWindow):
         self.btn_social_login_confirm.show()
         self.btn_social_login_cancel.show()
         label = "Pixiv" if platform == "pixiv" else "X"
-        self.stats_label.setText(f"已弹出 {label} 登录窗口，请在浏览器中完成登录后点击设置页「✅ 我已完成浏览器登录，保存」")
+        self._show_notice(f"🌐 已弹出 {label} 登录窗口，完成后请点击设置页「✅ 我已完成浏览器登录，保存」", "info")
         self._social_login_worker = SocialBrowserLoginThread(
             platform=platform,
             proxy_url=self.proxy_edit.text().strip(),
@@ -2035,7 +2218,7 @@ class AcgTracerPcWindow(QMainWindow):
         self.btn_social_login_cancel.hide()
 
         if res.get("cancelled"):
-            self.stats_label.setText("已取消浏览器登录")
+            self._show_notice("已取消浏览器登录", "info")
             return
         if not res.get("ok"):
             QMessageBox.warning(self, "登录同步未完成", str(res.get("error") or "未能检测到登录 Cookie"))
@@ -2194,17 +2377,112 @@ class AcgTracerPcWindow(QMainWindow):
 
     def _open_selected_in_ascii2d(self) -> None:
         it = self._selected_item()
-        if it is not None:
-            pix = QPixmap(it.file_path)
+        if it is None:
+            QDesktopServices.openUrl(QUrl("https://ascii2d.net/"))
+            self._show_notice("已打开 Ascii2d 网页（请先在左侧选中图片后再点「🌐 Ascii2d 搜此图」）", "info")
+            return
+
+        batch_busy = self._batch_worker is not None and self._batch_worker.isRunning()
+        single_busy = self._single_ascii2d_worker is not None and self._single_ascii2d_worker.isRunning()
+        if batch_busy or single_busy:
             cb = QApplication.clipboard()
-            if cb is not None and not pix.isNull():
-                cb.setPixmap(pix)
-            self.stats_label.setText(
-                f"已复制「{it.file_name}」到剪贴板并打开 Ascii2d 网页（在页面中可直接粘贴或拖入查图）"
+            if cb is not None:
+                cb.setText(str(Path(it.file_path)))
+            QDesktopServices.openUrl(QUrl("https://ascii2d.net/"))
+            self._show_notice(
+                f"📋 已复制原图路径并打开 Ascii2d（点击网页「选择文件」后按 Ctrl+V 回车即可上传）：{it.file_name}",
+                "info",
             )
-        else:
-            self.stats_label.setText("已打开 Ascii2d 网页（可在左侧选中图片后点击本按钮自动复制原图）")
-        QDesktopServices.openUrl(QUrl("https://ascii2d.net/"))
+            return
+
+        self._sync_settings_to_config(include_orca=False)
+        self.btn_open_ascii2d.setEnabled(False)
+        self.btn_open_ascii2d.setText("⏳ Ascii2d 搜图中...")
+        self._show_notice(
+            f"🌐 正在打开 Ascii2d 自动上传「{it.file_name}」（如弹出人机验证勾选一次即可）...",
+            "info",
+        )
+        self._single_ascii2d_worker = SingleAscii2dThread(
+            file_path=it.file_path,
+            dhash_hex=it.dhash_hex,
+            proxy_url=self.proxy_edit.text().strip(),
+            enrich_metadata=self.chk_enrich_filename.isChecked(),
+            pixiv_phpsessid=normalize_pixiv_phpsessid(self.pixiv_sess_edit.text()),
+            max_hamming=self.config.thumbnail_max_hamming,
+        )
+        self._single_ascii2d_worker.human_verify_signal.connect(self._on_human_verify_requested)
+        self._single_ascii2d_worker.human_verify_resolved_signal.connect(self._on_human_verify_resolved)
+        self._single_ascii2d_worker.done_signal.connect(self._on_single_ascii2d_done)
+        self._single_ascii2d_worker.start()
+
+    def _on_single_ascii2d_done(self, file_path: str, hits_dicts: list[dict[str, Any]], error_msg: str) -> None:
+        self.btn_open_ascii2d.setEnabled(True)
+        self.btn_open_ascii2d.setText("🌐 Ascii2d 搜此图")
+        self.human_verify_banner.hide()
+
+        if error_msg:
+            if "未能启动" in error_msg:
+                cb = QApplication.clipboard()
+                if cb is not None:
+                    cb.setText(str(Path(file_path)))
+                QDesktopServices.openUrl(QUrl("https://ascii2d.net/"))
+                self._show_notice(
+                    f"⚠️ 浏览器启动失败，已复制原图路径并打开 Ascii2d（点「选择文件」Ctrl+V 上传）：{error_msg}",
+                    "warn",
+                )
+            else:
+                self._show_notice(f"⚠️ {error_msg}", "warn")
+            return
+
+        if not hits_dicts:
+            self._show_notice("Ascii2d 未返回有效候选来源", "warn")
+            return
+
+        it = self._items_by_path.get(file_path) or next(
+            (x for x in self.current_items if x.file_path == file_path),
+            None,
+        )
+        if it is None:
+            self._show_notice(f"✅ Ascii2d 返回 {len(hits_dicts)} 条候选", "success")
+            return
+
+        from core.filename_parser import FilenameClue
+
+        existing = list(it.engine_hits)
+        seen = {(d.get("engine"), d.get("source_url"), d.get("title")) for d in existing}
+        for hd in hits_dicts:
+            k = (hd.get("engine"), hd.get("source_url"), hd.get("title"))
+            if k not in seen:
+                seen.add(k)
+                existing.append(hd)
+
+        hits_objs = [EngineHit.from_dict(d) for d in existing]
+        clue = FilenameClue.from_dict(it.filename_clue)
+        scored = score_image(hits_objs, it.ai_local_note, clue)
+        scored_dict = scored.to_dict()
+        it.engine_hits = existing
+        it.scored = scored_dict
+        self._items_by_path[it.file_path] = it
+        self.current_items = list(self._items_by_path.values())
+
+        store = PcTracerStore(self.config.db_path)
+        try:
+            if self.current_run_id:
+                store.save_item_result(self.current_run_id, it.file_path, "done", existing, scored_dict)
+            dhash_int = int(it.dhash_hex, 16) if it.dhash_hex else 0
+            store.save_cache(it.sha256, dhash_int, existing, scored_dict)
+        finally:
+            store.close()
+
+        if self.current_bundle is not None:
+            self.current_bundle = generate_handoff_bundle(
+                self.current_run_id,
+                self.current_items,
+                self.current_bundle.output_dir,
+            )
+        self._reload_table()
+        self._on_table_selection_changed()
+        self._show_notice(f"✅ Ascii2d 搜图完成：{len(hits_dicts)} 条候选，当前判定：{scored.tier}", "success")
 
     def _reveal_selected_file(self) -> None:
         it = self._selected_item()

@@ -1560,3 +1560,182 @@ def test_pixiv_next_data_csrf_and_auth_state_parsing():
         ]
     )
     assert best_sess == "123456_main"
+
+
+def test_ascii2d_registered_detail_and_live_browser_streaming(tmp_path):
+    # 1. Registered detail (<a> link, plain text without <a>, and pixiv.net/i/<id>)
+    html_cases = [
+        """
+        <div class="item-box">
+          <div class="image-box"><img src="/thumbnail/thumb1.png"/></div>
+          <div class="detail-box"><div class="external">
+            <p>登録された詳細</p>
+            <p><a href="https://www.pixiv.net/artworks/127222077">pixiv_illust_127222077</a></p>
+          </div></div>
+        </div>
+        """,
+        """
+        <div class="item-box">
+          <div class="image-box"><img src="/thumbnail/thumb2.png"/></div>
+          <div class="detail-box"><div class="external">
+            <p>登録された詳細</p>
+            <p><a href="/some/internal">pixiv_illust_127222077</a></p>
+          </div></div>
+        </div>
+        """,
+        """
+        <div class="item-box">
+          <div class="image-box"><img src="/thumbnail/thumb3.png"/></div>
+          <div class="detail-box"><h6>
+            <a href="https://www.pixiv.net/i/127222077">Illustration</a>
+          </h6></div>
+        </div>
+        """,
+    ]
+    for case_html in html_cases:
+        parsed = _parse_ascii2d_html(case_html, "https://ascii2d.net/search/color/deadbeef", limit=5)
+        assert len(parsed) == 1
+        assert parsed[0].source_url == "https://www.pixiv.net/artworks/127222077"
+        assert parsed[0].extra.get("pid") == "127222077"
+        assert parsed[0].extra.get("ascii2d_rank") == 0
+        assert score_image(parsed).tier == "MATCHED"
+
+    # 2. Challenge detection (ja/zh titles, _cf_chl_opt, and normal page NOT flagged)
+    assert is_human_challenge_html("しばらくお待ちください...", "<html></html>") is True
+    assert is_human_challenge_html("请稍候...", "<html></html>") is True
+    assert is_human_challenge_html("Ascii2d", "<script>window._cf_chl_opt={};</script>") is True
+    assert (
+        is_human_challenge_html(
+            "二次元画像詳細検索",
+            '<script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script>',
+        )
+        is False
+    )
+
+    # 3. Live streaming Ascii2d worker processes Stage-1 unresolved items immediately
+    in_dir = tmp_path / "stream_in"
+    out_dir = tmp_path / "stream_out"
+    in_dir.mkdir(parents=True)
+    img_path = in_dir / "unknown.png"
+    _make_gradient_image((160, 160), reverse=False).save(img_path, format="PNG")
+
+    cfg = PcTracerConfig(
+        db_path=str(tmp_path / "stream.db"),
+        enabled_fast_engines=["ascii2d"],
+        enable_browser_fallback=True,
+        enabled_browser_engines=["ascii2d"],
+        enable_thumbnail_dhash_verify=False,
+        enrich_filename_metadata=False,
+    )
+    store = PcTracerStore(cfg.db_path)
+
+    class _DummyAscii2dBrowser:
+        def __init__(self, **_kwargs):
+            self.called_paths = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def search_ascii2d(self, image_path, limit=6, orig_dhash=0, max_hamming=12):
+            self.called_paths.append(str(image_path))
+            return [
+                EngineHit(
+                    engine="Ascii2d",
+                    title="Found Artwork",
+                    artist="Mika",
+                    source_url="https://www.pixiv.net/artworks/127222077",
+                    extra={"pid": "127222077", "author_id": "1039353", "ascii2d_rank": 0},
+                )
+            ]
+
+    async def _fast_cf(*_args, **_kwargs):
+        raise EngineRateLimitedError("Ascii2d Cloudflare", is_daily_limit=True)
+
+    emitted_stages: list[str] = []
+    runner = BatchSearchRunner(cfg, store)
+    try:
+        with (
+            patch("core.batch_engine.search_ascii2d", side_effect=_fast_cf),
+            patch("core.batch_engine.PlaywrightFallbackSearcher", _DummyAscii2dBrowser),
+        ):
+            _, items = asyncio.run(
+                runner.run([in_dir], out_dir, on_progress=lambda p: emitted_stages.append(p.stage))
+            )
+        assert len(items) == 1
+        assert items[0].scored["tier"] == "MATCHED"
+        assert items[0].scored["best_engine"] == "Ascii2d"
+        assert items[0].scored["best_pid"] == "127222077"
+        assert "Ascii2d 浏览器补搜中" in emitted_stages
+    finally:
+        store.close()
+
+
+def test_gui_notice_bar_preserves_progress_and_ascii2d_path_fallback(tmp_path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from ui.main_window import AcgTracerPcWindow
+
+    app = QApplication.instance() or QApplication([])
+    cfg = PcTracerConfig(db_path=str(tmp_path / "notice_gui.db"), auto_check_follow_status=False)
+    win = AcgTracerPcWindow(config=cfg, auto_refresh_orca=False)
+
+    assert hasattr(win, "notice_label")
+    assert "搜此图" in win.btn_open_ascii2d.text()
+
+    pix_path = _make_png(tmp_path / "001_demo.png", size=(120, 120))
+    demo_item = StoredBatchItem(
+        run_id="run_notice",
+        file_path=str(pix_path.resolve()),
+        file_name=pix_path.name,
+        file_size=100,
+        width=120,
+        height=120,
+        sha256="sha_notice",
+        dhash_hex="1",
+        duplicate_of=None,
+        ai_local_note="",
+        filename_clue={},
+        status="done",
+        engine_hits=[],
+        scored={"tier": "AMBIGUOUS", "best_engine": "Trace.moe", "best_pid": "127222077"},
+    )
+    win._on_batch_progress(
+        BatchProgress(
+            stage="快速引擎批搜中",
+            completed=10,
+            total=100,
+            matched=6,
+            ambiguous=3,
+            ai_local=0,
+            unmatched=1,
+            current_file="demo.jpg",
+            notice="Ascii2d 提示",
+            updated_items=[demo_item],
+        )
+    )
+    assert "10/100" in win.stats_label.text()
+    assert "Ascii2d 提示" not in win.stats_label.text()
+    assert "Ascii2d 提示" in win.notice_label.text()
+
+    win.table.selectRow(0)
+    app.processEvents()
+    win._copy_detail_field("PID", "127222077")
+    assert "10/100" in win.stats_label.text()
+    assert "127222077" in win.notice_label.text()
+
+    opened_urls: list[str] = []
+    win._batch_worker = SimpleNamespace(isRunning=lambda: True)
+    try:
+        with patch("ui.main_window.QDesktopServices.openUrl", side_effect=lambda u: opened_urls.append(u.toString()) or True):
+            win._open_selected_in_ascii2d()
+        assert QApplication.clipboard().text() == str(pix_path.resolve())
+        assert "10/100" in win.stats_label.text()
+        assert "选择文件" in win.notice_label.text() and "Ctrl+V" in win.notice_label.text()
+        assert opened_urls == ["https://ascii2d.net/"]
+    finally:
+        win._batch_worker = None
+        win.close()
+        app.processEvents()

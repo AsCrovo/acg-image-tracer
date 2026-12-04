@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from playwright.async_api import Browser, Playwright, async_playwright
 
+from ..config import APP_DIR
+from ..verifier import classify_thumbnail_match
 from .fast_engines import (
     EngineHit,
     EngineRateLimitedError,
@@ -20,23 +24,35 @@ from .fast_engines import (
 logger = logging.getLogger(__name__)
 
 HumanVerifyCallback = Callable[[str, str], Awaitable[bool]]
+ASCII2D_PROFILE_DIR = APP_DIR / "ascii2d_browser_profile"
 
 
 def is_human_challenge_html(title: str, html_snippet: str) -> bool:
     """Detect whether the current page is showing an interactive Cloudflare / human-verification gate."""
     t = (title or "").strip().lower()
-    if (
-        "just a moment" in t
-        or "attention required" in t
-        or "verify you are human" in t
+    if any(
+        tok in t
+        for tok in (
+            "just a moment",
+            "attention required",
+            "verify you are human",
+            "one more step",
+            "しばらくお待ちください",
+            "请稍候",
+            "稍等",
+        )
     ):
         return True
-    h = (html_snippet or "")[:4000]
+    h = (html_snippet or "")[:6000]
     markers = (
         "challenges.cloudflare.com",
         'id="challenge-form"',
+        'id="challenge-running"',
         "cf-turnstile",
+        "_cf_chl_opt",
         "Enable JavaScript and cookies to continue",
+        "Verify you are human",
+        "人間であることを確認",
     )
     return any(m in h for m in markers)
 
@@ -52,10 +68,14 @@ class PlaywrightFallbackSearcher:
         proxy_url: str = "",
         headless: bool = True,
         on_human_verify: HumanVerifyCallback | None = None,
+        launch_main_browser: bool = True,
+        on_human_verify_resolved: Callable[[str], None] | None = None,
     ) -> None:
         self.proxy_url = proxy_url.strip()
         self.headless = headless
         self.on_human_verify = on_human_verify
+        self.launch_main_browser = launch_main_browser
+        self.on_human_verify_resolved = on_human_verify_resolved
         self._pw: Playwright | None = None
         self._browser: Browser | None = None
         self._ascii2d_ctx: Any = None
@@ -63,6 +83,8 @@ class PlaywrightFallbackSearcher:
 
     async def __aenter__(self) -> PlaywrightFallbackSearcher:
         self._pw = await async_playwright().start()
+        if not self.launch_main_browser:
+            return self
         launch_errors: list[str] = []
         proxy_cfg = {"server": self.proxy_url} if self.proxy_url else None
 
@@ -99,9 +121,38 @@ class PlaywrightFallbackSearcher:
             await self._pw.stop()
             self._pw = None
 
+    async def _ensure_ascii2d_page(self) -> Any:
+        if self._ascii2d_page is not None:
+            try:
+                if not self._ascii2d_page.is_closed():
+                    return self._ascii2d_page
+            except Exception:
+                pass
+            self._ascii2d_page = None
+        if self._pw is None:
+            raise RuntimeError("Playwright 尚未初始化")
+        ASCII2D_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+        proxy_cfg = {"server": self.proxy_url} if self.proxy_url else None
+        attempts = [
+            ("chromium", {"channel": "chrome", "headless": False, "proxy": proxy_cfg, "locale": "ja-JP"}),
+            ("chromium", {"channel": "msedge", "headless": False, "proxy": proxy_cfg, "locale": "ja-JP"}),
+            ("firefox", {"headless": False, "proxy": proxy_cfg, "locale": "ja-JP"}),
+        ]
+        errors: list[str] = []
+        for eng, opts in attempts:
+            clean_opts = {k: v for k, v in opts.items() if v is not None}
+            try:
+                launcher = getattr(self._pw, eng)
+                self._ascii2d_ctx = await launcher.launch_persistent_context(str(ASCII2D_PROFILE_DIR), **clean_opts)
+                self._ascii2d_page = self._ascii2d_ctx.pages[0] if self._ascii2d_ctx.pages else await self._ascii2d_ctx.new_page()
+                return self._ascii2d_page
+            except Exception as exc:
+                errors.append(f"{eng}: {exc}")
+        raise RuntimeError("未能启动 Ascii2d 浏览器窗口: " + " | ".join(errors))
+
     async def _ensure_human_verified(self, page: Any, site_name: str) -> None:
         title = await page.title()
-        snippet = (await page.content())[:4000]
+        snippet = (await page.content())[:6000]
         for _attempt in range(3):
             if not is_human_challenge_html(title, snippet):
                 return
@@ -114,21 +165,47 @@ class PlaywrightFallbackSearcher:
                     f"{site_name} 需要人工完成人机验证（当前非交互模式已跳过）",
                     is_daily_limit=True,
                 )
-            proceed = await self.on_human_verify(
-                site_name,
-                f"{site_name} 触发了人机验证，请在前台弹出的浏览器窗口中手动点击完成验证，然后再点击「✅ 我已完成验证，继续」。",
-            )
+
+            msg = f"{site_name} 触发了人机验证，请在前台弹出的浏览器窗口中手动点击完成验证（完成后程序会自动识别，也可点击「✅ 我已完成验证，继续」）。"
+            verify_task = asyncio.create_task(self.on_human_verify(site_name, msg))
+            if hasattr(page, "url"):
+                async def _poll_resolved() -> bool:
+                    while True:
+                        await asyncio.sleep(1.0)
+                        try:
+                            if callable(getattr(page, "is_closed", None)) and page.is_closed():
+                                return False
+                            t_now = await page.title()
+                            s_now = (await page.content())[:6000]
+                            if t_now and not is_human_challenge_html(t_now, s_now):
+                                return True
+                        except Exception:
+                            continue
+
+                poll_task = asyncio.create_task(_poll_resolved())
+                done, pending = await asyncio.wait({verify_task, poll_task}, return_when=asyncio.FIRST_COMPLETED)
+                for p_task in pending:
+                    p_task.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await p_task
+                proceed = bool(next(iter(done)).result())
+            else:
+                proceed = bool(await verify_task)
+
             if not proceed:
                 raise EngineRateLimitedError(
                     f"用户跳过本批 {site_name} 浏览器补搜",
                     is_daily_limit=True,
                 )
+            if self.on_human_verify_resolved is not None:
+                with suppress(Exception):
+                    self.on_human_verify_resolved(site_name)
             try:
                 await page.wait_for_load_state("domcontentloaded", timeout=10_000)
             except Exception:
                 pass
             title = await page.title()
-            snippet = (await page.content())[:4000]
+            snippet = (await page.content())[:6000]
 
         if is_human_challenge_html(title, snippet):
             raise EngineRateLimitedError(
@@ -137,38 +214,48 @@ class PlaywrightFallbackSearcher:
             )
 
     async def _upload_and_submit_ascii2d(self, page: Any, img_bytes: bytes) -> None:
-        file_input = page.locator("#file-form input[type='file'], input[type='file']").first
+        file_input = page.locator("input#file-form, #file_upload input[type='file'], input[type='file']").first
         await file_input.set_input_files(
             files=[{"name": "query.jpg", "mimeType": "image/jpeg", "buffer": img_bytes}]
         )
-        async with page.expect_navigation(timeout=25_000):
-            await page.evaluate(
-                """
-                () => {
-                  const inp = document.querySelector("#file-form input[type='file'], input[type='file']");
-                  const form = inp ? (inp.form || inp.closest('form')) : document.querySelector('#file-form, form');
-                  if (!form) return;
-                  const btn = form.querySelector("button[type='submit'], input[type='submit']");
-                  if (typeof form.requestSubmit === 'function') {
-                    btn ? form.requestSubmit(btn) : form.requestSubmit();
-                  } else if (btn) {
-                    btn.click();
-                  } else {
-                    form.submit();
-                  }
-                }
-                """
-            )
-        await page.wait_for_load_state("domcontentloaded", timeout=15_000)
+        try:
+            async with page.expect_navigation(timeout=20_000):
+                await page.evaluate(
+                    """
+                    () => {
+                      const inp = document.querySelector("input#file-form, #file_upload input[type='file'], input[type='file']");
+                      const form = inp ? (inp.form || inp.closest('form')) : document.querySelector('#file_upload, form');
+                      if (!form) return;
+                      const btn = form.querySelector("button[type='submit'], button[name='search'], input[type='submit']");
+                      if (btn) {
+                        btn.click();
+                      } else if (typeof form.requestSubmit === 'function') {
+                        form.requestSubmit();
+                      } else {
+                        form.submit();
+                      }
+                    }
+                    """
+                )
+        except Exception:
+            pass
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=12_000)
+        except Exception:
+            pass
+        await asyncio.sleep(0.4)
 
-    async def search_ascii2d(self, image_path: Path, limit: int = 6) -> list[EngineHit]:
-        if self._browser is None:
+    async def search_ascii2d(
+        self,
+        image_path: Path,
+        limit: int = 6,
+        orig_dhash: int = 0,
+        max_hamming: int = 12,
+    ) -> list[EngineHit]:
+        if self._pw is None:
             return []
         img_bytes = prepare_upload_jpeg(image_path, max_side=1280, quality=86)
-        if self._ascii2d_ctx is None or self._ascii2d_page is None:
-            self._ascii2d_ctx = await self._browser.new_context(locale="ja-JP")
-            self._ascii2d_page = await self._ascii2d_ctx.new_page()
-        page = self._ascii2d_page
+        page = await self._ensure_ascii2d_page()
 
         try:
             await page.goto("https://ascii2d.net/", wait_until="domcontentloaded", timeout=25_000)
@@ -177,31 +264,68 @@ class PlaywrightFallbackSearcher:
             await self._upload_and_submit_ascii2d(page, img_bytes)
             await self._ensure_human_verified(page, "Ascii2d")
 
-            if "/search/" not in (page.url or ""):
+            cur_url = str(page.url or "")
+            if "/search/color/" not in cur_url and "/search/bovw/" not in cur_url:
+                await page.goto("https://ascii2d.net/", wait_until="domcontentloaded", timeout=25_000)
+                await self._ensure_human_verified(page, "Ascii2d")
                 await self._upload_and_submit_ascii2d(page, img_bytes)
                 await self._ensure_human_verified(page, "Ascii2d")
+                cur_url = str(page.url or "")
 
-            color_url = str(page.url or "")
-            color_limit = max(2, limit // 2) if "/color/" in color_url else limit
+            if "/search/color/" not in cur_url and "/search/bovw/" not in cur_url:
+                return []
+
+            color_limit = max(3, limit // 2) if "/search/color/" in cur_url else limit
             merged: list[EngineHit] = []
             seen_urls: set[str] = set()
-            for hit in _parse_ascii2d_html(await page.content(), color_url, limit=color_limit, mode="color"):
+            for hit in _parse_ascii2d_html(await page.content(), cur_url, limit=color_limit, mode="color"):
                 key = hit.source_url or hit.title
                 if key and key not in seen_urls:
                     seen_urls.add(key)
                     merged.append(hit)
 
-            if "/color/" in color_url:
-                bovw_url = color_url.replace("/color/", "/bovw/")
+            if "/search/color/" in cur_url:
+                bovw_url = cur_url.replace("/search/color/", "/search/bovw/")
                 await page.goto(bovw_url, wait_until="domcontentloaded", timeout=25_000)
                 await self._ensure_human_verified(page, "Ascii2d")
-                for hit in _parse_ascii2d_html(await page.content(), str(page.url or bovw_url), limit=limit, mode="bovw"):
+                for hit in _parse_ascii2d_html(
+                    await page.content(), str(page.url or bovw_url), limit=limit, mode="bovw"
+                ):
                     key = hit.source_url or hit.title
                     if key and key not in seen_urls:
                         seen_urls.add(key)
                         merged.append(hit)
                         if len(merged) >= limit:
                             break
+
+            if orig_dhash != 0 and merged and hasattr(page, "request"):
+                checked = 0
+                for hit in merged:
+                    thumb = hit.preview_url.strip()
+                    if not thumb.startswith(("http://", "https://")):
+                        continue
+                    checked += 1
+                    try:
+                        resp = await page.request.get(thumb, timeout=5000)
+                        if resp.ok:
+                            verdict = classify_thumbnail_match(
+                                orig_dhash=orig_dhash,
+                                thumb_bytes=await resp.body(),
+                                max_hamming=max_hamming,
+                            )
+                            if verdict is not None:
+                                dist, verified, rejected = verdict
+                                hit.extra = dict(hit.extra or {})
+                                hit.extra["thumb_dhash_dist"] = dist
+                                if verified:
+                                    hit.extra["thumb_verified"] = True
+                                elif rejected:
+                                    hit.extra["visual_rejected"] = True
+                    except Exception:
+                        pass
+                    if checked >= 4:
+                        break
+
             return merged[:limit]
         except EngineRateLimitedError:
             raise

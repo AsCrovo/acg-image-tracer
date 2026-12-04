@@ -427,15 +427,19 @@ async def resolve_pixiv_author_by_pid(pid: str, phpsessid: str = "", proxy_url: 
     headers = {"Referer": f"https://www.pixiv.net/artworks/{pid}", "Accept": "application/json"}
     if sess:
         headers["Cookie"] = f"PHPSESSID={sess}"
-    async with _build_client(proxy_url) as client:
-        resp = await client.get(f"https://www.pixiv.net/ajax/illust/{pid}", headers=headers)
-        if resp.status_code != 200:
-            return "", ""
-        data = resp.json()
-        body = data.get("body") or {}
-        if data.get("error") or not isinstance(body, dict):
-            return "", ""
-        return str(body.get("userId") or "").strip(), str(body.get("userName") or "").strip()
+    try:
+        async with _build_client(proxy_url) as client:
+            resp = await client.get(f"https://www.pixiv.net/ajax/illust/{pid}", headers=headers)
+            if resp.status_code != 200:
+                return "", ""
+            data = resp.json()
+            body = data.get("body") or {}
+            if data.get("error") or not isinstance(body, dict):
+                return "", ""
+            return str(body.get("userId") or "").strip(), str(body.get("userName") or "").strip()
+    except Exception as exc:
+        logger.debug("resolve_pixiv_author_by_pid failed for %s: %s", pid, exc)
+        return "", ""
 
 
 async def check_pixiv_follow(user_id: str, phpsessid: str, proxy_url: str = "") -> dict[str, Any]:

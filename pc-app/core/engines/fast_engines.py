@@ -647,29 +647,91 @@ def _parse_ascii2d_html(
         detail = box.select_one("div.detail-box")
         if detail is None:
             continue
-        links = detail.select("h6 a[href^='http']") or detail.select("a[href^='http']")
-        if not links:
-            continue
-        title = links[0].get_text(" ", strip=True)
-        source_url = str(links[0].get("href") or "")
-        artist = links[1].get_text(" ", strip=True) if len(links) > 1 else ""
-        author_url = str(links[1].get("href") or "") if len(links) > 1 else ""
+        raw_links = (
+            detail.select("h6 a[href^='http']")
+            or detail.select("div.external a[href^='http']")
+            or detail.select("a[href^='http']")
+        )
+        links = [a for a in raw_links if "ascii2d.net" not in str(a.get("href") or "").lower()]
+
+        artist = ""
+        author_url = ""
+        if links:
+            title = links[0].get_text(" ", strip=True)
+            source_url = str(links[0].get("href") or "")
+            artist = links[1].get_text(" ", strip=True) if len(links) > 1 else ""
+            author_url = str(links[1].get("href") or "") if len(links) > 1 else ""
+        else:
+            # Handle plain-text registered details such as `登録された詳細 pixiv_illust_127222077`
+            detail_text = detail.get_text(" ", strip=True)
+            m_pix_reg = re.search(r"\bpixiv_illust_(\d+)\b", detail_text, re.IGNORECASE)
+            m_dan_reg = re.search(r"\bdanbooru_(\d+)\b", detail_text, re.IGNORECASE)
+            m_yan_reg = re.search(r"\byandere_(\d+)\b", detail_text, re.IGNORECASE)
+            m_xt_reg = re.search(
+                r"https?://(?:www\.)?(?:x|twitter)\.com/([A-Za-z0-9_]{1,30})/status/(\d+)",
+                detail_text,
+                re.IGNORECASE,
+            )
+            if m_pix_reg:
+                pid_num = m_pix_reg.group(1)
+                source_url = f"https://www.pixiv.net/artworks/{pid_num}"
+                title = f"pixiv_illust_{pid_num}"
+            elif m_dan_reg:
+                dan_id = m_dan_reg.group(1)
+                source_url = f"https://danbooru.donmai.us/posts/{dan_id}"
+                title = f"danbooru_{dan_id}"
+            elif m_yan_reg:
+                yan_id = m_yan_reg.group(1)
+                source_url = f"https://yande.re/post/show/{yan_id}"
+                title = f"yandere_{yan_id}"
+            elif m_xt_reg:
+                handle, status_id = m_xt_reg.group(1), m_xt_reg.group(2)
+                source_url = f"https://x.com/{handle}/status/{status_id}"
+                title = f"@{handle}"
+                artist = handle
+                author_url = f"https://x.com/{handle}"
+            else:
+                continue
+
+        # Canonicalize legacy Pixiv /i/<id>, /member_illust.php?illust_id=<id>, or /en/artworks/<id>
+        m_canon_pix = re.search(
+            r"pixiv\.net/(?:[a-z]{2}/)?(?:artworks/|i/|member_illust\.php\?[^#]*\billust_id=)(\d+)",
+            source_url,
+            re.IGNORECASE,
+        )
+        if m_canon_pix:
+            source_url = f"https://www.pixiv.net/artworks/{m_canon_pix.group(1)}"
+
         pid = ""
-        m_pid = re.search(r"pixiv\.net/(?:artworks/|member_illust\.php\?.*illust_id=)(\d+)|(?:x|twitter)\.com/[^/]+/status/(\d+)|donmai\.us/posts/(\d+)", source_url, re.IGNORECASE)
+        m_pid = re.search(
+            r"pixiv\.net/(?:[a-z]{2}/)?(?:artworks/|i/|member_illust\.php\?.*illust_id=)(\d+)|(?:x|twitter)\.com/[^/]+/status/(\d+)|donmai\.us/posts/(\d+)",
+            source_url,
+            re.IGNORECASE,
+        )
         if m_pid:
             pid = next((g for g in m_pid.groups() if g), "")
+        if not pid:
+            m_title_pix = re.search(r"\bpixiv_illust_(\d+)\b", title, re.IGNORECASE)
+            if m_title_pix:
+                pid = m_title_pix.group(1)
+
         author_id = ""
-        m_uid = re.search(r"pixiv\.net/(?:[a-z]{2}/)?users/(\d+)|member\.php\?[^#]*\bid=(\d+)|(?:x|twitter)\.com/([A-Za-z0-9_]{1,30})(?:[/?#]|$)", author_url, re.IGNORECASE)
+        m_uid = re.search(
+            r"pixiv\.net/(?:[a-z]{2}/)?users/(\d+)|member\.php\?[^#]*\bid=(\d+)|(?:x|twitter)\.com/([A-Za-z0-9_]{1,30})(?:[/?#]|$)",
+            author_url or source_url,
+            re.IGNORECASE,
+        )
         if m_uid:
             cand_id = next((g for g in m_uid.groups() if g), "")
-            if cand_id and cand_id.lower() not in {"i", "home", "search"}:
+            if cand_id and cand_id.lower() not in {"i", "home", "search", "artworks"}:
                 author_id = cand_id
+
         img = box.select_one("div.image-box img")
         thumb = ""
         if img and img.get("src"):
             src = str(img["src"])
             thumb = f"https://ascii2d.net{src}" if src.startswith("/") else src
-        a2_extra: dict[str, Any] = {"ascii2d_mode": mode}
+        a2_extra: dict[str, Any] = {"ascii2d_mode": mode, "ascii2d_rank": len(hits)}
         if pid:
             a2_extra["pid"] = pid
         if author_id:
@@ -704,7 +766,7 @@ async def search_ascii2d(
         )
         if _is_cloudflare_challenge(resp) or resp.status_code in (403, 503):
             raise EngineRateLimitedError(
-                "Ascii2d 触发 Cloudflare 人机验证，无法自动直连（可点右侧「🌐 Ascii2d 网页」在浏览器中手动查图）",
+                "Ascii2d 直连触发 Cloudflare 验证，遇到疑似/未找到项将自动弹出浏览器窗口供您验证并补搜",
                 is_daily_limit=True,
             )
         if resp.status_code == 429:
