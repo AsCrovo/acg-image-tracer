@@ -14,6 +14,7 @@ from playwright.async_api import Browser, Playwright, async_playwright
 
 from ..config import APP_DIR
 from ..verifier import classify_thumbnail_match
+from .chrome_bridge import open_system_chrome
 from .fast_engines import (
     EngineHit,
     EngineRateLimitedError,
@@ -70,16 +71,23 @@ class PlaywrightFallbackSearcher:
         on_human_verify: HumanVerifyCallback | None = None,
         launch_main_browser: bool = True,
         on_human_verify_resolved: Callable[[str], None] | None = None,
+        use_system_chrome: bool = True,
+        browser_executable: str = "",
+        profile_dir: Path | str | None = None,
     ) -> None:
         self.proxy_url = proxy_url.strip()
         self.headless = headless
         self.on_human_verify = on_human_verify
         self.launch_main_browser = launch_main_browser
         self.on_human_verify_resolved = on_human_verify_resolved
+        self.use_system_chrome = use_system_chrome
+        self.browser_executable = (browser_executable or "").strip()
+        self.profile_dir = Path(profile_dir) if profile_dir else ASCII2D_PROFILE_DIR
         self._pw: Playwright | None = None
         self._browser: Browser | None = None
         self._ascii2d_ctx: Any = None
         self._ascii2d_page: Any = None
+        self._ascii2d_bridge: Any = None
 
     async def __aenter__(self) -> PlaywrightFallbackSearcher:
         self._pw = await async_playwright().start()
@@ -107,6 +115,14 @@ class PlaywrightFallbackSearcher:
         return self
 
     async def __aexit__(self, *_args: Any) -> None:
+        if self._ascii2d_bridge is not None:
+            # Only closes the browser when we launched it; a pre-existing user
+            # window is merely detached from.
+            with suppress(Exception):
+                self._ascii2d_bridge.stop()
+            self._ascii2d_bridge = None
+            self._ascii2d_ctx = None
+            self._ascii2d_page = None
         if self._ascii2d_ctx is not None:
             try:
                 await self._ascii2d_ctx.close()
@@ -131,6 +147,15 @@ class PlaywrightFallbackSearcher:
             self._ascii2d_page = None
         if self._pw is None:
             raise RuntimeError("Playwright 尚未初始化")
+
+        if self.use_system_chrome:
+            bridge, bridge_error = await self._open_system_chrome_bridge()
+            if bridge is not None:
+                self._ascii2d_bridge = bridge
+                self._ascii2d_page = bridge.page
+                return self._ascii2d_page
+            logger.debug("系统 Chrome 桥接不可用，回退到 Playwright 内置浏览器: %s", bridge_error)
+
         ASCII2D_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
         proxy_cfg = {"server": self.proxy_url} if self.proxy_url else None
         attempts = [
@@ -150,9 +175,30 @@ class PlaywrightFallbackSearcher:
                 errors.append(f"{eng}: {exc}")
         raise RuntimeError("未能启动 Ascii2d 浏览器窗口: " + " | ".join(errors))
 
+    async def _open_system_chrome_bridge(self) -> tuple[Any | None, str]:
+        """Attach to the user's real Chrome/Edge through CDP (no headless flag, no sandbox bypass)."""
+        if self._pw is None:
+            return None, "Playwright 尚未初始化"
+        try:
+            bridge = await open_system_chrome(
+                self._pw,
+                profile_dir=self.profile_dir,
+                proxy_url=self.proxy_url,
+                executable=self.browser_executable,
+                start_url="https://ascii2d.net/",
+            )
+        except Exception as exc:
+            return None, str(exc)
+        if self.on_human_verify is not None:
+            # Fresh windows are focused once so the user sees where to verify;
+            # this is a visibility nicety, not an automation of the challenge.
+            with suppress(Exception):
+                await bridge.page.bring_to_front()
+        return bridge, ""
+
     async def _ensure_human_verified(self, page: Any, site_name: str) -> None:
         title = await page.title()
-        snippet = (await page.content())[:6000]
+        snippet = (await self._safe_content(page))[:6000]
         for _attempt in range(3):
             if not is_human_challenge_html(title, snippet):
                 return
@@ -176,7 +222,7 @@ class PlaywrightFallbackSearcher:
                             if callable(getattr(page, "is_closed", None)) and page.is_closed():
                                 return False
                             t_now = await page.title()
-                            s_now = (await page.content())[:6000]
+                            s_now = (await self._safe_content(page, attempts=2))[:6000]
                             if t_now and not is_human_challenge_html(t_now, s_now):
                                 return True
                         except Exception:
@@ -205,7 +251,7 @@ class PlaywrightFallbackSearcher:
             except Exception:
                 pass
             title = await page.title()
-            snippet = (await page.content())[:6000]
+            snippet = (await self._safe_content(page))[:6000]
 
         if is_human_challenge_html(title, snippet):
             raise EngineRateLimitedError(
@@ -213,13 +259,24 @@ class PlaywrightFallbackSearcher:
                 is_daily_limit=True,
             )
 
-    async def _upload_and_submit_ascii2d(self, page: Any, img_bytes: bytes) -> None:
+    async def _upload_and_submit_ascii2d(self, page: Any, img_bytes: bytes) -> str:
         file_input = page.locator("input#file-form, #file_upload input[type='file'], input[type='file']").first
         await file_input.set_input_files(
             files=[{"name": "query.jpg", "mimeType": "image/jpeg", "buffer": img_bytes}]
         )
-        try:
-            async with page.expect_navigation(timeout=20_000):
+        submit_mode = "auto"
+        # Depending on the uploaded payload ascii2d either self-submits on the
+        # file `change` event or waits for the search button. Probe briefly, then
+        # submit explicitly — never click after a navigation already started,
+        # because that races into "Execution context was destroyed".
+        deadline = asyncio.get_running_loop().time() + 1.5
+        while asyncio.get_running_loop().time() < deadline:
+            if "/search/" in str(getattr(page, "url", "") or ""):
+                break
+            await asyncio.sleep(0.15)
+        else:
+            submit_mode = "manual"
+            with suppress(Exception):
                 await page.evaluate(
                     """
                     () => {
@@ -237,13 +294,39 @@ class PlaywrightFallbackSearcher:
                     }
                     """
                 )
-        except Exception:
-            pass
         try:
-            await page.wait_for_load_state("domcontentloaded", timeout=12_000)
+            await page.wait_for_load_state("domcontentloaded", timeout=15_000)
         except Exception:
             pass
-        await asyncio.sleep(0.4)
+        logger.debug("Ascii2d 上传提交方式: %s url=%s", submit_mode, getattr(page, "url", ""))
+        return submit_mode
+
+    async def _settle_ascii2d_page(self, page: Any, timeout_sec: float = 20.0) -> bool:
+        """Wait until ascii2d shows a result body (nudging the load state while it commits)."""
+        deadline = asyncio.get_running_loop().time() + timeout_sec
+        while asyncio.get_running_loop().time() < deadline:
+            try:
+                url = str(getattr(page, "url", "") or "")
+                if "/search/color/" in url or "/search/bovw/" in url:
+                    html = await self._safe_content(page)
+                    if "item-box" in html:
+                        return True
+                else:
+                    with suppress(Exception):
+                        await page.wait_for_load_state("domcontentloaded", timeout=5_000)
+            except Exception:
+                pass
+            await asyncio.sleep(0.4)
+        return False
+
+    async def _safe_content(self, page: Any, attempts: int = 5) -> str:
+        """``page.content()`` throws while a navigation is committing; retry until it settles."""
+        for _ in range(max(1, attempts)):
+            try:
+                return await page.content()
+            except Exception:
+                await asyncio.sleep(0.5)
+        return ""
 
     async def search_ascii2d(
         self,
@@ -262,6 +345,7 @@ class PlaywrightFallbackSearcher:
             await self._ensure_human_verified(page, "Ascii2d")
 
             await self._upload_and_submit_ascii2d(page, img_bytes)
+            await self._settle_ascii2d_page(page)
             await self._ensure_human_verified(page, "Ascii2d")
 
             cur_url = str(page.url or "")
@@ -269,6 +353,7 @@ class PlaywrightFallbackSearcher:
                 await page.goto("https://ascii2d.net/", wait_until="domcontentloaded", timeout=25_000)
                 await self._ensure_human_verified(page, "Ascii2d")
                 await self._upload_and_submit_ascii2d(page, img_bytes)
+                await self._settle_ascii2d_page(page)
                 await self._ensure_human_verified(page, "Ascii2d")
                 cur_url = str(page.url or "")
 
@@ -278,7 +363,8 @@ class PlaywrightFallbackSearcher:
             color_limit = max(3, limit // 2) if "/search/color/" in cur_url else limit
             merged: list[EngineHit] = []
             seen_urls: set[str] = set()
-            for hit in _parse_ascii2d_html(await page.content(), cur_url, limit=color_limit, mode="color"):
+            color_html = await self._safe_content(page)
+            for hit in _parse_ascii2d_html(color_html, cur_url, limit=color_limit, mode="color"):
                 key = hit.source_url or hit.title
                 if key and key not in seen_urls:
                     seen_urls.add(key)
@@ -288,8 +374,10 @@ class PlaywrightFallbackSearcher:
                 bovw_url = cur_url.replace("/search/color/", "/search/bovw/")
                 await page.goto(bovw_url, wait_until="domcontentloaded", timeout=25_000)
                 await self._ensure_human_verified(page, "Ascii2d")
+                await self._settle_ascii2d_page(page)
+                bovw_html = await self._safe_content(page)
                 for hit in _parse_ascii2d_html(
-                    await page.content(), str(page.url or bovw_url), limit=limit, mode="bovw"
+                    bovw_html, str(page.url or bovw_url), limit=limit, mode="bovw"
                 ):
                     key = hit.source_url or hit.title
                     if key and key not in seen_urls:

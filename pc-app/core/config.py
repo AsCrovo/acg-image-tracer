@@ -91,6 +91,9 @@ class PcTracerConfig:
         default_factory=lambda: ["google_lens", "yandex", "ascii2d"]
     )
     browser_headless: bool = True
+    use_system_chrome: bool = True
+    browser_executable: str = ""
+    chrome_profile_dir: str = ""
     max_concurrency: int = 3
     skip_reverse_search_on_filename_match: bool = True
     enrich_filename_metadata: bool = True
@@ -127,6 +130,10 @@ class PcTracerConfig:
         if env_cmd:
             return env_cmd
         return self.orca_executable.strip() or "orca"
+
+    def resolved_chrome_profile_dir(self) -> Path:
+        raw = (self.chrome_profile_dir or "").strip()
+        return Path(raw).expanduser() if raw else APP_DIR / "ascii2d_chrome_profile"
 
     def save(self, path: Path = DEFAULT_CONFIG_PATH) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)

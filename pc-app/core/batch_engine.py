@@ -474,6 +474,9 @@ class BatchSearchRunner:
                                 on_human_verify=on_human_verify,
                                 launch_main_browser=False,
                                 on_human_verify_resolved=on_human_verify_resolved,
+                                use_system_chrome=self.config.use_system_chrome,
+                                browser_executable=self.config.browser_executable,
+                                profile_dir=self.config.resolved_chrome_profile_dir(),
                             )
                             await ascii2d_browser.__aenter__()
 
@@ -590,6 +593,9 @@ class BatchSearchRunner:
                         proxy_url=self.config.proxy_url,
                         headless=self.config.browser_headless,
                         on_human_verify=on_human_verify,
+                        use_system_chrome=self.config.use_system_chrome,
+                        browser_executable=self.config.browser_executable,
+                        profile_dir=self.config.resolved_chrome_profile_dir(),
                     ) as browser:
                         for it in fallback_targets:
                             if self._pause_requested or self._cancel_requested:

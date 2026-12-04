@@ -418,6 +418,9 @@ class SingleAscii2dThread(QThread):
         enrich_metadata: bool,
         pixiv_phpsessid: str,
         max_hamming: int,
+        use_system_chrome: bool = True,
+        browser_executable: str = "",
+        profile_dir: Path | str | None = None,
     ) -> None:
         super().__init__()
         self._file_path = file_path
@@ -426,6 +429,9 @@ class SingleAscii2dThread(QThread):
         self._enrich_metadata = enrich_metadata
         self._pixiv_phpsessid = pixiv_phpsessid
         self._max_hamming = max_hamming
+        self._use_system_chrome = use_system_chrome
+        self._browser_executable = browser_executable
+        self._profile_dir = profile_dir
         self._verify_event = threading.Event()
         self._verify_continue = False
         self._cancelled = False
@@ -456,6 +462,9 @@ class SingleAscii2dThread(QThread):
                 on_human_verify=_await_verify,
                 launch_main_browser=False,
                 on_human_verify_resolved=lambda site: self.human_verify_resolved_signal.emit(site),
+                use_system_chrome=self._use_system_chrome,
+                browser_executable=self._browser_executable,
+                profile_dir=self._profile_dir,
             ) as searcher:
                 hits = await searcher.search_ascii2d(
                     Path(self._file_path),
@@ -1335,6 +1344,40 @@ class AcgTracerPcWindow(QMainWindow):
         br_layout.addStretch(1)
         layout.addWidget(br_box)
 
+        chrome_box = QGroupBox("Ascii2d 系统浏览器直连（用你自己已登录/已验证的 Chrome，不伪装指纹、不代点验证）")
+        chrome_grid = QGridLayout(chrome_box)
+        self.chk_use_system_chrome = _ContrastCheckBox("使用本机 Chrome / Edge 真实浏览器窗口")
+        self.chk_use_system_chrome.setChecked(self.config.use_system_chrome)
+        self.chk_use_system_chrome.setToolTip(
+            "开启后用本机已安装的 Chrome 以独立配置目录启动，程序只负责上传图片与读取结果；\n"
+            "若遇到人机验证，请在弹出的窗口里自己点一次，程序不会替你点击或破解。"
+        )
+        chrome_grid.addWidget(self.chk_use_system_chrome, 0, 0, 1, 3)
+
+        chrome_grid.addWidget(QLabel("浏览器路径:"), 1, 0)
+        self.browser_exe_edit = QLineEdit(self.config.browser_executable)
+        self.browser_exe_edit.setPlaceholderText("留空自动查找 Chrome / Edge")
+        chrome_grid.addWidget(self.browser_exe_edit, 1, 1)
+        btn_browse_browser = QPushButton("浏览…")
+        btn_browse_browser.clicked.connect(self._pick_browser_executable)
+        chrome_grid.addWidget(btn_browse_browser, 1, 2)
+
+        chrome_grid.addWidget(QLabel("配置目录:"), 2, 0)
+        self.chrome_profile_edit = QLineEdit(self.config.chrome_profile_dir)
+        self.chrome_profile_edit.setPlaceholderText(str(APP_DIR / "ascii2d_chrome_profile"))
+        chrome_grid.addWidget(self.chrome_profile_edit, 2, 1)
+        btn_browse_profile = QPushButton("选择…")
+        btn_browse_profile.clicked.connect(self._pick_chrome_profile_dir)
+        chrome_grid.addWidget(btn_browse_profile, 2, 2)
+        chrome_grid.addWidget(
+            QLabel("该目录保存验证 Cookie，删除即可重置（相当于换一个干净的浏览器配置）。"),
+            3,
+            0,
+            1,
+            3,
+        )
+        layout.addWidget(chrome_box)
+
         sys_box = QGroupBox("Windows 资源管理器右键菜单集成（无需管理员权限）")
         sys_row = QHBoxLayout(sys_box)
         self.ctx_menu_status_label = QLabel()
@@ -1482,6 +1525,9 @@ class AcgTracerPcWindow(QMainWindow):
         self.config.enable_browser_fallback = self.chk_browser_fallback.isChecked()
         self.config.enabled_browser_engines = [k for k, cb in self.browser_engine_checks.items() if cb.isChecked()]
         self.config.browser_headless = self.chk_headless.isChecked()
+        self.config.use_system_chrome = self.chk_use_system_chrome.isChecked()
+        self.config.browser_executable = self.browser_exe_edit.text().strip()
+        self.config.chrome_profile_dir = self.chrome_profile_edit.text().strip()
         self.config.pixiv_phpsessid = normalize_pixiv_phpsessid(self.pixiv_sess_edit.text())
         self.config.auto_check_follow_status = self.chk_auto_check_follow.isChecked()
         if include_orca:
@@ -2059,6 +2105,25 @@ class AcgTracerPcWindow(QMainWindow):
             else "状态：⚪ 未注册（点击右侧按钮可添加到系统右键菜单）"
         )
 
+    def _pick_browser_executable(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择 Chrome / Edge 可执行文件",
+            self.browser_exe_edit.text().strip() or "C:/Program Files/Google/Chrome/Application",
+            "浏览器程序 (*.exe);;所有文件 (*.*)",
+        )
+        if path:
+            self.browser_exe_edit.setText(path)
+
+    def _pick_chrome_profile_dir(self) -> None:
+        path = QFileDialog.getExistingDirectory(
+            self,
+            "选择浏览器配置目录（独立的空目录最稳）",
+            self.chrome_profile_edit.text().strip() or str(APP_DIR),
+        )
+        if path:
+            self.chrome_profile_edit.setText(path)
+
     def _on_install_context_menu(self) -> None:
         ok, msg = install_context_menu()
         self._refresh_context_menu_status()
@@ -2409,6 +2474,9 @@ class AcgTracerPcWindow(QMainWindow):
             enrich_metadata=self.chk_enrich_filename.isChecked(),
             pixiv_phpsessid=normalize_pixiv_phpsessid(self.pixiv_sess_edit.text()),
             max_hamming=self.config.thumbnail_max_hamming,
+            use_system_chrome=self.config.use_system_chrome,
+            browser_executable=self.config.browser_executable,
+            profile_dir=self.config.resolved_chrome_profile_dir(),
         )
         self._single_ascii2d_worker.human_verify_signal.connect(self._on_human_verify_requested)
         self._single_ascii2d_worker.human_verify_resolved_signal.connect(self._on_human_verify_resolved)

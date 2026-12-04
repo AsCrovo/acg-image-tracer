@@ -20,7 +20,8 @@
 - **可选远程 AI 考据与按需 SSH 隧道**：平时 0 后台连接；点击「AI 溯源」后按需通过内置 SSH 隧道（或直连/本地转发端口）唤醒服务端 Flash 快筛 / Pro 联网深搜；内置 VPN/本地代理检测，防止开梯子时误走服务器中转流量。
 
 ### 2. PC 端（[`pc-app/`](pc-app)）
-- **四级加速管道与 9 路快速引擎**：文件名直出 + 轻量元数据补全 → PNG/WebP 本地 AI 生成参数识别 → SHA-256 / dHash 感知哈希相似图去重与 SQLite 断点缓存 → 两阶段批搜（SauceNAO / Ascii2d / Trace.moe / IQDB / Google Lens / Yandex 及基于 `PicImageSearch` 集成的 E-Hentai / Copyseeker / 百度识图 + Playwright 浏览器补搜）；第二阶段支持可见浏览器跑 Ascii2d `color + bovw`（遇人机验证弹窗等用户点击后再继续），并支持一键「重跑疑似/未找到」保留已确定缓存。
+- **四级加速管道与 9 路快速引擎**：文件名直出 + 轻量元数据补全 → PNG/WebP 本地 AI 生成参数识别 → SHA-256 / dHash 感知哈希相似图去重与 SQLite 断点缓存 → 两阶段批搜（SauceNAO / Ascii2d / Trace.moe / IQDB / Google Lens / Yandex 及基于 `PicImageSearch` 集成的 E-Hentai / Copyseeker / 百度识图 + Playwright 浏览器补搜）；第二阶段支持 Ascii2d `color + bovw` 双检索，并支持一键「重跑疑似/未找到」保留已确定缓存。
+- **Ascii2d 系统浏览器直连（CDP）**：第二阶段的 Ascii2d 默认改为**调用你自己的 Chrome / Edge**（可指定可执行文件与独立 `--user-data-dir` 配置目录，通过 `--remote-debugging-port` + CDP 接管标签页），程序只负责上传图片、等待结果页并回读 `color` / `bovw` 结果，单张耗时约 4–7 秒；**不注入反检测脚本、不伪装指纹、不自动点击或破解人机验证、不复用验证 Cookie** —— 万一站点弹验证，只把窗口切到前台由你本人点一次，之后配置目录里的正常会话会持续生效。设置页可开关该直连、浏览选择浏览器路径与 profile 目录（删掉目录即可重置）。
 - **缩略图 dHash 二次视觉复核**：对中低置信度或泛化结果自动拉取缩略图计算感知 dHash，视觉一致自动提权命中，构图不符自动过滤误判。
 - **SauceNAO 多 API Key 轮换、限流暂歇与耗尽告警**：支持配置多个 SauceNAO API Key，自动区分 30 秒短限与 24 小时日限；遇到速率限制立即暂时停用 SauceNAO（冷却后自动恢复，也可在界面一键手动暂停/恢复本批 SauceNAO），不阻塞其他引擎并支持实时逐张流式刷新、多维度排序与横向滚动审阅。
 - **Ctrl+V 剪贴板粘贴与 Windows 右键菜单**：支持 `Ctrl+V` / 按钮粘贴剪贴板截图或图片直链立即搜图；设置页支持一键安装/卸载当前用户（HKCU，免管理员权限）Windows 资源管理器右键菜单，单图右键 `--auto-start` 自动开搜。

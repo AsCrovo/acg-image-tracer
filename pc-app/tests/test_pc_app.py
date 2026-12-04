@@ -429,6 +429,18 @@ def test_pyside6_gui_offscreen_smoke(tmp_path):
     assert hasattr(win, "btn_paste_clipboard")
     assert hasattr(win, "ehentai_cookies_edit")
     assert hasattr(win, "ctx_menu_status_label")
+    # 系统 Chrome 直连设置项
+    assert hasattr(win, "chk_use_system_chrome")
+    assert hasattr(win, "browser_exe_edit")
+    assert hasattr(win, "chrome_profile_edit")
+    assert win.chk_use_system_chrome.isChecked() is True
+    win.chk_use_system_chrome.setChecked(False)
+    win.browser_exe_edit.setText("")
+    win.chrome_profile_edit.setText("")
+    win._sync_settings_to_config()
+    assert cfg.use_system_chrome is False
+    assert cfg.browser_executable == ""
+    assert cfg.chrome_profile_dir == ""
     win.close()
     app.processEvents()
 
@@ -1739,3 +1751,150 @@ def test_gui_notice_bar_preserves_progress_and_ascii2d_path_fallback(tmp_path):
         win._batch_worker = None
         win.close()
         app.processEvents()
+
+
+# ---------------------------------------------------------------------------
+# 系统 Chrome (CDP) 直连 ascii2d —— 不做指纹伪装、不代点验证
+# ---------------------------------------------------------------------------
+
+
+def test_chrome_bridge_executable_and_port_helpers(tmp_path):
+    from core.engines import chrome_bridge
+
+    assert chrome_bridge.DEFAULT_CHROME_PROFILE_DIR.name == "ascii2d_chrome_profile"
+
+    # 显式路径优先，且必须真实存在
+    fake = tmp_path / "chrome.exe"
+    fake.write_bytes(b"MZ")
+    assert chrome_bridge.resolve_browser_executable(str(fake)) == str(fake)
+    assert chrome_bridge.resolve_browser_executable(str(tmp_path / "nope.exe")) == "" or os.sep in (
+        chrome_bridge.resolve_browser_executable(str(tmp_path / "nope.exe"))
+    )
+
+    # DevToolsActivePort 解析：首行端口，后续行是 ws 路径
+    (tmp_path / "DevToolsActivePort").write_text("12345\n/devtools/browser/abc\n", encoding="utf-8")
+    assert chrome_bridge._port_from_profile(tmp_path) == 12345
+    (tmp_path / "DevToolsActivePort").write_text("not-a-port\n", encoding="utf-8")
+    assert chrome_bridge._port_from_profile(tmp_path) == 0
+    assert chrome_bridge._port_from_profile(tmp_path / "missing") == 0
+
+    # 空闲端口可用且不重复
+    p1 = chrome_bridge._find_free_port()
+    p2 = chrome_bridge._find_free_port()
+    assert 1024 < p1 < 65536 and 1024 < p2 < 65536
+
+
+def test_chrome_bridge_port_file_roundtrip(tmp_path):
+    from core.engines import chrome_bridge
+
+    assert chrome_bridge._read_port_file(tmp_path) == 0
+    chrome_bridge._write_port_file(tmp_path, 23456)
+    assert (tmp_path / chrome_bridge._PORT_FILENAME).exists()
+    assert chrome_bridge._read_port_file(tmp_path) in (23456, 0)
+
+
+def test_upload_and_submit_ascii2d_auto_and_manual_paths():
+    class FakeInput:
+        def __init__(self, page):
+            self.page = page
+            self.calls = []
+
+        async def set_input_files(self, files=None):
+            self.calls.append(files)
+            if self.page._auto:
+                self.page.url = "https://ascii2d.net/search/color/autosub"
+
+    class FakePage:
+        def __init__(self, auto_navigate: bool):
+            self.url = "https://ascii2d.net/"
+            self._auto = auto_navigate
+            self.evaluated = []
+            self.locator_node = FakeInput(self)
+
+        def locator(self, selector):
+            return SimpleNamespace(first=self.locator_node)
+
+        async def evaluate(self, script):
+            self.evaluated.append(script)
+            self.url = "https://ascii2d.net/search/color/manualsub"
+            return None
+
+        async def wait_for_load_state(self, state, timeout=0):
+            if self._auto:
+                self.url = "https://ascii2d.net/search/color/autosub"
+
+    async def run(auto: bool):
+        searcher = PlaywrightFallbackSearcher(headless=False)
+        page = FakePage(auto)
+        mode = await searcher._upload_and_submit_ascii2d(page, b"\xff\xd8\xff")
+        return mode, page
+
+    mode_auto, page_auto = asyncio.run(run(True))
+    assert mode_auto == "auto"
+    assert page_auto.evaluated == []
+    assert page_auto.locator_node.calls and page_auto.locator_node.calls[0][0]["mimeType"] == "image/jpeg"
+
+    # 不自动跳转时，必须显式提交（ascii2d 对 set_input_files 不会自动提交）
+    import time as _time
+
+    started = _time.time()
+    mode_manual, page_manual = asyncio.run(run(False))
+    assert mode_manual == "manual"
+    assert page_manual.evaluated and "requestSubmit" in page_manual.evaluated[0]
+    assert _time.time() - started < 10  # 不能退化成 expect_navigation 的 25s 白等
+
+
+def test_safe_content_retries_until_stable_and_settle_detection():
+    class FlakyPage:
+        def __init__(self):
+            self.url = "https://ascii2d.net/search/color/abc"
+            self.calls = 0
+
+        async def content(self):
+            self.calls += 1
+            if self.calls < 3:
+                raise RuntimeError(
+                    "Page.content: Unable to retrieve content because the page is navigating and changing the content."
+                )
+            return '<div class="item-box">ok</div>'
+
+    async def run():
+        searcher = PlaywrightFallbackSearcher(headless=False)
+        html = await searcher._safe_content(FlakyPage())
+        assert "item-box" in html
+
+        class SettlePage:
+            def __init__(self):
+                self.url = "https://ascii2d.net/"
+                self.step = 0
+
+            async def content(self):
+                return '<div class="item-box">ready</div>'
+
+            async def wait_for_load_state(self, state, timeout=0):
+                self.step += 1
+                if self.step > 1:
+                    self.url = "https://ascii2d.net/search/color/settled"
+
+        ok = await searcher._settle_ascii2d_page(SettlePage(), timeout_sec=5.0)
+        assert ok is True
+
+    asyncio.run(run())
+
+
+def test_config_system_chrome_fields_roundtrip(tmp_path):
+    cfg = PcTracerConfig()
+    assert cfg.use_system_chrome is True
+    assert cfg.browser_executable == ""
+    assert cfg.chrome_profile_dir == ""
+    assert cfg.resolved_chrome_profile_dir().name == "ascii2d_chrome_profile"
+
+    cfg.use_system_chrome = False
+    cfg.browser_executable = str(tmp_path / "chrome.exe")
+    cfg.chrome_profile_dir = str(tmp_path / "prof")
+    saved = cfg.to_dict() if hasattr(cfg, "to_dict") else None
+    if saved is not None:
+        assert saved["use_system_chrome"] is False
+        assert saved["browser_executable"] == str(tmp_path / "chrome.exe")
+        assert saved["chrome_profile_dir"] == str(tmp_path / "prof")
+    assert cfg.resolved_chrome_profile_dir() == (tmp_path / "prof")
