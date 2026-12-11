@@ -35,6 +35,28 @@ _PIXIV_ARTWORK_URL_RE = re.compile(r"https?://(?:www\.)?pixiv\.net/(?:[a-z]{2}/)
 _PIXIV_LEGACY_URL_RE = re.compile(r"https?://(?:www\.)?pixiv\.net/member_illust\.php\?[^#]*\billust_id=(\d+)", re.IGNORECASE)
 _PIXIV_CDN_URL_RE = re.compile(r"https?://i\.pximg\.net/.*/(\d{5,})_p\d+", re.IGNORECASE)
 _DANBOORU_POST_URL_RE = re.compile(r"https?://(danbooru|safebooru)\.donmai\.us/posts/(\d+)", re.IGNORECASE)
+_GELBOORU_POST_URL_RE = re.compile(r"https?://(?:www\.)?gelbooru\.com/index\.php\?(?:[^#]*\bpage=post\b[^#]*)?[^#]*\bid=(\d+)", re.IGNORECASE)
+_GELBOORU_ANY_POST_URL_RE = re.compile(r"https?://(?:www\.)?gelbooru\.com/\S*\bid=(\d+)", re.IGNORECASE)
+_YANDERE_POST_URL_RE = re.compile(r"https?://yande\.re/post/show/(\d+)", re.IGNORECASE)
+_KONACHAN_POST_URL_RE = re.compile(r"https?://konachan\.(?:com|net)/post/show/(\d+)", re.IGNORECASE)
+_BOORU_SELF_HOSTS = ("donmai.us", "gelbooru.com", "yande.re", "konachan.com", "konachan.net")
+_HTML_LI_BLOCK_RE = re.compile(r"<li\b([^>]*)>(.*?)</li>", re.IGNORECASE | re.DOTALL)
+_HTML_HREF_RE = re.compile(r"href\s*=\s*[\"']([^\"']*)[\"']", re.IGNORECASE)
+_HTML_TAGS_QUERY_RE = re.compile(r"[?&]tags=([^&\"'>]+)", re.IGNORECASE)
+_HTML_PLAIN_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+_HTML_BREAK_TAG_RE = re.compile(r"<\s*(?:br|/p|/li|/div|/tr)\s*/?>", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"<[^>]*>")
+_HTML_ENTITY_RE = re.compile(r"&#([0-9]+|[xX][0-9A-Fa-f]+);")
+_HTML_BASIC_ENTITIES = (
+    ("&lt;", "<"),
+    ("&gt;", ">"),
+    ("&quot;", '"'),
+    ("&#39;", "'"),
+    ("&#x27;", "'"),
+    ("&apos;", "'"),
+    ("&nbsp;", " "),
+    ("&amp;", "&"),
+)
 _RESERVED_X_HANDLES = {"i", "home", "search", "explore", "intent", "hashtag", "settings"}
 
 # Booru post ID patterns
@@ -265,6 +287,90 @@ def parse_filename_clue(path_or_name: str | Path) -> FilenameClue:
     return FilenameClue()
 
 
+def _booru_family(host: str) -> tuple[str, ...]:
+    """Hosts that count as "the same booru" for self-link exclusion."""
+    low = (host or "").strip().lower().removeprefix("https://").removeprefix("http://").rstrip("/")
+    if not low:
+        return _BOORU_SELF_HOSTS
+    if low.endswith("donmai.us"):
+        return ("donmai.us",)
+    if low.endswith("konachan.com") or low.endswith("konachan.net"):
+        return ("konachan.com", "konachan.net")
+    return (low,)
+
+
+def _is_booru_self_link(raw_source: str, self_host: str = "") -> bool:
+    """True when the source URL points back at the *same* booru instead of the original artist page.
+
+    Cross-booru links (a Gelbooru post whose ``Source:`` is a Danbooru post) are kept so
+    ``_follow_origin_one_hop`` can follow them to the real X/Twitter or Pixiv origin.
+    """
+    low = (raw_source or "").lower()
+    return any(host and host in low for host in _booru_family(self_host))
+
+
+def canonicalize_origin_source(raw_source: str, pixiv_id: str = "", self_host: str = "") -> dict[str, str]:
+    """Canonicalize a booru ``source`` value into url / platform / pid / author_id.
+
+    Shared by the Danbooru JSON, Gelbooru HTML, and Moebooru JSON extractors so every
+    booru flavour resolves X/Twitter and Pixiv origins identically. ``self_host`` names the
+    booru the post came from, so links back to that same booru are dropped while links to a
+    *different* booru survive for the one-hop follow-up.
+    """
+    raw_source = (raw_source or "").strip()
+    pixiv_id = (pixiv_id or "").strip()
+    out = {"url": "", "platform": "", "pid": "", "author_id": ""}
+
+    m_xweb = _X_WEB_STATUS_RE.search(raw_source)
+    m_xstat = _X_STATUS_RE.search(raw_source)
+    if m_xweb:
+        tid = m_xweb.group(1)
+        out.update(url=f"https://x.com/i/status/{tid}", platform="X/Twitter", pid=tid)
+        return out
+    if m_xstat:
+        handle, tid = m_xstat.group(1), m_xstat.group(2)
+        out.update(url=f"https://x.com/{handle}/status/{tid}", platform="X/Twitter", pid=tid)
+        if handle.lower() != "i":
+            out["author_id"] = handle
+        return out
+    if pixiv_id.isdigit():
+        out.update(url=f"https://www.pixiv.net/artworks/{pixiv_id}", platform="Pixiv", pid=pixiv_id)
+        return out
+
+    if not raw_source.lower().startswith(("http://", "https://")):
+        return out
+    if _is_booru_self_link(raw_source, self_host):
+        return out
+
+    for regex in (_PIXIV_ARTWORK_URL_RE, _PIXIV_LEGACY_URL_RE, _PIXIV_CDN_URL_RE):
+        pm = regex.search(raw_source)
+        if pm:
+            pid = pm.group(1)
+            out.update(url=f"https://www.pixiv.net/artworks/{pid}", platform="Pixiv", pid=pid)
+            return out
+
+    xm_prof = _X_PROFILE_RE.search(raw_source)
+    if xm_prof and xm_prof.group(1).lower() not in _RESERVED_X_HANDLES:
+        handle = xm_prof.group(1)
+        out.update(url=f"https://x.com/{handle}", platform="X/Twitter", author_id=handle)
+        return out
+
+    low = raw_source.lower()
+    platform = ""
+    if "yande.re" in low:
+        platform = "Yande.re"
+    elif "konachan" in low:
+        platform = "Konachan"
+    elif "gelbooru" in low:
+        platform = "Gelbooru"
+    elif "bilibili.com" in low:
+        platform = "Bilibili"
+    elif "artstation.com" in low:
+        platform = "ArtStation"
+    out.update(url=raw_source, platform=platform)
+    return out
+
+
 def extract_danbooru_origin(post: dict[str, Any], fallback_host: str = "danbooru.donmai.us") -> dict[str, str]:
     """Extract canonical Pixiv / X original source, PID, author handle, and tags from a Danbooru post dict."""
     post_id = str(post.get("id") or "").strip()
@@ -275,65 +381,15 @@ def extract_danbooru_origin(post: dict[str, Any], fallback_host: str = "danbooru
     work = str(post.get("tag_string_copyright") or "").strip().replace(" ", ", ")
     post_url = f"https://{fallback_host}/posts/{post_id}" if post_id else ""
 
-    orig_url = ""
-    orig_platform = ""
-    pid = ""
-    author_id = ""
-
-    m_xweb = _X_WEB_STATUS_RE.search(raw_source)
-    m_xstat = _X_STATUS_RE.search(raw_source)
-    if m_xweb:
-        tid = m_xweb.group(1)
-        orig_url = f"https://x.com/i/status/{tid}"
-        orig_platform = "X/Twitter"
-        pid = tid
-    elif m_xstat:
-        handle, tid = m_xstat.group(1), m_xstat.group(2)
-        orig_url = f"https://x.com/{handle}/status/{tid}"
-        orig_platform = "X/Twitter"
-        pid = tid
-        if handle.lower() != "i":
-            author_id = handle
-    elif pixiv_id.isdigit():
-        orig_url = f"https://www.pixiv.net/artworks/{pixiv_id}"
-        orig_platform = "Pixiv"
-        pid = pixiv_id
-    elif raw_source.lower().startswith(("http://", "https://")) and "donmai.us" not in raw_source.lower():
-        for regex in (_PIXIV_ARTWORK_URL_RE, _PIXIV_LEGACY_URL_RE, _PIXIV_CDN_URL_RE):
-            pm = regex.search(raw_source)
-            if pm:
-                pid = pm.group(1)
-                orig_url = f"https://www.pixiv.net/artworks/{pid}"
-                orig_platform = "Pixiv"
-                break
-        if not orig_url:
-            xm_prof = _X_PROFILE_RE.search(raw_source)
-            if xm_prof and xm_prof.group(1).lower() not in _RESERVED_X_HANDLES:
-                handle = xm_prof.group(1)
-                orig_url = f"https://x.com/{handle}"
-                orig_platform = "X/Twitter"
-                author_id = handle
-        if not orig_url:
-            orig_url = raw_source
-            low = raw_source.lower()
-            if "yande.re" in low:
-                orig_platform = "Yande.re"
-            elif "konachan" in low:
-                orig_platform = "Konachan"
-            elif "gelbooru" in low:
-                orig_platform = "Gelbooru"
-            elif "bilibili.com" in low:
-                orig_platform = "Bilibili"
-            elif "artstation.com" in low:
-                orig_platform = "ArtStation"
+    origin = canonicalize_origin_source(raw_source, pixiv_id)
 
     return {
         "post_id": post_id,
         "post_url": post_url,
-        "original_source_url": orig_url,
-        "original_platform": orig_platform,
-        "pid": pid,
-        "author_id": author_id,
+        "original_source_url": origin["url"],
+        "original_platform": origin["platform"],
+        "pid": origin["pid"],
+        "author_id": origin["author_id"],
         "artist": artist,
         "work": work,
         "character": character,
@@ -400,27 +456,320 @@ async def enrich_danbooru_post_url(
         if origin is None:
             return None
 
-        if origin["original_platform"] == "Pixiv" and origin["pid"].isdigit() and not origin["author_id"]:
-            try:
-                pix = await fetch_pixiv_ajax_meta(client, origin["pid"])
-                if pix.get("author_id"):
-                    origin["author_id"] = pix["author_id"]
-                if not origin["artist"] and pix.get("artist"):
-                    origin["artist"] = pix["artist"]
-                if pix.get("title"):
-                    origin["title"] = pix["title"]
-            except Exception:
-                pass
+        origin = await _apply_pixiv_ajax_fallback(client, origin)
         return origin
     finally:
         if owns_client and client is not None:
             await client.aclose()
 
 
+async def _apply_pixiv_ajax_fallback(client: httpx.AsyncClient, origin: dict[str, str]) -> dict[str, str]:
+    """Fill in the Pixiv author id / artist name when only the artwork PID is known."""
+    if origin.get("original_platform") == "Pixiv" and str(origin.get("pid") or "").isdigit() and (
+        not origin.get("author_id") or not origin.get("artist")
+    ):
+        try:
+            pix = await fetch_pixiv_ajax_meta(client, str(origin["pid"]))
+            if pix.get("author_id"):
+                origin["author_id"] = pix["author_id"]
+            if not origin.get("artist") and pix.get("artist"):
+                origin["artist"] = pix["artist"]
+            if pix.get("title"):
+                origin["title"] = pix["title"]
+        except Exception:
+            pass
+    return origin
+
+
+def _decode_tag_query_value(raw: str) -> str:
+    """Decode a ``tags=`` query value (plus-encoded, percent-encoded)."""
+    from urllib.parse import unquote_plus
+
+    try:
+        return unquote_plus(raw or "").strip()
+    except Exception:
+        return (raw or "").replace("+", " ").strip()
+
+
+def html_unescape(raw: str) -> str:
+    """Decode the handful of HTML entities Gelbooru emits in its Source/tag markup."""
+    if not raw or "&" not in raw:
+        return raw or ""
+    out = raw
+    for entity, char in _HTML_BASIC_ENTITIES:
+        out = out.replace(entity, char)
+
+    def _numeric(match: re.Match[str]) -> str:
+        body = match.group(1)
+        try:
+            code = int(body[1:], 16) if body[:1] in ("x", "X") else int(body)
+        except ValueError:
+            return match.group(0)
+        if 0x20 <= code <= 0x10FFFF:
+            return chr(code)
+        return match.group(0)
+
+    return _HTML_ENTITY_RE.sub(_numeric, out)
+
+
+def _strip_trailing_url_punctuation(url: str) -> str:
+    return (url or "").rstrip(".,;)]}\"'。，）、")
+
+
+def _html_to_plain_text(raw_html: str) -> str:
+    with_breaks = _HTML_BREAK_TAG_RE.sub("\n", raw_html or "")
+    return html_unescape(_HTML_TAG_RE.sub(" ", with_breaks)).replace("\u00a0", " ")
+
+
+def _extract_gelbooru_source_url(inner_html: str) -> str:
+    """Pull the ``Source:`` URL out of a Gelbooru list item (anchor href first, then plain text)."""
+    for match in _HTML_HREF_RE.finditer(inner_html or ""):
+        href = html_unescape(match.group(1)).strip()
+        if href.lower().startswith(("http://", "https://")):
+            return _strip_trailing_url_punctuation(href)
+    for match in _HTML_PLAIN_URL_RE.finditer(_html_to_plain_text(inner_html or "")):
+        candidate = _strip_trailing_url_punctuation(html_unescape(match.group(0)).strip())
+        if candidate:
+            return candidate
+    return ""
+
+
+def _gelbooru_tag_names(inner_html: str, attrs: str = "") -> list[str]:
+    names: list[str] = []
+    for match in _HTML_HREF_RE.finditer(inner_html or ""):
+        href = html_unescape(match.group(1))
+        tag_match = _HTML_TAGS_QUERY_RE.search(href)
+        if tag_match:
+            decoded = _decode_tag_query_value(tag_match.group(1))
+            if decoded:
+                names.append(decoded)
+    if not names:
+        attr_match = _HTML_TAGS_QUERY_RE.search(attrs or "")
+        if attr_match:
+            decoded = _decode_tag_query_value(attr_match.group(1))
+            if decoded:
+                names.append(decoded)
+    return names
+
+
+def _merge_tag_names(existing: str, incoming: list[str]) -> str:
+    merged: list[str] = []
+    for chunk in (existing or "").split(","):
+        chunk = chunk.strip()
+        if chunk and chunk not in merged:
+            merged.append(chunk)
+    for name in incoming or []:
+        name = (name or "").strip()
+        if name and name not in merged:
+            merged.append(name)
+    return ", ".join(merged)
+
+
+def parse_gelbooru_post_html(html_text: str, post_id: str = "") -> dict[str, str] | None:
+    """Parse a Gelbooru post page (``index.php?page=post&s=view&id=<id>``).
+
+    Gelbooru's public DAPI JSON endpoint answers HTTP 401 without an API key while the post
+    HTML page is open, so ``Source:`` plus the artist/copyright/character tag links are
+    scraped from the DOM instead.
+    """
+    html = (html_text or "").strip()
+    if not html:
+        return None
+
+    raw_source = ""
+    artist = ""
+    work = ""
+    character = ""
+
+    for match in _HTML_LI_BLOCK_RE.finditer(html):
+        attrs, inner = match.group(1), match.group(2)
+        lower_attrs = attrs.lower()
+        if not raw_source and "tag-type-source" in lower_attrs:
+            raw_source = _extract_gelbooru_source_url(inner)
+        elif "tag-type-artist" in lower_attrs:
+            artist = _merge_tag_names(artist, _gelbooru_tag_names(inner, attrs))
+        elif "tag-type-copyright" in lower_attrs:
+            work = _merge_tag_names(work, _gelbooru_tag_names(inner, attrs))
+        elif "tag-type-character" in lower_attrs:
+            character = _merge_tag_names(character, _gelbooru_tag_names(inner, attrs))
+
+    if not raw_source:
+        raw_source = _extract_gelbooru_source_url(html)
+
+    origin = canonicalize_origin_source(raw_source, self_host="gelbooru.com")
+    clean_post_id = (post_id or "").strip()
+    post_url = (
+        f"https://gelbooru.com/index.php?page=post&s=view&id={clean_post_id}"
+        if clean_post_id.isdigit()
+        else ""
+    )
+    if not origin["url"] and not artist and not work and not character and not origin["platform"]:
+        return None
+    return {
+        "post_id": clean_post_id,
+        "post_url": post_url,
+        "original_source_url": origin["url"],
+        "original_platform": origin["platform"],
+        "pid": origin["pid"],
+        "author_id": origin["author_id"],
+        "artist": artist,
+        "work": work,
+        "character": character,
+    }
+
+
+def _extract_namespaced_tags(raw_tags: str, namespace: str) -> str:
+    prefix = f"{namespace}:"
+    names = [
+        token[len(prefix):].strip()
+        for token in (raw_tags or "").split()
+        if token.lower().startswith(prefix)
+    ]
+    return ", ".join([name for name in names if name])
+
+
+def extract_moebooru_origin(post: dict[str, Any], host: str) -> dict[str, str]:
+    """Extract provenance from a Moebooru (Yande.re / Konachan) post dict."""
+    clean_host = (host or "").strip().lower().removeprefix("https://").removeprefix("http://").rstrip("/")
+    post_id = str(post.get("id") or "").strip()
+    raw_source = str(post.get("source") or "").strip()
+    raw_tags = str(post.get("tags") or "")
+    origin = canonicalize_origin_source(raw_source, self_host=clean_host)
+    return {
+        "post_id": post_id,
+        "post_url": f"https://{clean_host}/post/show/{post_id}" if post_id and clean_host else "",
+        "original_source_url": origin["url"],
+        "original_platform": origin["platform"],
+        "pid": origin["pid"],
+        "author_id": origin["author_id"],
+        "artist": _extract_namespaced_tags(raw_tags, "artist"),
+        "work": _extract_namespaced_tags(raw_tags, "copyright"),
+        "character": _extract_namespaced_tags(raw_tags, "character"),
+    }
+
+
+async def _follow_origin_one_hop(
+    client: httpx.AsyncClient,
+    origin: dict[str, str],
+) -> dict[str, str]:
+    """Follow a booru ``source`` that itself points at a Danbooru post, then resolve Pixiv authors."""
+    hop = _DANBOORU_POST_URL_RE.search(origin.get("original_source_url") or "")
+    if hop:
+        host = f"{hop.group(1).lower()}.donmai.us"
+        hop_url = f"https://{host}/posts/{hop.group(2)}.json"
+        try:
+            resp = await client.get(hop_url)
+            if resp.status_code == 200:
+                post = resp.json()
+                if isinstance(post, dict) and post.get("id"):
+                    hop_origin = extract_danbooru_origin(post, fallback_host=host)
+                    for key in ("original_source_url", "original_platform", "pid", "author_id"):
+                        if hop_origin.get(key):
+                            origin[key] = hop_origin[key]
+                    for key in ("artist", "work", "character"):
+                        if not origin.get(key) and hop_origin.get(key):
+                            origin[key] = hop_origin[key]
+        except Exception:
+            pass
+    return await _apply_pixiv_ajax_fallback(client, origin)
+
+
+async def enrich_booru_post_url(
+    url: str,
+    proxy_url: str = "",
+    client: httpx.AsyncClient | None = None,
+) -> dict[str, str] | None:
+    """Resolve any supported booru post URL into its original X/Pixiv source and author metadata.
+
+    Supports Danbooru / Safebooru (JSON), Gelbooru (HTML page), and Yande.re / Konachan
+    (``post.json?tags=id:<id>``). A booru ``source`` that points at a Danbooru post is
+    followed one hop further so the X/Twitter or Pixiv original still surfaces.
+    """
+    target = (url or "").strip()
+    if not target:
+        return None
+
+    is_danbooru = _DANBOORU_POST_URL_RE.search(target) is not None
+    gelbooru_match = _GELBOORU_POST_URL_RE.search(target) or _GELBOORU_ANY_POST_URL_RE.search(target)
+    yandere_match = _YANDERE_POST_URL_RE.search(target)
+    konachan_match = _KONACHAN_POST_URL_RE.search(target)
+    if not (is_danbooru or gelbooru_match or yandere_match or konachan_match):
+        return None
+
+    owns_client = client is None
+    if owns_client:
+        kwargs: dict[str, Any] = {
+            "timeout": 8.0,
+            "follow_redirects": True,
+            "headers": {"User-Agent": "AcgImageTracer-PC/1.0"},
+        }
+        if proxy_url.strip():
+            kwargs["proxy"] = proxy_url.strip()
+        client = httpx.AsyncClient(**kwargs)
+
+    try:
+        if is_danbooru:
+            origin = await enrich_danbooru_post_url(target, client=client)
+            if origin is None:
+                return None
+            return await _apply_pixiv_ajax_fallback(client, origin)
+
+        origin: dict[str, str] | None = None
+        if gelbooru_match:
+            post_id = gelbooru_match.group(1)
+            post_url = f"https://gelbooru.com/index.php?page=post&s=view&id={post_id}"
+            try:
+                resp = await client.get(
+                    post_url,
+                    headers={"Accept": "text/html,application/xhtml+xml"},
+                )
+                if resp.status_code == 200:
+                    origin = parse_gelbooru_post_html(resp.text, post_id)
+                    if origin is not None and not origin.get("post_url"):
+                        origin["post_url"] = post_url
+            except Exception:
+                origin = None
+        elif yandere_match:
+            post_id = yandere_match.group(1)
+            origin = await _fetch_moebooru_origin(client, "yande.re", post_id)
+        elif konachan_match:
+            post_id = konachan_match.group(1)
+            origin = await _fetch_moebooru_origin(client, "konachan.com", post_id)
+
+        if origin is None:
+            return None
+        return await _follow_origin_one_hop(client, origin)
+    finally:
+        if owns_client and client is not None:
+            await client.aclose()
+
+
+async def _fetch_moebooru_origin(
+    client: httpx.AsyncClient,
+    host: str,
+    post_id: str,
+) -> dict[str, str] | None:
+    """Fetch a Moebooru post list (``post.json?tags=id:<id>``) and extract its origin."""
+    try:
+        resp = await client.get(f"https://{host}/post.json", params={"tags": f"id:{post_id}"})
+        if resp.status_code != 200:
+            return None
+        posts = resp.json()
+        if not isinstance(posts, list) or not posts:
+            return None
+        post = posts[0]
+        if not isinstance(post, dict):
+            return None
+        return extract_moebooru_origin(post, host)
+    except Exception:
+        return None
+
+
 async def enrich_filename_clue(clue: FilenameClue, proxy_url: str = "") -> FilenameClue:
     """
-    Optionally enrich Pixiv PID, Danbooru/Safebooru post, or MD5 filename clues with
-    original X/Pixiv source links, artist/character/work metadata, and author user IDs.
+    Optionally enrich Pixiv PID, Danbooru/Safebooru/Gelbooru/Yande.re/Konachan post, or MD5
+    filename clues with original X/Pixiv source links, artist/character/work metadata, and
+    author user IDs.
     """
     if not clue.matched:
         return clue
@@ -473,12 +822,18 @@ async def enrich_filename_clue(clue: FilenameClue, proxy_url: str = "") -> Filen
                                 high_confidence=True,
                             )
 
-            if clue.platform in ("Danbooru", "Safebooru") and clue.pid:
-                target_host = "safebooru.donmai.us" if clue.platform == "Safebooru" else "danbooru.donmai.us"
-                origin = await enrich_danbooru_post_url(
-                    f"https://{target_host}/posts/{clue.pid}",
-                    client=client,
-                )
+            if clue.platform in ("Danbooru", "Safebooru", "Gelbooru", "Yande.re", "Konachan") and clue.pid:
+                if clue.platform == "Safebooru":
+                    target_url = f"https://safebooru.donmai.us/posts/{clue.pid}"
+                elif clue.platform == "Danbooru":
+                    target_url = f"https://danbooru.donmai.us/posts/{clue.pid}"
+                elif clue.platform == "Gelbooru":
+                    target_url = f"https://gelbooru.com/index.php?page=post&s=view&id={clue.pid}"
+                elif clue.platform == "Yande.re":
+                    target_url = f"https://yande.re/post/show/{clue.pid}"
+                else:
+                    target_url = f"https://konachan.com/post/show/{clue.pid}"
+                origin = await enrich_booru_post_url(target_url, client=client)
                 if origin is not None:
                     resolved_pid = (
                         origin["pid"]

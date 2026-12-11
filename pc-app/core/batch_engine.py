@@ -27,7 +27,7 @@ from .engines.fast_engines import (
     search_tracemoe,
 )
 from .engines.picimagesearch_adapter import search_baidu, search_copyseeker, search_ehentai
-from .filename_parser import FilenameClue, enrich_danbooru_post_url, enrich_filename_clue
+from .filename_parser import FilenameClue, enrich_booru_post_url, enrich_filename_clue
 from .scanner import ScanSummary, ScannedImage, scan_folders
 from .scorer import ScoredImageResult, extract_ids_from_hit, filename_clue_to_hit, score_image
 from .social_accounts import resolve_pixiv_author_by_pid
@@ -140,14 +140,22 @@ class BatchSearchRunner:
         return enriched
 
     async def _enrich_danbooru_hits(self, hits: list[EngineHit]) -> list[EngineHit]:
-        """Resolve Danbooru/Safebooru hit URLs into underlying X/Pixiv source links & author IDs."""
+        """Resolve booru hit URLs (Danbooru/Safebooru/Gelbooru/Yande.re/Konachan) into X/Pixiv sources."""
         if not self.config.enrich_filename_metadata or not hits:
             return hits
-        danbooru_re = re.compile(r"https?://(?:danbooru|safebooru)\.donmai\.us/posts/\d+", re.IGNORECASE)
+        booru_re = re.compile(
+            r"https?://(?:"
+            r"(?:danbooru|safebooru)\.donmai\.us/posts/\d+"
+            r"|(?:www\.)?gelbooru\.com/\S*\bid=\d+"
+            r"|yande\.re/post/show/\d+"
+            r"|konachan\.(?:com|net)/post/show/\d+"
+            r")",
+            re.IGNORECASE,
+        )
         targets: list[str] = []
         for h in hits:
             cand = h.source_url or h.post_url
-            m = danbooru_re.search(cand or "")
+            m = booru_re.search(cand or "")
             if m and not (h.extra or {}).get("original_source_url"):
                 u = m.group(0)
                 if u not in targets:
@@ -165,7 +173,7 @@ class BatchSearchRunner:
             if cached_hit:
                 resolved[url] = cached_val
             else:
-                info = await enrich_danbooru_post_url(url, proxy_url=self.config.proxy_url)
+                info = await enrich_booru_post_url(url, proxy_url=self.config.proxy_url)
                 async with self._danbooru_lock:
                     self._danbooru_cache[url] = info
                 resolved[url] = info
@@ -173,16 +181,16 @@ class BatchSearchRunner:
         enriched_hits: list[EngineHit] = []
         for h in hits:
             cand = h.source_url or h.post_url
-            m = danbooru_re.search(cand or "")
+            m = booru_re.search(cand or "")
             info = resolved.get(m.group(0)) if m else None
             if info:
                 new_extra = dict(h.extra or {})
-                danbooru_url = info.get("post_url") or m.group(0)
+                booru_url = info.get("post_url") or m.group(0)
                 orig_url = info.get("original_source_url") or ""
                 if orig_url:
                     new_extra["original_source_url"] = orig_url
                     new_extra["original_platform"] = info.get("original_platform") or ""
-                    new_extra["danbooru_post_url"] = danbooru_url
+                    new_extra["danbooru_post_url"] = booru_url
                 if info.get("pid"):
                     new_extra["pid"] = info["pid"]
                 if info.get("author_id"):
@@ -194,7 +202,7 @@ class BatchSearchRunner:
                         work=h.work or info.get("work") or "",
                         character=h.character or info.get("character") or "",
                         source_url=orig_url or h.source_url,
-                        post_url=danbooru_url,
+                        post_url=booru_url,
                         extra=new_extra,
                     )
                 )

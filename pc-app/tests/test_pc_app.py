@@ -33,7 +33,16 @@ from core.engines.picimagesearch_adapter import (
     _normalize_copyseeker_items,
     _normalize_ehentai_items,
 )
-from core.filename_parser import extract_danbooru_origin, parse_filename_clue
+from core.filename_parser import (
+    FilenameClue,
+    canonicalize_origin_source,
+    enrich_booru_post_url,
+    enrich_filename_clue,
+    extract_danbooru_origin,
+    extract_moebooru_origin,
+    parse_filename_clue,
+    parse_gelbooru_post_html,
+)
 from core.hd_fetcher import HdImageCandidate, download_hd_image, parse_hd_target
 from core.metadata_writer import ImageProvenanceMetadata, write_image_metadata
 from core.orca_bridge import OrcaBridge
@@ -48,7 +57,7 @@ from core.social_accounts import (
     resolve_follow_target_from_item,
     select_best_pixiv_phpsessid,
 )
-from core.store import PcTracerStore, StoredBatchItem
+from core.store import PcTracerStore, StoredBatchItem, export_history_items_to_file
 from core.verifier import _select_verification_candidates, classify_thumbnail_match
 from core.win_integration import resolve_launch_command
 from pc_cli import main as pc_cli_main
@@ -394,7 +403,7 @@ def test_pyside6_gui_offscreen_smoke(tmp_path):
     cfg = PcTracerConfig(db_path=str(tmp_path / "gui_test.db"))
     win = AcgTracerPcWindow(config=cfg, auto_refresh_orca=False)
     assert "ACG Image Tracer PC" in win.windowTitle()
-    assert win.tabs.count() == 3
+    assert win.tabs.count() == 4
     assert win.orca_mode_tabs.count() == 2
     assert "启动新 Orca 会话" in win.btn_dispatch_orca.text()
     win.orca_mode_tabs.setCurrentIndex(1)
@@ -1898,3 +1907,717 @@ def test_config_system_chrome_fields_roundtrip(tmp_path):
         assert saved["browser_executable"] == str(tmp_path / "chrome.exe")
         assert saved["chrome_profile_dir"] == str(tmp_path / "prof")
     assert cfg.resolved_chrome_profile_dir() == (tmp_path / "prof")
+
+
+def test_history_store_and_gui_viewer(tmp_path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    from ui.main_window import AcgTracerPcWindow
+
+    in_dir1 = tmp_path / "hist_dir1"
+    in_dir2 = tmp_path / "hist_dir2"
+    out_dir1 = tmp_path / "hist_out1"
+    out_dir2 = tmp_path / "hist_out2"
+    p_matched = _make_png(in_dir1 / "151703767_p0.png", size=(100, 100))
+    p_shared = _make_png(in_dir1 / "shared_art.png", size=(110, 110))
+    p_ambig = _make_png(in_dir2 / "unknown_scene.png", size=(120, 120))
+    p_pending = _make_png(in_dir2 / "still_pending.png", size=(120, 120))
+
+    sum1 = scan_folders([in_dir1])
+    sum2 = scan_folders([in_dir2])
+    shared_item = next(it for it in sum1.items if it.file_path == str(p_shared.resolve()))
+    sum2_items = list(sum2.items) + [shared_item]
+
+    db_file = tmp_path / "history_viewer.db"
+    store = PcTracerStore(str(db_file))
+    run1_id = "run_hist_001"
+    run2_id = "run_hist_002"
+    try:
+        store.create_or_resume_run(run1_id, str(in_dir1), str(out_dir1), sum1.items)
+        store.save_item_result(
+            run1_id,
+            str(p_matched.resolve()),
+            "done",
+            [
+                {
+                    "engine": "SauceNAO",
+                    "similarity": 96.5,
+                    "artist": "MikaPikazo",
+                    "title": "Neon Star",
+                    "source_url": "https://www.pixiv.net/artworks/151703767",
+                    "extra": {"pid": "151703767", "author_id": "1039353"},
+                }
+            ],
+            {
+                "tier": "MATCHED",
+                "reason": "SauceNAO 高相似度命中 (96.5%)",
+                "best_engine": "SauceNAO",
+                "best_similarity": 96.5,
+                "best_artist": "MikaPikazo",
+                "best_title": "Neon Star",
+                "best_pid": "151703767",
+                "best_author_id": "1039353",
+                "best_source_url": "https://www.pixiv.net/artworks/151703767",
+            },
+        )
+        store.save_item_result(
+            run1_id,
+            str(p_shared.resolve()),
+            "done",
+            [{"engine": "Trace.moe", "similarity": 68.0, "source_url": "https://anilist.co/anime/1"}],
+            {
+                "tier": "UNMATCHED",
+                "reason": "旧运行未命中",
+                "best_engine": "Trace.moe",
+                "best_artist": "OldArtist",
+                "best_source_url": "https://anilist.co/anime/1",
+            },
+        )
+        store.mark_run_status(run1_id, "completed")
+
+        time.sleep(0.02)
+        store.create_or_resume_run(run2_id, str(in_dir2), str(out_dir2), sum2_items)
+        store.save_item_result(
+            run2_id,
+            str(p_ambig.resolve()),
+            "done",
+            [{"engine": "Trace.moe", "similarity": 81.2, "source_url": "https://anilist.co/anime/21519"}],
+            {
+                "tier": "AMBIGUOUS",
+                "reason": "已有候选线索 (Trace.moe)",
+                "best_engine": "Trace.moe",
+                "best_similarity": 81.2,
+                "best_source_url": "https://anilist.co/anime/21519",
+            },
+        )
+        store.save_item_result(
+            run2_id,
+            str(p_shared.resolve()),
+            "done",
+            [{"engine": "Ascii2d", "artist": "NewArtist", "source_url": "https://www.pixiv.net/artworks/999000"}],
+            {
+                "tier": "MATCHED",
+                "reason": "Ascii2d 命中原帖",
+                "best_engine": "Ascii2d",
+                "best_artist": "NewArtist",
+                "best_pid": "999000",
+                "best_source_url": "https://www.pixiv.net/artworks/999000",
+            },
+        )
+        store.mark_run_status(run2_id, "paused")
+
+        runs_stats = store.list_runs_with_stats(limit=10)
+        assert len(runs_stats) == 2
+        stats_map = {r["run_id"]: r for r in runs_stats}
+        assert stats_map[run1_id]["total_count"] == 2
+        assert stats_map[run1_id]["done_count"] == 2
+        assert stats_map[run1_id]["matched_count"] == 1
+        assert stats_map[run2_id]["total_count"] == 3
+        assert stats_map[run2_id]["done_count"] == 2
+        assert stats_map[run2_id]["matched_count"] == 1
+        assert stats_map[run2_id]["ambiguous_count"] == 1
+
+        mika_hits = store.search_history_items(query="Mika")
+        assert len(mika_hits) == 1 and mika_hits[0].file_path == str(p_matched.resolve())
+        ambig_hits = store.search_history_items(tier="AMBIGUOUS")
+        assert len(ambig_hits) == 1 and ambig_hits[0].file_path == str(p_ambig.resolve())
+        all_deduped = store.search_history_items()
+        shared_matches = [it for it in all_deduped if it.file_path == str(p_shared.resolve())]
+        assert len(shared_matches) == 1
+        assert shared_matches[0].run_id == run2_id
+        assert shared_matches[0].scored["best_artist"] == "NewArtist"
+    finally:
+        store.close()
+
+    app = QApplication.instance() or QApplication([])
+    cfg = PcTracerConfig(db_path=str(db_file), auto_check_follow_status=False)
+    win = AcgTracerPcWindow(config=cfg, auto_refresh_orca=False, auto_load_latest_history=True)
+    try:
+        assert hasattr(win, "btn_open_history")
+        assert win.tabs.count() == 4
+        # Startup auto-loads newest completed/partial run without rescanning
+        assert win.current_run_id in (run1_id, run2_id)
+        assert len(win.current_items) == 2
+        assert win.history_runs_table.rowCount() == 2
+
+        # Jump to History tab and load run1_id specifically with p_matched selected
+        win.btn_open_history.click()
+        assert win.tabs.currentIndex() == 3
+        assert win._load_history_run(run1_id, select_file_path=str(p_matched.resolve()), switch_to_results=True) is True
+        assert win.tabs.currentIndex() == 0
+        assert win.current_run_id == run1_id
+        assert win.table.rowCount() == 2
+        assert win._sel_pid == "151703767"
+
+        # Global search -> load filtered items to review tab
+        win.history_search_edit.setText("Mika")
+        win._refresh_history_items(force_global=True)
+        assert win.history_items_table.rowCount() == 1
+        win._load_history_items_to_review()
+        assert win.tabs.currentIndex() == 0
+        assert win.table.rowCount() == 1
+
+        # Confirmation dialog safety on delete_run & clear_all_runs
+        win.history_runs_table.selectRow(0)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            win._delete_selected_history_run()
+        assert win.history_runs_table.rowCount() == 2
+
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            win._delete_selected_history_run()
+        assert win.history_runs_table.rowCount() == 1
+
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            win._clear_all_history_runs()
+        assert win.history_runs_table.rowCount() == 1
+
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            win._clear_all_history_runs()
+        assert win.history_runs_table.rowCount() == 0
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_theme_toggle_and_persistence(tmp_path):
+    default_cfg = PcTracerConfig(db_path=str(tmp_path / "theme_def.db"))
+    assert default_cfg.theme_mode == "dark"
+
+    cfg_path = tmp_path / "theme_cfg.json"
+    default_cfg.theme_mode = "light"
+    default_cfg.save(cfg_path)
+    loaded = PcTracerConfig.load(cfg_path)
+    assert loaded.theme_mode == "light"
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from ui.main_window import DARK_STYLE, LIGHT_STYLE, AcgTracerPcWindow
+
+    app = QApplication.instance() or QApplication([])
+    cfg = PcTracerConfig(db_path=str(tmp_path / "theme_gui.db"), theme_mode="dark", auto_check_follow_status=False)
+    cfg.save(cfg_path)
+    win = AcgTracerPcWindow(
+        config=cfg,
+        auto_refresh_orca=False,
+        auto_load_latest_history=False,
+        config_path=cfg_path,
+    )
+    try:
+        assert win._theme_mode == "dark"
+        assert win.styleSheet() == DARK_STYLE
+        assert "日间" in win.btn_toggle_theme.text()
+
+        # Toggle via top button -> switches to light & persists cleanly
+        win.btn_toggle_theme.click()
+        assert win._theme_mode == "light"
+        assert win.styleSheet() == LIGHT_STYLE
+        assert "夜间" in win.btn_toggle_theme.text()
+        assert win.theme_combo.currentData() == "light"
+        assert PcTracerConfig.load(cfg_path).theme_mode == "light"
+        assert win.notice_label.text()
+
+        # Switch back via settings combo -> returns to dark & persists
+        idx_dark = win.theme_combo.findData("dark")
+        assert idx_dark >= 0
+        win.theme_combo.setCurrentIndex(idx_dark)
+        assert win._theme_mode == "dark"
+        assert win.styleSheet() == DARK_STYLE
+        assert PcTracerConfig.load(cfg_path).theme_mode == "dark"
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_history_management_star_note_prune_export_and_clear(tmp_path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox
+    from ui.main_window import AcgTracerPcWindow
+
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    out_a = tmp_path / "out_a"
+    out_b = tmp_path / "out_b"
+    p_a1 = _make_png(dir_a / "151703767_p0.png", size=(96, 96))
+    p_a2 = _make_png(dir_a / "gone_later.png", size=(96, 96))
+    p_b1 = _make_png(dir_b / "unstarred_pic.png", size=(96, 96))
+
+    sum_a = scan_folders([dir_a])
+    sum_b = scan_folders([dir_b])
+    db_file = tmp_path / "hist_mgmt.db"
+    store = PcTracerStore(str(db_file))
+    r1, r2 = "run_mgmt_1", "run_mgmt_2"
+    try:
+        store.create_or_resume_run(r1, str(dir_a), str(out_a), sum_a.items)
+        store.save_item_result(
+            r1,
+            str(p_a1.resolve()),
+            "done",
+            [{"engine": "SauceNAO", "similarity": 95.0, "artist": "MikaPikazo", "source_url": "https://www.pixiv.net/artworks/151703767"}],
+            {"tier": "MATCHED", "best_engine": "SauceNAO", "best_similarity": 95.0, "best_artist": "MikaPikazo", "best_pid": "151703767", "best_source_url": "https://www.pixiv.net/artworks/151703767"},
+        )
+        store.save_item_result(
+            r1,
+            str(p_a2.resolve()),
+            "done",
+            [],
+            {"tier": "UNMATCHED", "best_engine": ""},
+        )
+        store.save_cache("sha_dummy", 12345, [], {"tier": "UNMATCHED"})
+
+        store.create_or_resume_run(r2, str(dir_b), str(out_b), sum_b.items)
+        store.save_item_result(
+            r2,
+            str(p_b1.resolve()),
+            "done",
+            [{"engine": "Iqdb", "similarity": 72.0, "source_url": "https://danbooru.donmai.us/posts/777"}],
+            {"tier": "AMBIGUOUS", "best_engine": "Iqdb", "best_similarity": 72.0, "best_artist": "SomeArtist", "best_source_url": "https://danbooru.donmai.us/posts/777"},
+        )
+
+        # Store-level star, note, item star, summary, missing prune, and export
+        assert store.set_run_starred(r1, True) is True
+        assert store.set_run_note(r1, "精选收藏") is True
+        assert store.set_item_starred(r1, str(p_a1.resolve()), True) is True
+
+        summary = store.get_history_summary()
+        assert summary == {
+            "run_count": 2,
+            "starred_run_count": 1,
+            "item_count": 3,
+            "starred_item_count": 1,
+            "cache_count": 1,
+        }
+        starred_items = store.search_history_items(starred_only=True)
+        assert len(starred_items) == 1 and starred_items[0].file_path == str(p_a1.resolve())
+
+        # Remove p_a2 from disk -> prune_missing_files removes only gone_later.png
+        p_a2.unlink()
+        assert store.count_missing_files() == 1
+        assert store.prune_missing_files() == 1
+        assert store.count_missing_files() == 0
+
+        # Export CSV + JSON
+        csv_out = tmp_path / "export" / "hist.csv"
+        json_out = tmp_path / "export" / "hist.json"
+        assert export_history_items_to_file(starred_items, csv_out) == 1
+        assert export_history_items_to_file(starred_items, json_out) == 1
+        assert "151703767" in csv_out.read_text(encoding="utf-8-sig")
+        assert json.loads(json_out.read_text(encoding="utf-8"))[0]["starred"] is True
+    finally:
+        store.close()
+
+    # GUI offscreen verification of History Management actions
+    app = QApplication.instance() or QApplication([])
+    cfg = PcTracerConfig(db_path=str(db_file), auto_check_follow_status=False)
+    win = AcgTracerPcWindow(config=cfg, auto_refresh_orca=False, auto_load_latest_history=False)
+    try:
+        win.tabs.setCurrentIndex(3)
+        assert win.history_runs_table.rowCount() == 2
+        assert "⭐1" in win.history_runs_count_label.text()
+
+        # Select second row (r2, unstarred) -> star then rename
+        win.history_runs_table.selectRow(1)
+        win._toggle_selected_history_run_star()
+        starred_runs = [r for r in win._history_runs_cache if r["starred"]]
+        assert len(starred_runs) == 2
+
+        # Unstar r2 back and test clear_unstarred_runs (r1 remains)
+        win.history_runs_table.selectRow(1)
+        win._toggle_selected_history_run_star()
+        with patch.object(QInputDialog, "getText", return_value=("临时笔记", True)):
+            win.history_runs_table.selectRow(0)
+            win._rename_selected_history_run()
+        assert any(r["note"] == "临时笔记" for r in win._history_runs_cache)
+
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            win._clear_unstarred_history_runs()
+        assert win.history_runs_table.rowCount() == 2
+
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            win._clear_unstarred_history_runs()
+        assert win.history_runs_table.rowCount() == 1
+        assert win._history_runs_cache[0]["run_id"] == r1
+
+        # Item star toggle + item delete (No -> preserved, Yes -> deleted)
+        win.history_runs_table.selectRow(0)
+        assert win.history_items_table.rowCount() == 1
+        win.history_items_table.selectRow(0)
+        win._toggle_selected_history_items_star()
+        assert win._history_items_cache[0].starred is False
+
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            win._delete_selected_history_items()
+        assert win.history_items_table.rowCount() == 1
+
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            win._delete_selected_history_items()
+        assert win.history_items_table.rowCount() == 0
+
+        # Clear image cache confirmation
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            win._clear_image_cache()
+        assert "0 条缓存" in win.history_runs_count_label.text()
+    finally:
+        win.close()
+        app.processEvents()
+
+
+# ---------------------------------------------------------------------------
+# Gelbooru / Moebooru (Yande.re, Konachan) provenance resolution
+# ---------------------------------------------------------------------------
+
+_GELBOORU_CROSS_BOORU_HTML = """
+<html><body>
+  <ul id="tag-sidebar">
+    <li class="tag-type-source" id="tag-source">
+      <a rel="external noopener noreferrer" href="https://danbooru.donmai.us/posts/7654321">https://danbooru.donmai.us/posts/7654321</a>
+    </li>
+  </ul>
+</body></html>
+"""
+
+_GELBOORU_X_SOURCE_HTML = """
+<html><body>
+  <ul id="tag-sidebar">
+    <li class="tag-type-artist"><a href="index.php?page=post&s=list&tags=neon_0000_+%28neon%29">neon_0000_ (neon)</a></li>
+    <li class="tag-type-copyright"><a href="index.php?page=post&s=list&tags=arknights">arknights</a></li>
+    <li class="tag-type-character"><a href="index.php?page=post&s=list&tags=surtr_%28arknights%29">surtr (arknights)</a></li>
+    <li class="tag-type-source">
+      <a href="https://twitter.com/neon_0000_/status/1890123456789012345/photo/1">Source: twitter</a>
+    </li>
+  </ul>
+</body></html>
+"""
+
+_DANBOORU_POST_JSON = {
+    "id": 7654321,
+    "pixiv_id": 151703767,
+    "source": "https://i.pximg.net/img-original/img/2024/02/03/04/05/06/151703767_p0.png",
+    "tag_string_artist": "mika_pikazo",
+    "tag_string_character": "surtr",
+    "tag_string_copyright": "arknights",
+}
+
+_PIXIV_AJAX_JSON = {
+    "error": False,
+    "body": {"userId": "1039353", "userName": "MikaPikazo", "illustTitle": "Neon"},
+}
+
+
+def _booru_fake_http(pages: dict[str, tuple[int, object]], calls: list[str]):
+    """Build a drop-in ``httpx.AsyncClient`` replacement serving canned responses."""
+
+    class _FakeBooruHttp:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aclose(self):
+            return None
+
+        async def get(self, url, **kwargs):
+            calls.append(url)
+            payload = pages.get(url)
+            if payload is None:
+                return SimpleNamespace(status_code=404, text="", json=lambda: {})
+            status, body = payload
+            return SimpleNamespace(
+                status_code=status,
+                text=body if isinstance(body, str) else json.dumps(body),
+                json=lambda: body,
+            )
+
+    return _FakeBooruHttp
+
+
+def test_gelbooru_html_and_moebooru_origin_parsing():
+    parsed = parse_gelbooru_post_html(
+        """
+        <ul id="tag-sidebar">
+          <li class="tag-type-artist"><a href="index.php?page=post&s=list&tags=neon_0000_+%28neon%29">neon</a></li>
+          <li class="tag-type-copyright"><a href="index.php?page=post&s=list&tags=arknights">arknights</a></li>
+          <li class="tag-type-character"><a href="index.php?page=post&s=list&tags=surtr_%28arknights%29">surtr</a></li>
+          <li class="tag-type-source"><a href="https://danbooru.donmai.us/posts/7654321">src</a></li>
+        </ul>
+        """,
+        "332211",
+    )
+    assert parsed is not None
+    assert parsed["post_url"] == "https://gelbooru.com/index.php?page=post&s=view&id=332211"
+    # A cross-booru source survives so the follow-up hop can resolve the real origin.
+    assert parsed["original_source_url"] == "https://danbooru.donmai.us/posts/7654321"
+    assert parsed["artist"] == "neon_0000_ (neon)"
+    assert parsed["work"] == "arknights"
+    assert parsed["character"] == "surtr_(arknights)"
+
+    # Same-booru self links are dropped, and an empty page yields None.
+    assert (
+        parse_gelbooru_post_html(
+            '<li class="tag-type-source"><a href="https://gelbooru.com/index.php?page=post&s=view&id=99">me</a></li>',
+            "99",
+        )
+        is None
+    )
+    assert parse_gelbooru_post_html("<html><body>no tags</body></html>", "5") is None
+
+    # X/Twitter sources are canonicalized with the author handle attached.
+    x_origin = parse_gelbooru_post_html(_GELBOORU_X_SOURCE_HTML, "42")
+    assert x_origin["original_platform"] == "X/Twitter"
+    assert x_origin["original_source_url"] == "https://x.com/neon_0000_/status/1890123456789012345"
+    assert x_origin["pid"] == "1890123456789012345"
+    assert x_origin["author_id"] == "neon_0000_"
+    assert x_origin["artist"] == "neon_0000_ (neon)"
+
+    # canonicalize_origin_source: self-link exclusion is host-scoped, not global.
+    assert canonicalize_origin_source("https://konachan.net/post/show/7", self_host="konachan.com")["url"] == ""
+    assert canonicalize_origin_source("https://yande.re/post/show/7", self_host="yande.re")["url"] == ""
+    assert canonicalize_origin_source("https://danbooru.donmai.us/posts/7", self_host="gelbooru.com")["url"] == (
+        "https://danbooru.donmai.us/posts/7"
+    )
+    assert canonicalize_origin_source("https://www.pixiv.net/member_illust.php?mode=medium&illust_id=151703767") == {
+        "url": "https://www.pixiv.net/artworks/151703767",
+        "platform": "Pixiv",
+        "pid": "151703767",
+        "author_id": "",
+    }
+    assert canonicalize_origin_source("https://twitter.com/i/web/status/1890123456789012345")["url"] == (
+        "https://x.com/i/status/1890123456789012345"
+    )
+    assert canonicalize_origin_source("https://www.artstation.com/artwork/neon")["platform"] == "ArtStation"
+    assert canonicalize_origin_source("some plain text")["url"] == ""
+
+    moe = extract_moebooru_origin(
+        {
+            "id": 1122334,
+            "source": "https://twitter.com/neon/status/1890123456789012345",
+            "tags": "artist:neon copyright:arknights character:surtr",
+        },
+        "yande.re",
+    )
+    assert moe["post_url"] == "https://yande.re/post/show/1122334"
+    assert moe["original_platform"] == "X/Twitter"
+    assert moe["author_id"] == "neon"
+    assert moe["artist"] == "neon"
+    assert moe["work"] == "arknights"
+    assert moe["character"] == "surtr"
+
+
+def test_enrich_booru_post_url_gelbooru_to_danbooru_to_pixiv():
+    calls: list[str] = []
+    pages = {
+        "https://gelbooru.com/index.php?page=post&s=view&id=332211": (200, _GELBOORU_CROSS_BOORU_HTML),
+        "https://danbooru.donmai.us/posts/7654321.json": (200, _DANBOORU_POST_JSON),
+        "https://www.pixiv.net/ajax/illust/151703767": (200, _PIXIV_AJAX_JSON),
+    }
+    client = _booru_fake_http(pages, calls)()
+
+    origin = asyncio.run(
+        enrich_booru_post_url("https://gelbooru.com/index.php?page=post&s=view&id=332211", client=client)
+    )
+    assert origin is not None
+    # Gelbooru -> Danbooru source -> Pixiv artwork, with the Pixiv author id filled in.
+    assert origin["original_platform"] == "Pixiv"
+    assert origin["original_source_url"] == "https://www.pixiv.net/artworks/151703767"
+    assert origin["pid"] == "151703767"
+    assert origin["author_id"] == "1039353"
+    assert origin["artist"] == "mika_pikazo"
+    assert origin["post_url"] == "https://gelbooru.com/index.php?page=post&s=view&id=332211"
+    assert "https://danbooru.donmai.us/posts/7654321.json" in calls
+
+    # A direct X source needs no extra hop and no Pixiv lookup.
+    calls.clear()
+    x_pages = {"https://gelbooru.com/index.php?page=post&s=view&id=42": (200, _GELBOORU_X_SOURCE_HTML)}
+    x_origin = asyncio.run(
+        enrich_booru_post_url(
+            "https://www.gelbooru.com/index.php?page=post&s=view&id=42",
+            client=_booru_fake_http(x_pages, calls)(),
+        )
+    )
+    assert x_origin is not None
+    assert x_origin["original_platform"] == "X/Twitter"
+    assert x_origin["author_id"] == "neon_0000_"
+    assert calls == ["https://gelbooru.com/index.php?page=post&s=view&id=42"]
+
+    # Moebooru (Konachan) posts resolve through post.json.
+    moe_calls: list[str] = []
+    moe_pages = {
+        "https://konachan.com/post.json": (
+            200,
+            [
+                {
+                    "id": 445566,
+                    "source": "https://www.pixiv.net/artworks/151703767",
+                    "tags": "artist:mika_pikazo copyright:arknights",
+                }
+            ],
+        ),
+        "https://www.pixiv.net/ajax/illust/151703767": (200, _PIXIV_AJAX_JSON),
+    }
+    moe_origin = asyncio.run(
+        enrich_booru_post_url(
+            "https://konachan.com/post/show/445566",
+            client=_booru_fake_http(moe_pages, moe_calls)(),
+        )
+    )
+    assert moe_origin["original_platform"] == "Pixiv"
+    assert moe_origin["pid"] == "151703767"
+    assert moe_origin["post_url"] == "https://konachan.com/post/show/445566"
+    assert moe_origin["artist"] == "mika_pikazo"
+
+    # Unsupported URL shapes are a no-op.
+    assert asyncio.run(enrich_booru_post_url("https://example.com/photo.jpg")) is None
+
+
+def test_enrich_filename_clue_gelbooru_and_moebooru():
+    calls: list[str] = []
+    pages = {
+        "https://gelbooru.com/index.php?page=post&s=view&id=332211": (200, _GELBOORU_CROSS_BOORU_HTML),
+        "https://danbooru.donmai.us/posts/7654321.json": (200, _DANBOORU_POST_JSON),
+        "https://www.pixiv.net/ajax/illust/151703767": (200, _PIXIV_AJAX_JSON),
+    }
+    gelbooru_clue = FilenameClue(
+        matched=True,
+        platform="Gelbooru",
+        pid="332211",
+        title="gelbooru #332211",
+        note="文件名识别 gelbooru #332211",
+        high_confidence=True,
+    )
+    with patch("core.filename_parser.httpx.AsyncClient", _booru_fake_http(pages, calls)):
+        enriched = asyncio.run(enrich_filename_clue(gelbooru_clue))
+    assert enriched.platform == "Gelbooru"
+    assert enriched.pid == "151703767"  # resolved through to the Pixiv artwork pid
+    assert enriched.author_id == "1039353"
+    assert enriched.artist == "mika_pikazo"
+    assert enriched.original_platform == "Pixiv"
+    assert enriched.source_url == "https://www.pixiv.net/artworks/151703767"
+    assert "已提取" in enriched.note
+    assert enriched.high_confidence is True
+
+    calls.clear()
+    moe_pages = {
+        "https://yande.re/post.json": (
+            200,
+            [{"id": 1122334, "source": "https://twitter.com/neon/status/1890123456789012345", "tags": "artist:neon"}],
+        ),
+    }
+    yandere_clue = FilenameClue(matched=True, platform="Yande.re", pid="1122334", note="文件名识别 Yande.re")
+    with patch("core.filename_parser.httpx.AsyncClient", _booru_fake_http(moe_pages, calls)):
+        enriched_moe = asyncio.run(enrich_filename_clue(yandere_clue))
+    assert enriched_moe.platform == "Yande.re"
+    assert enriched_moe.pid == "1890123456789012345"
+    assert enriched_moe.original_platform == "X/Twitter"
+    assert enriched_moe.author_id == "neon"
+
+    # No network is attempted for an unmatched clue.
+    calls.clear()
+    with patch("core.filename_parser.httpx.AsyncClient", _booru_fake_http({}, calls)):
+        empty = asyncio.run(enrich_filename_clue(FilenameClue()))
+    assert empty.matched is False
+    assert calls == []
+
+
+def test_batch_engine_enriches_gelbooru_and_moebooru_hits(tmp_path):
+    cfg = PcTracerConfig(
+        db_path=str(tmp_path / "booru_hits.db"),
+        enable_browser_fallback=False,
+        enrich_filename_metadata=True,
+        proxy_url="",
+    )
+    store = PcTracerStore(cfg.db_path)
+    runner = BatchSearchRunner(cfg, store)
+    requested: list[str] = []
+
+    async def fake_enrich(url, proxy_url="", client=None):
+        requested.append(url)
+        if "gelbooru" in url:
+            return {
+                "post_id": "332211",
+                "post_url": "https://gelbooru.com/index.php?page=post&s=view&id=332211",
+                "original_source_url": "https://www.pixiv.net/artworks/151703767",
+                "original_platform": "Pixiv",
+                "pid": "151703767",
+                "author_id": "1039353",
+                "artist": "MikaPikazo",
+                "work": "arknights",
+                "character": "surtr",
+            }
+        return {
+            "post_id": "445566",
+            "post_url": "https://konachan.com/post/show/445566",
+            "original_source_url": "https://x.com/neon_0000_/status/1890123456789012345",
+            "original_platform": "X/Twitter",
+            "pid": "1890123456789012345",
+            "author_id": "neon_0000_",
+            "artist": "neon_0000_",
+            "work": "",
+            "character": "",
+        }
+
+    gelbooru_hit = EngineHit(
+        engine="SauceNAO",
+        similarity=93.0,
+        source_url="https://www.gelbooru.com/index.php?page=post&s=view&id=332211",
+    )
+    konachan_hit = EngineHit(
+        engine="Iqdb",
+        similarity=88.0,
+        post_url="https://konachan.net/post/show/445566",
+        artist="",
+    )
+    plain_hit = EngineHit(engine="Ascii2d", similarity=40.0, source_url="https://example.com/other.jpg")
+
+    try:
+        with patch("core.batch_engine.enrich_booru_post_url", side_effect=fake_enrich):
+            enriched = asyncio.run(runner._enrich_danbooru_hits([gelbooru_hit, konachan_hit, plain_hit]))
+            assert len(enriched) == 3
+
+            gelbooru_out = enriched[0]
+            assert gelbooru_out.source_url == "https://www.pixiv.net/artworks/151703767"
+            assert gelbooru_out.post_url == "https://gelbooru.com/index.php?page=post&s=view&id=332211"
+            assert gelbooru_out.artist == "MikaPikazo"
+            assert gelbooru_out.extra["original_platform"] == "Pixiv"
+            assert gelbooru_out.extra["pid"] == "151703767"
+            assert gelbooru_out.extra["author_id"] == "1039353"
+            assert gelbooru_out.extra["danbooru_post_url"] == gelbooru_out.post_url
+
+            konachan_out = enriched[1]
+            assert konachan_out.source_url == "https://x.com/neon_0000_/status/1890123456789012345"
+            assert konachan_out.artist == "neon_0000_"
+            assert konachan_out.extra["original_platform"] == "X/Twitter"
+            assert konachan_out.extra["author_id"] == "neon_0000_"
+
+            assert enriched[2] is plain_hit
+            assert requested == [
+                "https://www.gelbooru.com/index.php?page=post&s=view&id=332211",
+                "https://konachan.net/post/show/445566",
+            ]
+
+            # Second pass is served from the runner cache, no extra HTTP work.
+            requested.clear()
+            cached = asyncio.run(runner._enrich_danbooru_hits([gelbooru_hit]))
+            assert requested == []
+            assert cached[0].source_url == "https://www.pixiv.net/artworks/151703767"
+
+        # Enrichment disabled short-circuits entirely.
+        cfg_off = PcTracerConfig(
+            db_path=str(tmp_path / "booru_hits_off.db"),
+            enable_browser_fallback=False,
+            enrich_filename_metadata=False,
+        )
+        store_off = PcTracerStore(cfg_off.db_path)
+        try:
+            runner_off = BatchSearchRunner(cfg_off, store_off)
+            requested.clear()
+            with patch("core.batch_engine.enrich_booru_post_url", side_effect=fake_enrich):
+                unchanged = asyncio.run(runner_off._enrich_danbooru_hits([gelbooru_hit]))
+            assert unchanged == [gelbooru_hit]
+            assert requested == []
+        finally:
+            store_off.close()
+    finally:
+        store.close()

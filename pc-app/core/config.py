@@ -102,6 +102,7 @@ class PcTracerConfig:
     ehentai_cookies: str = ""
     write_metadata_on_organize: bool = True
     organize_mode: str = "copy"  # "copy" | "move" | "report_only"
+    theme_mode: str = "dark"  # "dark" | "light"
     default_output_dir: str = ""
     db_path: str = str(APP_DIR / "pc_tracer.db")
 

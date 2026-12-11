@@ -44,8 +44,8 @@ def _run_smoke_test(app: QApplication) -> int:
     import core.engines.fast_engines  # noqa: F401
     import core.orca_bridge  # noqa: F401
 
-    win = AcgTracerPcWindow(auto_refresh_orca=False)
-    assert win.tabs.count() == 3
+    win = AcgTracerPcWindow(auto_refresh_orca=False, auto_load_latest_history=False)
+    assert win.tabs.count() == 4
     assert win.orca_mode_tabs.count() == 2
     win.close()
     app.processEvents()
@@ -61,8 +61,8 @@ def main() -> int:
         if "--smoke-test" in args:
             return _run_smoke_test(app)
 
-        win = AcgTracerPcWindow()
         cli_paths = [Path(arg) for arg in args if not arg.startswith("-") and Path(arg).exists()]
+        win = AcgTracerPcWindow(auto_load_latest_history=not bool(cli_paths))
         if cli_paths:
             win._set_inputs(cli_paths)
             if "--auto-start" in args:

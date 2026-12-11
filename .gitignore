@@ -25,7 +25,9 @@ pc-app/pc_app_error.log
 pc-app/clipboard_cache/
 pc-app/social_browser_profile/
 pc-app/ascii2d_browser_profile/
+pc-app/ascii2d_chrome_profile/
 pc-app/build/
 pc-app/dist/
+pc-app/dist_staging/
 pc-app/*.spec
 

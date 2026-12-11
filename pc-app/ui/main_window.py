@@ -9,6 +9,7 @@ import re
 import subprocess
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -69,7 +70,7 @@ from core.config import (
 )
 from core.engines.browser_engines import PlaywrightFallbackSearcher
 from core.engines.fast_engines import EngineHit, EngineRateLimitedError
-from core.filename_parser import enrich_danbooru_post_url
+from core.filename_parser import enrich_booru_post_url
 from core.hd_fetcher import HdDownloadResult, download_hd_image, resolve_hd_image_info
 from core.orca_bridge import OrcaBridge, OrcaDispatchResult, OrcaInstalledAgent, OrcaSessionInfo, OrcaWorktreeInfo
 from core.organizer import apply_organize_plan
@@ -86,7 +87,7 @@ from core.social_accounts import (
     verify_pixiv_login,
     x_check_or_toggle_follow,
 )
-from core.store import PcTracerStore, StoredBatchItem
+from core.store import PcTracerStore, StoredBatchItem, export_history_items_to_file
 from core.win_integration import install_context_menu, is_context_menu_installed, uninstall_context_menu
 from presets.agent_presets import list_all_presets, render_prompt_template
 
@@ -131,6 +132,11 @@ QPushButton {
 }
 QPushButton:hover {
     background-color: #323B54;
+}
+QPushButton:checked {
+    background-color: #4658B8;
+    border-color: #5B6EE1;
+    color: #FFFFFF;
 }
 QPushButton#primaryBtn {
     background-color: #4658B8;
@@ -267,6 +273,16 @@ QLabel#noticeLabel {
     color: #B9C7F0;
     font-size: 12px;
 }
+QLabel#mutedLabel {
+    color: #9AA4C4;
+    font-size: 12px;
+}
+QLabel#previewLabel {
+    background-color: #10131B;
+    border-radius: 10px;
+    border: 1px solid #2A3044;
+    color: #9AA4C4;
+}
 QScrollBar:horizontal {
     height: 12px;
     background: #141822;
@@ -297,6 +313,241 @@ QScrollBar::handle:vertical {
 }
 QScrollBar::handle:vertical:hover {
     background: #5B6EE1;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+}
+"""
+
+LIGHT_STYLE = """
+QMainWindow, QWidget {
+    background-color: #F5F7FC;
+    color: #1A1D29;
+    font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+    font-size: 13px;
+}
+QGroupBox {
+    border: 1px solid #D5DCEB;
+    border-radius: 10px;
+    margin-top: 10px;
+    padding: 12px;
+    font-weight: 600;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 12px;
+    padding: 0 6px;
+    color: #3447A6;
+}
+QLineEdit, QPlainTextEdit, QTextBrowser, QComboBox, QSpinBox, QTableWidget {
+    background-color: #FFFFFF;
+    border: 1px solid #CBD3E4;
+    border-radius: 8px;
+    padding: 5px 8px;
+    color: #1A1D29;
+    selection-background-color: #4355B9;
+    selection-color: #FFFFFF;
+}
+QPushButton {
+    background-color: #FFFFFF;
+    border: 1px solid #C5CFE3;
+    border-radius: 8px;
+    padding: 6px 14px;
+    color: #1A1D29;
+    font-weight: 600;
+}
+QPushButton:hover {
+    background-color: #EBF0FB;
+}
+QPushButton:checked {
+    background-color: #4355B9;
+    border-color: #2E3D96;
+    color: #FFFFFF;
+}
+QPushButton:disabled {
+    background-color: #ECEFF6;
+    border-color: #D9DFEB;
+    color: #95A0B8;
+}
+QPushButton#primaryBtn {
+    background-color: #4355B9;
+    border-color: #3243A3;
+    color: #FFFFFF;
+}
+QPushButton#primaryBtn:hover {
+    background-color: #3446AA;
+}
+QPushButton#accentBtn {
+    background-color: #247A52;
+    border-color: #1B6341;
+    color: #FFFFFF;
+}
+QTabWidget::pane {
+    border: 1px solid #D5DCEB;
+    border-radius: 10px;
+    top: -1px;
+}
+QTabBar::tab {
+    background: #E8ECF6;
+    border: 1px solid #D5DCEB;
+    padding: 8px 16px;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+    margin-right: 4px;
+    color: #3E4863;
+}
+QTabBar::tab:selected {
+    background: #4355B9;
+    border-color: #3243A3;
+    color: #FFFFFF;
+}
+QTabWidget#subTabs::pane {
+    border: 1px solid #D5DCEB;
+    border-radius: 8px;
+    top: -1px;
+    padding: 6px;
+}
+QTabWidget#subTabs QTabBar::tab {
+    background: #E8ECF6;
+    border: 1px solid #D5DCEB;
+    padding: 6px 12px;
+    border-top-left-radius: 7px;
+    border-top-right-radius: 7px;
+    margin-right: 4px;
+    color: #4A546E;
+}
+QTabWidget#subTabs QTabBar::tab:selected {
+    background: #4355B9;
+    border-color: #3243A3;
+    color: #FFFFFF;
+}
+QLabel {
+    background-color: transparent;
+    color: #1A1D29;
+}
+QCheckBox, QRadioButton {
+    spacing: 8px;
+    background-color: transparent;
+    color: #1A1D29;
+}
+QCheckBox::indicator, QRadioButton::indicator {
+    width: 16px;
+    height: 16px;
+    border: 2px solid #7280A3;
+    background-color: #FFFFFF;
+}
+QCheckBox::indicator {
+    border-radius: 4px;
+}
+QRadioButton::indicator {
+    border-radius: 10px;
+}
+QCheckBox::indicator:hover, QRadioButton::indicator:hover {
+    border-color: #4355B9;
+}
+QCheckBox::indicator:checked {
+    background-color: #4355B9;
+    border-color: #2E3D96;
+}
+QRadioButton::indicator:checked {
+    border-color: #4355B9;
+    background-color: qradialgradient(
+        cx:0.5, cy:0.5, radius:0.48, fx:0.5, fy:0.5,
+        stop:0 #FFFFFF, stop:0.42 #4355B9, stop:0.48 #FFFFFF, stop:1 #FFFFFF
+    );
+}
+QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {
+    border-color: #C7CFDF;
+    background-color: #EEF1F8;
+}
+QHeaderView::section {
+    background-color: #E9EEF8;
+    color: #2D364C;
+    padding: 6px;
+    border: none;
+    border-bottom: 1px solid #CBD3E4;
+}
+QProgressBar {
+    border: 1px solid #CBD3E4;
+    border-radius: 8px;
+    background-color: #E8ECF6;
+    color: #1A1D29;
+    text-align: center;
+    height: 20px;
+}
+QProgressBar::chunk {
+    background-color: #4355B9;
+    border-radius: 7px;
+}
+QFrame#quotaAlertBanner {
+    background-color: #FFF3E6;
+    border: 1px solid #E07A3F;
+    border-radius: 10px;
+    padding: 4px;
+}
+QLabel#quotaAlertLabel {
+    color: #8A3B12;
+    font-weight: 600;
+}
+QFrame#humanVerifyBanner {
+    background-color: #EAF0FF;
+    border: 1px solid #4355B9;
+    border-radius: 10px;
+    padding: 4px;
+}
+QLabel#humanVerifyLabel {
+    color: #1F2F70;
+    font-weight: 600;
+}
+QStatusBar {
+    background-color: #ECEFF7;
+    border-top: 1px solid #CBD3E4;
+    padding: 2px 10px;
+}
+QLabel#noticeLabel {
+    color: #2E418A;
+    font-size: 12px;
+}
+QLabel#mutedLabel {
+    color: #5A6480;
+    font-size: 12px;
+}
+QLabel#previewLabel {
+    background-color: #EBEEF6;
+    border-radius: 10px;
+    border: 1px solid #CBD3E4;
+    color: #5A6480;
+}
+QScrollBar:horizontal {
+    height: 12px;
+    background: #EAEEF7;
+    border-top: 1px solid #D5DCEB;
+}
+QScrollBar::handle:horizontal {
+    background: #B8C2D9;
+    min-width: 36px;
+    border-radius: 5px;
+    margin: 2px;
+}
+QScrollBar::handle:horizontal:hover {
+    background: #4355B9;
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    width: 0px;
+}
+QScrollBar:vertical {
+    width: 12px;
+    background: #EAEEF7;
+    border-left: 1px solid #D5DCEB;
+}
+QScrollBar::handle:vertical {
+    background: #B8C2D9;
+    min-height: 36px;
+    border-radius: 5px;
+    margin: 2px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #4355B9;
 }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0px;
@@ -477,11 +728,16 @@ class SingleAscii2dThread(QThread):
                     cur = h
                     cand_url = cur.source_url or cur.post_url
                     if re.search(
-                        r"https?://(?:danbooru|safebooru)\.donmai\.us/posts/\d+",
+                        r"https?://(?:"
+                        r"(?:danbooru|safebooru)\.donmai\.us/posts/\d+"
+                        r"|(?:www\.)?gelbooru\.com/\S*\bid=\d+"
+                        r"|yande\.re/post/show/\d+"
+                        r"|konachan\.(?:com|net)/post/show/\d+"
+                        r")",
                         cand_url or "",
                         re.IGNORECASE,
                     ):
-                        info = await enrich_danbooru_post_url(cand_url, proxy_url=self._proxy_url)
+                        info = await enrich_booru_post_url(cand_url, proxy_url=self._proxy_url)
                         if info:
                             new_extra = dict(cur.extra or {})
                             orig_url = info.get("original_source_url") or ""
@@ -738,15 +994,31 @@ class SocialBrowserLoginThread(QThread):
 class AcgTracerPcWindow(QMainWindow):
     """Main PySide6 desktop window for batch anime image tracing & Orca agent coordination."""
 
-    def __init__(self, config: PcTracerConfig | None = None, auto_refresh_orca: bool = True) -> None:
+    def __init__(
+        self,
+        config: PcTracerConfig | None = None,
+        auto_refresh_orca: bool = True,
+        auto_load_latest_history: bool = True,
+        config_path: Path | None = None,
+    ) -> None:
         super().__init__()
+        self._config_path: Path | None = (
+            config_path
+            if config_path is not None
+            else (DEFAULT_CONFIG_PATH if config is None else None)
+        )
         self.config = config or PcTracerConfig.load()
         self.bridge = OrcaBridge(self.config.resolved_orca_command())
+        self._theme_mode: str = "light" if str(self.config.theme_mode).lower() == "light" else "dark"
+        self._last_notice_msg: str = "💬 就绪 · 操作消息与引擎提醒将显示在此处，不会覆盖上方进度"
+        self._last_notice_level: str = "info"
 
         self.input_paths: list[Path] = []
         self.current_run_id: str = ""
         self.current_items: list[StoredBatchItem] = []
         self._items_by_path: dict[str, StoredBatchItem] = {}
+        self._history_runs_cache: list[dict[str, Any]] = []
+        self._history_items_cache: list[StoredBatchItem] = []
         self.current_bundle: BundlePaths | None = None
         self.current_filter: str = "ALL"
         self.sort_column: int = -1
@@ -779,13 +1051,25 @@ class AcgTracerPcWindow(QMainWindow):
         self.setWindowTitle("ACG Image Tracer PC — 批量二次元图片溯源与 Orca Agent 协同")
         self.resize(1240, 820)
         self.setAcceptDrops(True)
-        self.setStyleSheet(DARK_STYLE)
 
         self._build_ui()
+        self._apply_theme(self._theme_mode, persist=False)
         paste_shortcut = QShortcut(QKeySequence.StandardKey.Paste, self)
         paste_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
         paste_shortcut.activated.connect(self._on_paste_shortcut)
         self._refresh_preset_combo()
+        self._refresh_history_runs()
+        if auto_load_latest_history:
+            first_done = next(
+                (r for r in self._history_runs_cache if int(r.get("done_count") or 0) > 0),
+                None,
+            )
+            if first_done is not None:
+                self._load_history_run(
+                    str(first_done["run_id"]),
+                    switch_to_results=False,
+                    select_first=False,
+                )
         if auto_refresh_orca:
             self._refresh_orca_environment()
 
@@ -829,11 +1113,15 @@ class AcgTracerPcWindow(QMainWindow):
         btn_pick_files.clicked.connect(self._pick_files)
         self.btn_paste_clipboard = QPushButton("📋 粘贴图片")
         self.btn_paste_clipboard.clicked.connect(self._paste_clipboard_image)
+        self.btn_toggle_theme = QPushButton("☀️ 日间模式")
+        self.btn_toggle_theme.setToolTip("在夜间模式与日间模式之间切换（自动记忆）")
+        self.btn_toggle_theme.clicked.connect(self._toggle_theme_mode)
         row1.addWidget(QLabel("输入路径:"))
         row1.addWidget(self.input_edit, 1)
         row1.addWidget(btn_pick_dir)
         row1.addWidget(btn_pick_files)
         row1.addWidget(self.btn_paste_clipboard)
+        row1.addWidget(self.btn_toggle_theme)
         top_layout.addLayout(row1)
 
         row2 = QHBoxLayout()
@@ -925,6 +1213,8 @@ class AcgTracerPcWindow(QMainWindow):
         self.tabs.addTab(self._build_results_tab(), "1. 批量结果与单图审阅")
         self.tabs.addTab(self._build_orca_tab(), "2. Orca 自定义 Agent 协同")
         self.tabs.addTab(self._build_settings_tab(), "3. 引擎与代理设置")
+        self.tabs.addTab(self._build_history_tab(), "4. 历史记录")
+        self.tabs.currentChanged.connect(self._on_main_tab_changed)
         main_layout.addWidget(self.tabs, 1)
 
         sb = self.statusBar()
@@ -934,15 +1224,67 @@ class AcgTracerPcWindow(QMainWindow):
         sb.addWidget(self.notice_label, 1)
 
     def _show_notice(self, message: str, level: str = "info") -> None:
-        colors = {
-            "info": "#B9C7F0",
-            "success": "#7EE2B8",
-            "warn": "#FFD099",
-            "error": "#FF9B9B",
-        }
-        color = colors.get(level, "#B9C7F0")
+        self._last_notice_msg = message
+        self._last_notice_level = level
+        if self._theme_mode == "light":
+            colors = {
+                "info": "#2E418A",
+                "success": "#176B46",
+                "warn": "#9A4B08",
+                "error": "#B42318",
+            }
+            default_col = "#2E418A"
+        else:
+            colors = {
+                "info": "#B9C7F0",
+                "success": "#7EE2B8",
+                "warn": "#FFD099",
+                "error": "#FF9B9B",
+            }
+            default_col = "#B9C7F0"
+        color = colors.get(level, default_col)
         self.notice_label.setStyleSheet(f"color: {color}; font-size: 12px;")
         self.notice_label.setText(message)
+
+    def _apply_theme(self, mode: str, persist: bool = False) -> None:
+        norm = "light" if str(mode).lower() == "light" else "dark"
+        self._theme_mode = norm
+        self.config.theme_mode = norm
+        self.setStyleSheet(LIGHT_STYLE if norm == "light" else DARK_STYLE)
+        if hasattr(self, "btn_toggle_theme"):
+            self.btn_toggle_theme.setText("🌙 夜间模式" if norm == "light" else "☀️ 日间模式")
+        if hasattr(self, "theme_combo"):
+            self.theme_combo.blockSignals(True)
+            idx = self.theme_combo.findData(norm)
+            if idx >= 0:
+                self.theme_combo.setCurrentIndex(idx)
+            self.theme_combo.blockSignals(False)
+        if hasattr(self, "notice_label"):
+            self._show_notice(self._last_notice_msg, self._last_notice_level)
+        if self._selected_item() is not None:
+            self._on_table_selection_changed()
+        if persist and self._config_path is not None:
+            try:
+                self.config.save(self._config_path)
+            except Exception:
+                pass
+
+    def _toggle_theme_mode(self) -> None:
+        next_mode = "light" if self._theme_mode != "light" else "dark"
+        self._apply_theme(next_mode, persist=True)
+        self._show_notice(
+            "☀️ 已切换至日间模式（偏好已保存）" if next_mode == "light" else "🌙 已切换至夜间模式（偏好已保存）",
+            "info",
+        )
+
+    def _on_theme_combo_changed(self) -> None:
+        mode = str(self.theme_combo.currentData() or "dark")
+        if mode != self._theme_mode:
+            self._apply_theme(mode, persist=True)
+            self._show_notice(
+                "☀️ 已切换至日间模式" if mode == "light" else "🌙 已切换至夜间模式",
+                "info",
+            )
 
     def _build_results_tab(self) -> QWidget:
         page = QWidget()
@@ -1020,9 +1362,14 @@ class AcgTracerPcWindow(QMainWindow):
         self.btn_rerun_unresolved.clicked.connect(self._rerun_unresolved_batch)
         sort_row.addWidget(self.btn_rerun_unresolved)
 
+        self.btn_open_history = QPushButton("🕒 历史记录")
+        self.btn_open_history.setToolTip("查看以往扫描过的批次与图片记录，无需重新扫描文件夹")
+        self.btn_open_history.clicked.connect(lambda: self.tabs.setCurrentIndex(3))
+        sort_row.addWidget(self.btn_open_history)
+
         sort_row.addStretch(1)
         self.table_count_label = QLabel("当前显示: 0 / 0 项")
-        self.table_count_label.setStyleSheet("color: #9AA4C4; font-size: 12px;")
+        self.table_count_label.setObjectName("mutedLabel")
         sort_row.addWidget(self.table_count_label)
         left_layout.addLayout(sort_row)
 
@@ -1053,7 +1400,7 @@ class AcgTracerPcWindow(QMainWindow):
         self.preview_label = QLabel("点击左侧任意行查看原图与全部候选出处")
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_label.setMinimumHeight(260)
-        self.preview_label.setStyleSheet("background-color: #10131B; border-radius: 10px; border: 1px solid #2A3044;")
+        self.preview_label.setObjectName("previewLabel")
         detail_layout.addWidget(self.preview_label)
 
         action_row = QHBoxLayout()
@@ -1103,7 +1450,7 @@ class AcgTracerPcWindow(QMainWindow):
         self.btn_social_follow.setEnabled(False)
         self.btn_social_follow.clicked.connect(self._on_social_follow_clicked)
         self.social_follow_label = QLabel("选中识别出 Pixiv / X 作者的条目可查看关注状态")
-        self.social_follow_label.setStyleSheet("color: #9AA4C4; font-size: 12px;")
+        self.social_follow_label.setObjectName("mutedLabel")
         social_row.addWidget(self.btn_social_follow)
         social_row.addWidget(self.social_follow_label, 1)
         detail_layout.addLayout(social_row)
@@ -1190,7 +1537,7 @@ class AcgTracerPcWindow(QMainWindow):
 
         handoff_hint = QLabel("将右侧任务指令作为 handoff 消息直接投递给所选运行中会话，无需新建对话。")
         handoff_hint.setWordWrap(True)
-        handoff_hint.setStyleSheet("color: #9AA4C4; font-size: 12px;")
+        handoff_hint.setObjectName("mutedLabel")
         handoff_form.addRow("", handoff_hint)
 
         self.orca_mode_tabs.addTab(handoff_page, "续传已有会话 (handoff)")
@@ -1265,7 +1612,7 @@ class AcgTracerPcWindow(QMainWindow):
             "可选：填入 1 个或多个 SauceNAO API Key（每行一个或用逗号分隔；每个免费账号约 100 次/天，用尽后自动切换下一个）"
         )
         self.saucenao_key_count_label = QLabel()
-        self.saucenao_key_count_label.setStyleSheet("color: #9AA4C4; font-size: 12px;")
+        self.saucenao_key_count_label.setObjectName("mutedLabel")
         self.saucenao_keys_edit.textChanged.connect(self._update_saucenao_key_count)
         self._update_saucenao_key_count()
         keys_layout.addWidget(self.saucenao_keys_edit)
@@ -1288,10 +1635,19 @@ class AcgTracerPcWindow(QMainWindow):
         self.ehentai_cookies_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.ehentai_cookies_edit.setPlaceholderText("可选：E-Hentai Cookie (ipb_member_id=...; ipb_pass_hash=...)")
 
+        self.theme_combo = QComboBox()
+        self.theme_combo.addItem("🌙 夜间模式 (Dark)", "dark")
+        self.theme_combo.addItem("☀️ 日间模式 (Light)", "light")
+        idx_theme = self.theme_combo.findData(self._theme_mode)
+        if idx_theme >= 0:
+            self.theme_combo.setCurrentIndex(idx_theme)
+        self.theme_combo.currentIndexChanged.connect(self._on_theme_combo_changed)
+
         self.concurrency_spin = QSpinBox()
         self.concurrency_spin.setRange(1, 8)
         self.concurrency_spin.setValue(self.config.max_concurrency)
 
+        net_form.addRow("界面外观:", self.theme_combo)
         net_form.addRow("本机代理地址:", self.proxy_edit)
         net_form.addRow("SauceNAO API Keys:", keys_panel)
         net_form.addRow("E-Hentai Cookie:", self.ehentai_cookies_edit)
@@ -1447,6 +1803,681 @@ class AcgTracerPcWindow(QMainWindow):
         layout.addStretch(1)
         return page
 
+    def _build_history_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setSpacing(8)
+
+        search_row = QHBoxLayout()
+        search_row.setSpacing(8)
+        self.history_search_edit = QLineEdit()
+        self.history_search_edit.setPlaceholderText("搜索全部历史（文件名 / 画师 / 作品 / PID / 作者ID / 链接）...")
+        self.history_search_edit.returnPressed.connect(lambda: self._refresh_history_items(force_global=True))
+
+        self.history_tier_combo = QComboBox()
+        for label, tier_key in [
+            ("全部级别", "ALL"),
+            ("🟢 已确定来源", "MATCHED"),
+            ("🟡 疑似待裁决", "AMBIGUOUS"),
+            ("🔴 未找到", "UNMATCHED"),
+            ("🤖 本地AI图", "AI_LOCAL"),
+        ]:
+            self.history_tier_combo.addItem(label, tier_key)
+        self.history_tier_combo.currentIndexChanged.connect(lambda *_: self._refresh_history_items())
+
+        self.chk_history_starred_only = _ContrastCheckBox("⭐ 仅看星标/收藏")
+        self.chk_history_starred_only.toggled.connect(lambda *_: self._refresh_history_runs())
+
+        self.btn_history_search = QPushButton("🔍 搜全库历史")
+        self.btn_history_search.clicked.connect(lambda: self._refresh_history_items(force_global=True))
+        self.btn_history_refresh = QPushButton("🔄 刷新")
+        self.btn_history_refresh.clicked.connect(self._refresh_history_runs)
+
+        search_row.addWidget(self.history_search_edit, 1)
+        search_row.addWidget(self.history_tier_combo)
+        search_row.addWidget(self.chk_history_starred_only)
+        search_row.addWidget(self.btn_history_search)
+        search_row.addWidget(self.btn_history_refresh)
+        layout.addLayout(search_row)
+
+        splitter = QSplitter(Qt.Orientation.Vertical)
+
+        runs_panel = QWidget()
+        runs_layout = QVBoxLayout(runs_panel)
+        runs_layout.setContentsMargins(0, 0, 0, 0)
+        runs_layout.setSpacing(6)
+        runs_bar = QHBoxLayout()
+        self.btn_history_load_run = QPushButton("📂 加载到审阅页（无需重扫）")
+        self.btn_history_load_run.setObjectName("primaryBtn")
+        self.btn_history_load_run.clicked.connect(self._load_selected_history_run)
+        self.btn_history_resume_run = QPushButton("▶ 继续未完成项")
+        self.btn_history_resume_run.clicked.connect(self._resume_selected_history_run)
+        self.btn_history_star_run = QPushButton("⭐ 星标/取消")
+        self.btn_history_star_run.clicked.connect(self._toggle_selected_history_run_star)
+        self.btn_history_rename_run = QPushButton("✏️ 备注")
+        self.btn_history_rename_run.clicked.connect(self._rename_selected_history_run)
+        self.btn_history_delete_run = QPushButton("🗑 删除选中批次")
+        self.btn_history_delete_run.clicked.connect(self._delete_selected_history_run)
+        self.history_runs_count_label = QLabel("共 0 批次 (⭐0) · 0 条记录 · 0 条缓存")
+        self.history_runs_count_label.setObjectName("mutedLabel")
+        runs_bar.addWidget(self.btn_history_load_run)
+        runs_bar.addWidget(self.btn_history_resume_run)
+        runs_bar.addWidget(self.btn_history_star_run)
+        runs_bar.addWidget(self.btn_history_rename_run)
+        runs_bar.addWidget(self.btn_history_delete_run)
+        runs_bar.addStretch(1)
+        runs_bar.addWidget(self.history_runs_count_label)
+        runs_layout.addLayout(runs_bar)
+
+        self.history_runs_table = QTableWidget(0, 9)
+        self.history_runs_table.setHorizontalHeaderLabels(
+            ["⭐", "更新时间", "备注 / 输入路径", "状态", "进度", "已确定", "疑似", "未找到", "批次ID"]
+        )
+        self.history_runs_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.history_runs_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.history_runs_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.history_runs_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.history_runs_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.history_runs_table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.history_runs_table.setWordWrap(False)
+        runs_header = self.history_runs_table.horizontalHeader()
+        runs_header.setStretchLastSection(False)
+        for idx, w in enumerate([36, 132, 340, 76, 86, 62, 58, 62, 116]):
+            runs_header.setSectionResizeMode(idx, QHeaderView.ResizeMode.Interactive)
+            self.history_runs_table.setColumnWidth(idx, w)
+        self.history_runs_table.itemSelectionChanged.connect(self._on_history_run_selected)
+        self.history_runs_table.cellDoubleClicked.connect(lambda *_: self._load_selected_history_run())
+        runs_layout.addWidget(self.history_runs_table, 1)
+        splitter.addWidget(runs_panel)
+
+        items_panel = QWidget()
+        items_layout = QVBoxLayout(items_panel)
+        items_layout.setContentsMargins(0, 0, 0, 0)
+        items_layout.setSpacing(6)
+        items_bar = QHBoxLayout()
+        self.btn_history_open_item = QPushButton("👁 在审阅页查看此图")
+        self.btn_history_open_item.clicked.connect(self._open_selected_history_item)
+        self.btn_history_load_items_to_review = QPushButton("📋 载入当前列表到审阅页")
+        self.btn_history_load_items_to_review.clicked.connect(self._load_history_items_to_review)
+        self.btn_history_star_item = QPushButton("⭐ 收藏/取消")
+        self.btn_history_star_item.clicked.connect(self._toggle_selected_history_items_star)
+        self.btn_history_delete_items = QPushButton("🗑 删除选中条目")
+        self.btn_history_delete_items.clicked.connect(self._delete_selected_history_items)
+        self.btn_history_export = QPushButton("📤 导出清单")
+        self.btn_history_export.clicked.connect(self._export_history_items)
+        self.history_items_count_label = QLabel("显示 0 条历史图片记录")
+        self.history_items_count_label.setObjectName("mutedLabel")
+        items_bar.addWidget(self.btn_history_open_item)
+        items_bar.addWidget(self.btn_history_load_items_to_review)
+        items_bar.addWidget(self.btn_history_star_item)
+        items_bar.addWidget(self.btn_history_delete_items)
+        items_bar.addWidget(self.btn_history_export)
+        items_bar.addStretch(1)
+        items_bar.addWidget(self.history_items_count_label)
+        items_layout.addLayout(items_bar)
+
+        self.history_items_table = QTableWidget(0, 8)
+        self.history_items_table.setHorizontalHeaderLabels(
+            ["⭐", "文件名", "分级", "最佳引擎", "画师", "PID / 作者ID", "原出处", "所属批次"]
+        )
+        self.history_items_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.history_items_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.history_items_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.history_items_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.history_items_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.history_items_table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.history_items_table.setWordWrap(False)
+        items_header = self.history_items_table.horizontalHeader()
+        items_header.setStretchLastSection(False)
+        for idx, w in enumerate([36, 175, 92, 102, 124, 140, 275, 90]):
+            items_header.setSectionResizeMode(idx, QHeaderView.ResizeMode.Interactive)
+            self.history_items_table.setColumnWidth(idx, w)
+        self.history_items_table.cellDoubleClicked.connect(lambda *_: self._open_selected_history_item())
+        items_layout.addWidget(self.history_items_table, 1)
+        splitter.addWidget(items_panel)
+
+        splitter.setSizes([250, 390])
+        layout.addWidget(splitter, 1)
+
+        maint_row = QHBoxLayout()
+        maint_row.setSpacing(8)
+        maint_lbl = QLabel("历史库维护:")
+        maint_lbl.setObjectName("mutedLabel")
+        self.btn_history_prune_missing = QPushButton("🧼 清理失效路径")
+        self.btn_history_prune_missing.clicked.connect(self._prune_missing_history_files)
+        self.btn_history_clear_cache = QPushButton("🗄 清空识图缓存")
+        self.btn_history_clear_cache.clicked.connect(self._clear_image_cache)
+        self.btn_history_clear_unstarred = QPushButton("🧹 清理未星标")
+        self.btn_history_clear_unstarred.clicked.connect(self._clear_unstarred_history_runs)
+        self.btn_history_clear_all = QPushButton("🗑 清空全部历史")
+        self.btn_history_clear_all.clicked.connect(self._clear_all_history_runs)
+        maint_row.addWidget(maint_lbl)
+        maint_row.addWidget(self.btn_history_prune_missing)
+        maint_row.addWidget(self.btn_history_clear_cache)
+        maint_row.addWidget(self.btn_history_clear_unstarred)
+        maint_row.addWidget(self.btn_history_clear_all)
+        maint_row.addStretch(1)
+        layout.addLayout(maint_row)
+        return page
+
+    def _on_main_tab_changed(self, idx: int) -> None:
+        if idx == 3:
+            self._refresh_history_runs()
+
+    @staticmethod
+    def _format_ts(ts: int) -> str:
+        if not ts or ts <= 0:
+            return "-"
+        try:
+            return datetime.fromtimestamp(int(ts)).strftime("%Y-%m-%d %H:%M")
+        except (ValueError, OSError, OverflowError):
+            return "-"
+
+    def _selected_history_run_ids(self) -> list[str]:
+        rids: list[str] = []
+        model = self.history_runs_table.selectionModel()
+        if model is not None:
+            for idx in model.selectedRows():
+                cell = self.history_runs_table.item(idx.row(), 0)
+                rid = str(cell.data(Qt.ItemDataRole.UserRole) or "") if cell is not None else ""
+                if rid and rid not in rids:
+                    rids.append(rid)
+        if not rids:
+            for cell in self.history_runs_table.selectedItems():
+                rid = str(cell.data(Qt.ItemDataRole.UserRole) or "")
+                if rid and rid not in rids:
+                    rids.append(rid)
+        return rids
+
+    def _selected_history_run_id(self) -> str:
+        rids = self._selected_history_run_ids()
+        return rids[0] if rids else ""
+
+    def _selected_history_item_keys(self) -> list[tuple[str, str]]:
+        pairs: list[tuple[str, str]] = []
+        model = self.history_items_table.selectionModel()
+        if model is not None:
+            for idx in model.selectedRows():
+                cell = self.history_items_table.item(idx.row(), 0)
+                payload = cell.data(Qt.ItemDataRole.UserRole) if cell is not None else None
+                if isinstance(payload, tuple) and len(payload) == 2:
+                    pair = (str(payload[0]), str(payload[1]))
+                    if pair[0] and pair[1] and pair not in pairs:
+                        pairs.append(pair)
+        if not pairs:
+            for cell in self.history_items_table.selectedItems():
+                payload = cell.data(Qt.ItemDataRole.UserRole)
+                if isinstance(payload, tuple) and len(payload) == 2:
+                    pair = (str(payload[0]), str(payload[1]))
+                    if pair[0] and pair[1] and pair not in pairs:
+                        pairs.append(pair)
+        return pairs
+
+    def _on_history_run_selected(self) -> None:
+        if not self.history_search_edit.text().strip():
+            self._refresh_history_items(force_global=False)
+
+    def _refresh_history_runs(self) -> None:
+        prev_run_id = self._selected_history_run_id()
+        starred_only = self.chk_history_starred_only.isChecked() if hasattr(self, "chk_history_starred_only") else False
+        store = PcTracerStore(self.config.db_path)
+        try:
+            runs = store.list_runs_with_stats(limit=50, starred_only=starred_only)
+            summary = store.get_history_summary()
+        finally:
+            store.close()
+        self._history_runs_cache = runs
+
+        status_map = {
+            "completed": "已完成",
+            "running": "进行中",
+            "paused": "已暂停",
+            "cancelled": "已取消",
+        }
+        self.history_runs_table.blockSignals(True)
+        self.history_runs_table.setRowCount(len(runs))
+        restore_row = 0 if runs else -1
+        for r_idx, r in enumerate(runs):
+            rid = str(r.get("run_id") or "")
+            if prev_run_id and rid == prev_run_id:
+                restore_row = r_idx
+            total = int(r.get("total_count") or 0)
+            done = int(r.get("done_count") or 0)
+            note = str(r.get("note") or "").strip()
+            in_sum = str(r.get("input_summary") or "-")
+            disp_path = f"[{note}] {in_sum}" if note else in_sum
+            vals = [
+                "⭐" if r.get("starred") else "",
+                self._format_ts(int(r.get("updated_at") or 0)),
+                disp_path,
+                status_map.get(str(r.get("status") or ""), str(r.get("status") or "-")),
+                f"{done}/{total}",
+                str(int(r.get("matched_count") or 0)),
+                str(int(r.get("ambiguous_count") or 0)),
+                str(int(r.get("unmatched_count") or 0)),
+                rid,
+            ]
+            for c_idx, text in enumerate(vals):
+                cell = QTableWidgetItem(text)
+                cell.setData(Qt.ItemDataRole.UserRole, rid)
+                cell.setToolTip(in_sum if c_idx == 2 else text)
+                self.history_runs_table.setItem(r_idx, c_idx, cell)
+        if restore_row >= 0:
+            self.history_runs_table.selectRow(restore_row)
+        self.history_runs_table.blockSignals(False)
+        self.history_runs_count_label.setText(
+            f"共 {summary['run_count']} 批次 (⭐{summary['starred_run_count']}) · "
+            f"{summary['item_count']} 条记录 · {summary['cache_count']} 条缓存"
+        )
+        self._refresh_history_items(force_global=bool(self.history_search_edit.text().strip()))
+
+    def _refresh_history_items(self, force_global: bool = False) -> None:
+        query = self.history_search_edit.text().strip()
+        tier = str(self.history_tier_combo.currentData() or "ALL")
+        starred_only = self.chk_history_starred_only.isChecked() if hasattr(self, "chk_history_starred_only") else False
+        selected_run_id = self._selected_history_run_id()
+        target_run_id = None if (force_global or query or starred_only) else (selected_run_id or None)
+
+        store = PcTracerStore(self.config.db_path)
+        try:
+            items = store.search_history_items(
+                query=query,
+                tier=tier,
+                run_id=target_run_id,
+                starred_only=starred_only,
+                limit=300,
+            )
+        finally:
+            store.close()
+        self._history_items_cache = items
+
+        self.history_items_table.setRowCount(len(items))
+        for r_idx, it in enumerate(items):
+            scored = it.scored or {}
+            clue = it.filename_clue or {}
+            tier_val = str(scored.get("tier") or ("PENDING" if it.status == "pending" else "UNMATCHED"))
+            pid = str(scored.get("best_pid") or clue.get("pid") or "").strip()
+            aid = str(scored.get("best_author_id") or clue.get("author_id") or "").strip()
+            id_bits = []
+            if pid:
+                id_bits.append(f"PID:{pid}")
+            if aid:
+                id_bits.append(f"ID:{aid}")
+            origin = str(
+                scored.get("best_original_source_url")
+                or scored.get("best_source_url")
+                or clue.get("original_source_url")
+                or clue.get("source_url")
+                or "-"
+            )
+            vals = [
+                "⭐" if it.starred else "",
+                it.file_name,
+                tier_val,
+                str(scored.get("best_engine") or "-"),
+                str(scored.get("best_artist") or clue.get("artist") or "-"),
+                " / ".join(id_bits) if id_bits else "-",
+                origin,
+                it.run_id[:8],
+            ]
+            for c_idx, text in enumerate(vals):
+                cell = QTableWidgetItem(text)
+                cell.setData(Qt.ItemDataRole.UserRole, (it.run_id, it.file_path))
+                cell.setToolTip(text)
+                self.history_items_table.setItem(r_idx, c_idx, cell)
+
+        scope_txt = "全库匹配" if (force_global or query or starred_only or not target_run_id) else f"批次 {target_run_id[:8]}"
+        self.history_items_count_label.setText(f"{scope_txt}：显示 {len(items)} 条历史图片记录")
+
+    def _load_history_run(
+        self,
+        run_id: str,
+        select_file_path: str | None = None,
+        switch_to_results: bool = True,
+        select_first: bool = True,
+    ) -> bool:
+        if not run_id:
+            return False
+        store = PcTracerStore(self.config.db_path)
+        try:
+            all_items = store.list_run_items(run_id)
+            runs = store.list_runs_with_stats(limit=50)
+        finally:
+            store.close()
+        if not all_items:
+            return False
+
+        run_meta = next((r for r in runs if str(r.get("run_id") or "") == run_id), None)
+        done_items = [it for it in all_items if it.status == "done"]
+        display_items = done_items or all_items
+
+        self.current_run_id = run_id
+        self._items_by_path = {it.file_path: it for it in display_items}
+        self.current_items = display_items
+        self.current_bundle = None
+
+        if run_meta is not None:
+            in_sum = str(run_meta.get("input_summary") or "").strip()
+            out_dir = str(run_meta.get("output_dir") or "").strip()
+            if in_sum:
+                self.input_edit.setText(in_sum)
+                parsed_paths = [Path(x.strip()) for x in in_sum.split(",") if x.strip() and Path(x.strip()).exists()]
+                if parsed_paths:
+                    self.input_paths = parsed_paths
+            if out_dir:
+                self.output_edit.setText(out_dir)
+
+        counts = {"MATCHED": 0, "AMBIGUOUS": 0, "AI_LOCAL": 0, "UNMATCHED": 0}
+        for it in done_items:
+            t = str((it.scored or {}).get("tier") or "")
+            if t in counts:
+                counts[t] += 1
+        self.progress_bar.setMaximum(max(1, len(all_items)))
+        self.progress_bar.setValue(len(done_items))
+        self.stats_label.setText(
+            f"历史批次 [{run_id[:8]}]: {len(done_items)}/{len(all_items)} | "
+            f"🟢{counts['MATCHED']} 🟡{counts['AMBIGUOUS']} 🤖{counts['AI_LOCAL']} 🔴{counts['UNMATCHED']}"
+        )
+
+        if select_file_path:
+            target_it = self._items_by_path.get(select_file_path)
+            if target_it is not None and self.current_filter != "ALL":
+                if (target_it.scored or {}).get("tier") != self.current_filter:
+                    self.current_filter = "ALL"
+                    for k, btn in self.filter_buttons.items():
+                        btn.setChecked(k == "ALL")
+
+        self._reload_table()
+        self._on_preset_changed()
+
+        selected_ok = False
+        if select_file_path:
+            for r_idx in range(self.table.rowCount()):
+                cell = self.table.item(r_idx, 0)
+                if cell is not None and cell.data(Qt.ItemDataRole.UserRole) == select_file_path:
+                    self.table.selectRow(r_idx)
+                    self._on_table_selection_changed()
+                    selected_ok = True
+                    break
+        if not selected_ok and select_first and self.table.rowCount() > 0:
+            self.table.selectRow(0)
+            self._on_table_selection_changed()
+
+        if switch_to_results:
+            self.tabs.setCurrentIndex(0)
+        self._show_notice(
+            f"📂 已加载历史批次 [{run_id[:8]}]（共 {len(display_items)} 条已扫结果，无需重新扫描）",
+            "success",
+        )
+        return True
+
+    def _load_selected_history_run(self) -> None:
+        rid = self._selected_history_run_id()
+        if not rid:
+            QMessageBox.information(self, "请先选择批次", "请先在上方历史批次列表中选择一条记录。")
+            return
+        self._load_history_run(rid, switch_to_results=True, select_first=True)
+
+    def _open_selected_history_item(self) -> None:
+        sel = self.history_items_table.selectedItems()
+        if not sel:
+            QMessageBox.information(self, "请先选择图片", "请先在下方历史图片列表中选择一条记录。")
+            return
+        payload = sel[0].data(Qt.ItemDataRole.UserRole)
+        if not isinstance(payload, tuple) or len(payload) != 2:
+            return
+        rid, file_path = payload
+        self._load_history_run(str(rid), select_file_path=str(file_path), switch_to_results=True, select_first=True)
+
+    def _load_history_items_to_review(self) -> None:
+        if not self._history_items_cache:
+            QMessageBox.information(self, "暂无历史记录", "当前列表为空，请先选择历史批次或搜索关键词。")
+            return
+        unique_items: list[StoredBatchItem] = []
+        seen: set[str] = set()
+        for it in self._history_items_cache:
+            if it.file_path not in seen:
+                seen.add(it.file_path)
+                unique_items.append(it)
+        self.current_items = unique_items
+        self._items_by_path = {it.file_path: it for it in unique_items}
+        self.current_bundle = None
+        self.current_filter = "ALL"
+        for k, btn in self.filter_buttons.items():
+            btn.setChecked(k == "ALL")
+        self._reload_table()
+        if self.table.rowCount() > 0:
+            self.table.selectRow(0)
+            self._on_table_selection_changed()
+        self.tabs.setCurrentIndex(0)
+        self._show_notice(f"📋 已载入 {len(unique_items)} 条历史图片记录到审阅页（无需重扫）", "success")
+
+    def _resume_selected_history_run(self) -> None:
+        if self._batch_worker is not None and self._batch_worker.isRunning():
+            QMessageBox.information(self, "任务运行中", "当前已有批量任务正在运行，请先暂停或等待完成。")
+            return
+        rid = self._selected_history_run_id()
+        if not rid:
+            QMessageBox.information(self, "请先选择批次", "请先在上方历史批次列表中选择一条记录。")
+            return
+        run_meta = next((r for r in self._history_runs_cache if str(r.get("run_id") or "") == rid), None)
+        out_dir = self._resolved_output_dir()
+        if run_meta is not None:
+            in_sum = str(run_meta.get("input_summary") or "").strip()
+            out_str = str(run_meta.get("output_dir") or "").strip()
+            if in_sum:
+                self.input_edit.setText(in_sum)
+                parsed = [Path(x.strip()) for x in in_sum.split(",") if x.strip() and Path(x.strip()).exists()]
+                if parsed:
+                    self.input_paths = parsed
+            if out_str:
+                self.output_edit.setText(out_str)
+                out_dir = Path(out_str).resolve()
+        self._sync_settings_to_config(include_orca=False)
+        self.tabs.setCurrentIndex(0)
+        self._launch_batch_worker(
+            out_dir=out_dir,
+            resume_run_id=rid,
+            rerun_unresolved_only=False,
+            initial_status=f"正在继续历史批次 [{rid[:8]}] 未完成项...",
+        )
+
+    def _delete_selected_history_run(self) -> None:
+        rids = self._selected_history_run_ids()
+        if not rids:
+            QMessageBox.information(self, "请先选择批次", "请先在上方历史批次列表中选择一条或多条记录。")
+            return
+        ans = QMessageBox.question(
+            self,
+            "确认删除历史批次",
+            f"确定要删除选中的 {len(rids)} 个历史批次记录吗？\n（仅删除历史数据库记录，不会删除磁盘上的原图文件）",
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        store = PcTracerStore(self.config.db_path)
+        try:
+            deleted = store.delete_runs(rids)
+        finally:
+            store.close()
+        if self.current_run_id in rids:
+            self.current_run_id = ""
+        self._refresh_history_runs()
+        if deleted:
+            self._show_notice(f"🗑 已删除 {deleted} 个历史批次（原图文件未改动）", "info")
+
+    def _toggle_selected_history_run_star(self) -> None:
+        rids = self._selected_history_run_ids()
+        if not rids:
+            QMessageBox.information(self, "请先选择批次", "请先在上方历史批次列表中选择一条或多条记录。")
+            return
+        starred_by_rid = {str(r.get("run_id") or ""): bool(r.get("starred")) for r in self._history_runs_cache}
+        target_star = not all(starred_by_rid.get(r, False) for r in rids)
+        store = PcTracerStore(self.config.db_path)
+        try:
+            for rid in rids:
+                store.set_run_starred(rid, target_star)
+        finally:
+            store.close()
+        self._refresh_history_runs()
+        self._show_notice(
+            f"{'⭐ 已星标' if target_star else '☆ 已取消星标'} {len(rids)} 个历史批次",
+            "success",
+        )
+
+    def _rename_selected_history_run(self) -> None:
+        rid = self._selected_history_run_id()
+        if not rid:
+            QMessageBox.information(self, "请先选择批次", "请先在上方历史批次列表中选择一条记录。")
+            return
+        cur_meta = next((r for r in self._history_runs_cache if str(r.get("run_id") or "") == rid), {})
+        cur_note = str(cur_meta.get("note") or "")
+        new_note, ok = QInputDialog.getText(
+            self,
+            "编辑批次备注",
+            f"为历史批次 [{rid[:8]}] 设置备注名（留空可清除备注）：",
+            text=cur_note,
+        )
+        if not ok:
+            return
+        store = PcTracerStore(self.config.db_path)
+        try:
+            store.set_run_note(rid, new_note)
+        finally:
+            store.close()
+        self._refresh_history_runs()
+        self._show_notice(
+            f"✏️ 已更新批次 [{rid[:8]}] 备注" if new_note.strip() else f"✏️ 已清除批次 [{rid[:8]}] 备注",
+            "info",
+        )
+
+    def _toggle_selected_history_items_star(self) -> None:
+        pairs = self._selected_history_item_keys()
+        if not pairs:
+            QMessageBox.information(self, "请先选择图片", "请先在下方历史图片列表中选择一条或多条记录。")
+            return
+        starred_map = {(it.run_id, it.file_path): bool(it.starred) for it in self._history_items_cache}
+        target_star = not all(starred_map.get(p, False) for p in pairs)
+        store = PcTracerStore(self.config.db_path)
+        try:
+            for rid, fp in pairs:
+                store.set_item_starred(rid, fp, target_star)
+        finally:
+            store.close()
+        self._refresh_history_items(force_global=bool(self.history_search_edit.text().strip()))
+        self._show_notice(
+            f"{'⭐ 已收藏' if target_star else '☆ 已取消收藏'} {len(pairs)} 条图片记录",
+            "success",
+        )
+
+    def _delete_selected_history_items(self) -> None:
+        pairs = self._selected_history_item_keys()
+        if not pairs:
+            QMessageBox.information(self, "请先选择图片", "请先在下方历史图片列表中选择一条或多条记录。")
+            return
+        ans = QMessageBox.question(
+            self,
+            "确认删除图片历史记录",
+            f"确定要从历史库删除选中的 {len(pairs)} 条图片记录吗？\n（仅删除数据库记录，不会删除磁盘上的原图文件）",
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        store = PcTracerStore(self.config.db_path)
+        try:
+            deleted = store.delete_history_items(pairs)
+        finally:
+            store.close()
+        self._refresh_history_runs()
+        self._show_notice(f"🗑 已删除 {deleted} 条图片历史记录（原图文件未改动）", "info")
+
+    def _clear_unstarred_history_runs(self) -> None:
+        ans = QMessageBox.question(
+            self,
+            "确认清理未星标历史",
+            "确定要删除所有未标⭐的历史批次记录吗？\n（已星标⭐批次与磁盘原图均会保留）",
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        store = PcTracerStore(self.config.db_path)
+        try:
+            removed = store.clear_unstarred_runs()
+        finally:
+            store.close()
+        self._refresh_history_runs()
+        self._show_notice(f"🧹 已清理 {removed} 个未星标历史批次（已保留⭐星标批次）", "info")
+
+    def _prune_missing_history_files(self) -> None:
+        store = PcTracerStore(self.config.db_path)
+        try:
+            dead_count = store.count_missing_files()
+        finally:
+            store.close()
+        if dead_count <= 0:
+            QMessageBox.information(self, "无需清理", "当前历史记录中的图片路径均有效，未发现失效条目。")
+            return
+        ans = QMessageBox.question(
+            self,
+            "确认清理失效路径",
+            f"检测到 {dead_count} 条历史记录的原图文件已从磁盘移除或移动。\n确定清理这些失效历史记录吗？",
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        store = PcTracerStore(self.config.db_path)
+        try:
+            pruned = store.prune_missing_files()
+        finally:
+            store.close()
+        self._refresh_history_runs()
+        self._show_notice(f"🧼 已清理 {pruned} 条失效路径历史记录", "info")
+
+    def _clear_image_cache(self) -> None:
+        ans = QMessageBox.question(
+            self,
+            "确认清空识图缓存",
+            "确定要清空跨批次感知哈希/识图缓存（image_cache）吗？\n（已扫批次记录与磁盘原图不变，下次遇到相同图片将重新联网查询）",
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        store = PcTracerStore(self.config.db_path)
+        try:
+            cleared = store.clear_image_cache()
+        finally:
+            store.close()
+        self._refresh_history_runs()
+        self._show_notice(f"🗄 已清空 {cleared} 条跨批次识图缓存", "info")
+
+    def _export_history_items(self) -> None:
+        items = list(self._history_items_cache)
+        if not items:
+            QMessageBox.information(self, "暂无可导出记录", "当前历史图片列表为空，请先选择历史批次或搜索关键词。")
+            return
+        dest_str, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出历史溯源清单",
+            str(APP_DIR / "history_export.csv"),
+            "CSV 表格 (*.csv);;JSON 数据 (*.json)",
+        )
+        if not dest_str:
+            return
+        count = export_history_items_to_file(items, Path(dest_str))
+        self._show_notice(f"📤 已导出 {count} 条历史记录至 {Path(dest_str).name}", "success")
+
+    def _clear_all_history_runs(self) -> None:
+        ans = QMessageBox.question(
+            self,
+            "确认清空全部历史",
+            "确定要清空所有历史批次记录吗？\n（仅清理历史记录，不会删除磁盘上的原图文件，此操作不可撤销）",
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        store = PcTracerStore(self.config.db_path)
+        try:
+            removed = store.clear_all_runs()
+        finally:
+            store.close()
+        self.current_run_id = ""
+        self._refresh_history_runs()
+        self._show_notice(f"🧹 已清空 {removed} 条历史批次记录（原图文件未改动）", "info")
+
     # Drag & drop handlers
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if event.mimeData().hasUrls():
@@ -1530,6 +2561,8 @@ class AcgTracerPcWindow(QMainWindow):
         self.config.chrome_profile_dir = self.chrome_profile_edit.text().strip()
         self.config.pixiv_phpsessid = normalize_pixiv_phpsessid(self.pixiv_sess_edit.text())
         self.config.auto_check_follow_status = self.chk_auto_check_follow.isChecked()
+        if hasattr(self, "theme_combo"):
+            self.config.theme_mode = str(self.theme_combo.currentData() or self._theme_mode)
         if include_orca:
             self.config.organize_mode = str(self.mode_combo.currentData() or "copy")
             self.config.default_output_dir = self.output_edit.text().strip()
@@ -1748,6 +2781,7 @@ class AcgTracerPcWindow(QMainWindow):
         self.btn_pause.setEnabled(False)
         self._reload_table()
         self._on_preset_changed()
+        self._refresh_history_runs()
         suffix = " · ⚠️ SauceNAO 额度已用尽（其余引擎已补全）" if self._saucenao_exhausted_in_run else ""
         self.stats_label.setText(
             f"批处理完成 ({len(items)} 张) · 清单已导出至 {bundle.manifest_path.name}{suffix}"
@@ -1879,7 +2913,7 @@ class AcgTracerPcWindow(QMainWindow):
             if selected_path is not None and it.file_path == selected_path:
                 restore_row = r_idx
             scored = it.scored or {}
-            tier = scored.get("tier") or "UNMATCHED"
+            tier = scored.get("tier") or ("PENDING" if it.status == "pending" else "UNMATCHED")
             sim = scored.get("best_similarity")
             sim_str = f"{sim}%" if sim is not None else "-"
             wc = " / ".join(x for x in (scored.get("best_work", ""), scored.get("best_character", "")) if x) or "-"
@@ -1992,8 +3026,16 @@ class AcgTracerPcWindow(QMainWindow):
             if is_linked and ck and ck not in self._social_follow_cache:
                 self._launch_social_action("check", self._sel_follow_target)
 
+        is_light = self._theme_mode == "light"
+        link_col = "#2E45A8" if is_light else "#9FB0FF"
+        ok_col = "#176B46" if is_light else "#6EE7B7"
+        err_col = "#B42318" if is_light else "#FCA5A5"
+        orig_col = "#1D4ED8" if is_light else "#93C5FD"
+        body_col = "#1A1D29" if is_light else "#ECEEF6"
+
         reason_text = scored.get("reason") or "-"
         lines = [
+            f"<html><head><style>body {{ color: {body_col}; }} a {{ color: {link_col}; }}</style></head><body>",
             f"<h3>{it.file_name}</h3>",
             f"<p><b>路径:</b> {it.file_path}<br/>",
             f"<b>尺寸:</b> {it.width}x{it.height} | <b>分级:</b> {scored.get('tier', 'UNMATCHED')}<br/>",
@@ -2026,15 +3068,15 @@ class AcgTracerPcWindow(QMainWindow):
             title = h.get("title") or h.get("artist") or url or "匹配条目"
             verify_badge = ""
             if extra.get("thumb_verified"):
-                verify_badge = f" <span style='color:#6EE7B7;'>✓ 视觉一致(dist={extra.get('thumb_dhash_dist')})</span>"
+                verify_badge = f" <span style='color:{ok_col};'>✓ 视觉一致(dist={extra.get('thumb_dhash_dist')})</span>"
             elif extra.get("visual_rejected"):
-                verify_badge = f" <span style='color:#FCA5A5;'>✗ 构图差异大(dist={extra.get('thumb_dhash_dist')})</span>"
-            orig_badge = f" <span style='color:#93C5FD;'>[提取出处: {extra.get('original_platform') or '原帖'}]</span>" if orig_hit_url else ""
+                verify_badge = f" <span style='color:{err_col};'>✗ 构图差异大(dist={extra.get('thumb_dhash_dist')})</span>"
+            orig_badge = f" <span style='color:{orig_col};'>[提取出处: {extra.get('original_platform') or '原帖'}]</span>" if orig_hit_url else ""
             if url:
                 lines.append(f'<li><b>[{h.get("engine")}]</b>{sim}{verify_badge}{orig_badge} {title} — <a href="{url}">{url}</a></li>')
             else:
                 lines.append(f'<li><b>[{h.get("engine")}]</b>{sim}{verify_badge} {title}</li>')
-        lines.append("</ul>")
+        lines.append("</ul></body></html>")
         self.detail_browser.setHtml("\n".join(lines))
 
     def _override_selected_tier(self, new_tier: str) -> None:
