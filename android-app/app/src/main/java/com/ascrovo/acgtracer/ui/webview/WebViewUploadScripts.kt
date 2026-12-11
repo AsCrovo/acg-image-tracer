@@ -11,19 +11,32 @@ object WebViewUploadScripts {
      * synthesize a File from AcgTracerBridge.getImageBase64(), assign it via DataTransfer,
      * and optionally submit the parent form.
      */
-    fun buildAutoInjectScript(site: SearchSiteConfig, fileName: String): String {
+    fun buildAutoInjectScript(
+        site: SearchSiteConfig,
+        fileName: String,
+        uploadToken: String = "",
+    ): String {
         val selectorJson = Json.encodeToString(site.inputSelector.ifBlank { "input[type='file']" })
         val preClickJson = Json.encodeToString(site.preClickSelector)
         val fileNameJson = Json.encodeToString(fileName.ifBlank { "query.jpg" })
         val postUrlJson = Json.encodeToString(site.postActionUrl)
         val fieldNameJson = Json.encodeToString(site.fileFieldName.ifBlank { "file" })
         val extraFieldsJson = Json.encodeToString(site.extraFields)
+        val tokenJson = Json.encodeToString(uploadToken)
         val directPost = site.uploadStrategy == UploadStrategy.DIRECT_MULTIPART_POST && site.postActionUrl.isNotBlank()
         val autoSubmit = site.autoSubmitForm
 
         return """
             (function() {
               try {
+                var incomingToken = $tokenJson;
+                if (incomingToken) {
+                  window.__acgTracerCurrentToken = incomingToken;
+                }
+                if (window.__acgInjectTimer) {
+                  clearInterval(window.__acgInjectTimer);
+                  window.__acgInjectTimer = null;
+                }
                 if (window.__acgTracerUploadedToken === window.__acgTracerCurrentToken && window.__acgTracerCurrentToken) {
                   return;
                 }
@@ -79,15 +92,45 @@ object WebViewUploadScripts {
                   return;
                 }
 
-                function findTargetInput() {
-                  var selectors = $selectorJson.split(',').map(function(s){ return s.trim(); }).filter(Boolean);
+                var selectors = $selectorJson.split(',').map(function(s){ return s.trim(); }).filter(Boolean);
+
+                function findInRoot(root) {
+                  if (!root || !root.querySelector) return null;
                   for (var i = 0; i < selectors.length; i++) {
-                    var el = document.querySelector(selectors[i]);
+                    var el = root.querySelector(selectors[i]);
                     if (el && el.tagName === 'INPUT' && el.type === 'file') {
                       return el;
                     }
                   }
-                  return document.querySelector("input[type='file']");
+                  var fallback = root.querySelector("input[type='file']");
+                  if (fallback) return fallback;
+                  if (root.querySelectorAll) {
+                    var all = root.querySelectorAll('*');
+                    for (var k = 0; k < all.length; k++) {
+                      if (all[k].shadowRoot) {
+                        var nested = findInRoot(all[k].shadowRoot);
+                        if (nested) return nested;
+                      }
+                    }
+                  }
+                  return null;
+                }
+
+                function findTargetInput() {
+                  return findInRoot(document);
+                }
+
+                function isChallengePage() {
+                  try {
+                    var title = (document.title || '');
+                    var bodyTxt = document.body ? (document.body.innerText || '') : '';
+                    if (/Just a moment|しばらくお待ちください|Attention Required|Verify you are human/i.test(title + ' ' + bodyTxt)) {
+                      return true;
+                    }
+                    return !!document.querySelector("iframe[src*='challenges.cloudflare.com'], #challenge-running, #turnstile-wrapper");
+                  } catch (e) {
+                    return false;
+                  }
                 }
 
                 function injectIntoInput(inputEl) {
@@ -130,6 +173,11 @@ object WebViewUploadScripts {
                   return;
                 }
 
+                if (isChallengePage()) {
+                  AcgTracerBridge.onAutoUploadState('NEED_ACTION', '等待站点安全验证，通过后将自动填入图片');
+                  return;
+                }
+
                 var preSel = $preClickJson;
                 if (preSel) {
                   var preList = preSel.split(',').map(function(s){ return s.trim(); }).filter(Boolean);
@@ -143,14 +191,20 @@ object WebViewUploadScripts {
                 }
 
                 var attempts = 0;
-                var timer = setInterval(function() {
+                window.__acgInjectTimer = setInterval(function() {
                   attempts++;
                   var found = findTargetInput();
                   if (found) {
-                    clearInterval(timer);
+                    clearInterval(window.__acgInjectTimer);
+                    window.__acgInjectTimer = null;
                     injectIntoInput(found);
-                  } else if (attempts >= 12) {
-                    clearInterval(timer);
+                  } else if (isChallengePage()) {
+                    clearInterval(window.__acgInjectTimer);
+                    window.__acgInjectTimer = null;
+                    AcgTracerBridge.onAutoUploadState('NEED_ACTION', '等待站点安全验证，通过后将自动填入图片');
+                  } else if (attempts >= 20) {
+                    clearInterval(window.__acgInjectTimer);
+                    window.__acgInjectTimer = null;
                     AcgTracerBridge.onAutoUploadState('NEED_ACTION', '请点页面上传图标(将自动填入原图)');
                   }
                 }, 400);
@@ -167,7 +221,11 @@ object WebViewUploadScripts {
      * Generates an instant local bootstrap HTML page that converts the bridge's base64 image
      * into a File via DataTransfer and submits a multipart/form-data POST directly to postActionUrl.
      */
-    fun buildDirectMultipartBootstrapHtml(site: SearchSiteConfig, fileName: String): String {
+    fun buildDirectMultipartBootstrapHtml(
+        site: SearchSiteConfig,
+        fileName: String,
+        darkTheme: Boolean = false,
+    ): String {
         val postUrlJson = Json.encodeToString(site.postActionUrl)
         val fieldNameJson = Json.encodeToString(site.fileFieldName.ifBlank { "file" })
         val fileNameJson = Json.encodeToString(fileName.ifBlank { "query.jpg" })
@@ -177,6 +235,12 @@ object WebViewUploadScripts {
             .replace("&", "&amp;")
             .replace("<", "&lt;")
             .replace(">", "&gt;")
+        val bgColor = if (darkTheme) "#11131a" else "#f7f8fc"
+        val fgColor = if (darkTheme) "#e3e4ed" else "#333333"
+        val ringBg = if (darkTheme) "#2a2d3a" else "#d0d5e8"
+        val ringAccent = if (darkTheme) "#bac3ff" else "#4355b9"
+        val btnBg = if (darkTheme) "#293ca0" else "#4355b9"
+        val btnFg = if (darkTheme) "#dee0ff" else "#ffffff"
 
         return """
             <!DOCTYPE html>
@@ -188,67 +252,114 @@ object WebViewUploadScripts {
                 body {
                   margin: 0; height: 100vh; display: flex; flex-direction: column;
                   align-items: center; justify-content: center; font-family: sans-serif;
-                  background: #f7f8fc; color: #333;
+                  background: $bgColor; color: $fgColor; padding: 16px; text-align: center;
                 }
                 .spinner {
-                  width: 32px; height: 32px; border: 3px solid #d0d5e8;
-                  border-top-color: #4355b9; border-radius: 50%;
+                  width: 32px; height: 32px; border: 3px solid $ringBg;
+                  border-top-color: $ringAccent; border-radius: 50%;
                   animation: spin 0.8s linear infinite; margin-bottom: 12px;
+                }
+                .retry-btn {
+                  margin-top: 14px; padding: 9px 18px; border: none; border-radius: 10px;
+                  background: $btnBg; color: $btnFg; font-size: 14px; font-weight: 600;
+                  display: none;
+                }
+                @media (prefers-color-scheme: dark) {
+                  body { background: #11131a; color: #e3e4ed; }
+                  .spinner { border-color: #2a2d3a; border-top-color: #bac3ff; }
+                  .retry-btn { background: #293ca0; color: #dee0ff; }
                 }
                 @keyframes spin { to { transform: rotate(360deg); } }
               </style>
             </head>
             <body>
               <div class="spinner"></div>
-              <div>正在向 $safeSiteName 上传图片...</div>
+              <div id="statusMsg">正在向 $safeSiteName 上传图片...</div>
+              <button id="retryBtn" class="retry-btn" type="button">重新上传</button>
               <script>
                 (function() {
-                  try {
-                    if (typeof AcgTracerBridge === 'undefined') {
-                      window.location.replace($fallbackUrlJson);
-                      return;
-                    }
-                    var b64 = AcgTracerBridge.getImageBase64();
-                    var mime = AcgTracerBridge.getImageMime() || 'image/jpeg';
-                    if (!b64) {
-                      AcgTracerBridge.onAutoUploadState('ERROR', '图片数据为空');
-                      return;
-                    }
-                    var bin = atob(b64);
-                    var len = bin.length;
-                    var arr = new Uint8Array(len);
-                    for (var i = 0; i < len; i++) arr[i] = bin.charCodeAt(i);
-                    var blob = new Blob([arr], { type: mime });
-                    var fileObj = new File([blob], $fileNameJson, { type: mime, lastModified: Date.now() });
+                  var submitted = false;
+                  var retried = false;
 
-                    var form = document.createElement('form');
-                    form.method = 'POST';
-                    form.action = $postUrlJson;
-                    form.enctype = 'multipart/form-data';
-                    var dt = new DataTransfer();
-                    dt.items.add(fileObj);
-                    var inp = document.createElement('input');
-                    inp.type = 'file';
-                    inp.name = $fieldNameJson;
-                    inp.files = dt.files;
-                    form.appendChild(inp);
+                  function submitOnce(forceRetry) {
+                    if (submitted && !forceRetry) return;
+                    try {
+                      if (typeof AcgTracerBridge === 'undefined') {
+                        window.location.replace($fallbackUrlJson);
+                        return;
+                      }
+                      var b64 = AcgTracerBridge.getImageBase64();
+                      var mime = AcgTracerBridge.getImageMime() || 'image/jpeg';
+                      if (!b64) {
+                        AcgTracerBridge.onAutoUploadState('ERROR', '图片数据为空');
+                        return;
+                      }
+                      var bin = atob(b64);
+                      var len = bin.length;
+                      var arr = new Uint8Array(len);
+                      for (var i = 0; i < len; i++) arr[i] = bin.charCodeAt(i);
+                      var blob = new Blob([arr], { type: mime });
+                      var fileObj = new File([blob], $fileNameJson, { type: mime, lastModified: Date.now() });
 
-                    var extras = $extraFieldsJson;
-                    Object.keys(extras).forEach(function(k) {
-                      var h = document.createElement('input');
-                      h.type = 'hidden';
-                      h.name = k;
-                      h.value = extras[k];
-                      form.appendChild(h);
-                    });
-                    document.body.appendChild(form);
-                    AcgTracerBridge.onAutoUploadState('SEARCHING', '正在直传提交...');
-                    form.submit();
-                  } catch (e) {
-                    if (typeof AcgTracerBridge !== 'undefined') {
-                      AcgTracerBridge.onAutoUploadState('ERROR', '直传失败: ' + e.message);
+                      var oldForm = document.getElementById('__acgDirectForm');
+                      if (oldForm && oldForm.parentNode) {
+                        oldForm.parentNode.removeChild(oldForm);
+                      }
+
+                      var form = document.createElement('form');
+                      form.id = '__acgDirectForm';
+                      form.method = 'POST';
+                      form.action = $postUrlJson;
+                      form.enctype = 'multipart/form-data';
+                      var dt = new DataTransfer();
+                      dt.items.add(fileObj);
+                      var inp = document.createElement('input');
+                      inp.type = 'file';
+                      inp.name = $fieldNameJson;
+                      inp.files = dt.files;
+                      form.appendChild(inp);
+
+                      var extras = $extraFieldsJson;
+                      Object.keys(extras).forEach(function(k) {
+                        var h = document.createElement('input');
+                        h.type = 'hidden';
+                        h.name = k;
+                        h.value = extras[k];
+                        form.appendChild(h);
+                      });
+                      document.body.appendChild(form);
+                      submitted = true;
+                      AcgTracerBridge.onAutoUploadState('SEARCHING', '正在直传提交...');
+                      form.submit();
+                    } catch (e) {
+                      if (typeof AcgTracerBridge !== 'undefined') {
+                        AcgTracerBridge.onAutoUploadState('ERROR', '直传失败: ' + e.message);
+                      }
                     }
                   }
+
+                  var btn = document.getElementById('retryBtn');
+                  if (btn) {
+                    btn.addEventListener('click', function() { submitOnce(true); });
+                  }
+
+                  if (document.readyState === 'loading') {
+                    document.addEventListener('DOMContentLoaded', function() {
+                      setTimeout(function() { submitOnce(false); }, 35);
+                    });
+                  } else {
+                    setTimeout(function() { submitOnce(false); }, 35);
+                  }
+
+                  setTimeout(function() {
+                    if (document.getElementById('retryBtn')) {
+                      if (btn) btn.style.display = 'inline-block';
+                      if (!retried) {
+                        retried = true;
+                        submitOnce(true);
+                      }
+                    }
+                  }, 2200);
                 })();
               </script>
             </body>
@@ -376,10 +487,19 @@ object WebViewUploadScripts {
                       var artMatch = colText.match(/(?:Creator|Member|Author|Artist)\s*:\s*([^\n\r]+)/i);
                       if (artMatch && artMatch[1]) {
                         artist = cleanText(artMatch[1]);
+                        // SauceNAO sometimes prefixes handles as "Twitter @user" / "X @user".
+                        artist = artist.replace(/^(?:twitter|x)\s+(?=@)/i, '');
                       }
                       var idMatch = colText.match(/(?:Member\s*ID|Creator\s*ID|Author\s*ID)\s*:\s*(\d+)/i);
                       if (idMatch && idMatch[1]) {
                         authorId = cleanText(idMatch[1]);
+                      }
+                      // SauceNAO prints "Creator: Name (pixiv 12345)" — keep the numeric
+                      // Pixiv ID as a fallback hint for when no author link overrides it.
+                      var pixivIdHint = '';
+                      var creatorPixivMatch = colText.match(/\((?:pixiv|Pixiv)\s+(\d{2,12})\)/);
+                      if (creatorPixivMatch && creatorPixivMatch[1]) {
+                        pixivIdHint = creatorPixivMatch[1];
                       }
                       var anchors = row.querySelectorAll('.resultcontentcolumn a[href], .resulttable a[href]');
                       var bestUrl = '';
@@ -400,6 +520,9 @@ object WebViewUploadScripts {
                             authorId = xm[1];
                           }
                           var xTxt = cleanText(anchors[j].textContent);
+                          // Drop the redundant "Twitter " / "X " label SauceNAO prints
+                          // before the handle, so only "@NeoN_0000_" survives.
+                          xTxt = xTxt.replace(/^(?:twitter|x)\s+(?=@)/i, '');
                           if (!artist && xTxt && xTxt.length <= 60) artist = xTxt;
                         }
                         if (!bestUrl && isArtworkLink(href)) {
@@ -407,6 +530,9 @@ object WebViewUploadScripts {
                         } else if (!fallbackUrl) {
                           fallbackUrl = href;
                         }
+                      }
+                      if (!authorId && pixivIdHint) {
+                        authorId = pixivIdHint;
                       }
                       results.push({
                         url: bestUrl || fallbackUrl,

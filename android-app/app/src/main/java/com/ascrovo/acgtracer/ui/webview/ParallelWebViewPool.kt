@@ -24,6 +24,7 @@ import com.ascrovo.acgtracer.util.ExternalAppLauncher
 import com.ascrovo.acgtracer.util.PreparedSearchImage
 import com.ascrovo.acgtracer.util.WebExtractedCandidate
 import com.ascrovo.acgtracer.util.WebResultExtractor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -31,6 +32,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
 import java.io.File
 
 enum class SiteLoadStatus {
@@ -52,6 +54,67 @@ data class SiteTabRuntimeState(
 )
 
 /**
+ * Pure deterministic rules for WebView upload tokens, navigation filtering, and sync gating.
+ */
+object WebSearchDispatchPolicy {
+
+    private val TRAILING_SHORT_EXT_RE = Regex("""\.[A-Za-z0-9]{1,5}$""")
+    private val UNSAFE_NAME_CHARS_RE = Regex("""[\r\n\t"]+""")
+
+    fun buildBaseSearchToken(imageId: String, fileLastModified: Long, fileLength: Long): String =
+        "${imageId}_${fileLastModified}_${fileLength}"
+
+    fun buildSlotToken(baseToken: String, reloadSeq: Int): String =
+        if (reloadSeq <= 0 || baseToken.isBlank()) baseToken else "${baseToken}_r${reloadSeq}"
+
+    fun isIgnorablePageUrl(url: String?): Boolean {
+        val u = url?.trim().orEmpty()
+        return u.isEmpty() ||
+            u.equals("about:blank", ignoreCase = true) ||
+            u.startsWith("chrome-error://", ignoreCase = true) ||
+            u.startsWith("data:text/html", ignoreCase = true)
+    }
+
+    fun shouldIgnorePageFinished(
+        url: String?,
+        awaitingNavigationStart: Boolean,
+        isDirectMultipart: Boolean,
+    ): Boolean {
+        val u = url?.trim().orEmpty()
+        if (u.isEmpty() ||
+            u.equals("about:blank", ignoreCase = true) ||
+            u.startsWith("chrome-error://", ignoreCase = true)
+        ) {
+            return true
+        }
+        return !isDirectMultipart && awaitingNavigationStart
+    }
+
+    /**
+     * Normalizes display filename to match the actual JPEG bytes of webSearchFile
+     * so engines never reject extension vs MIME mismatches (e.g. MD5 stems without extension).
+     */
+    fun sanitizeUploadFileName(displayName: String): String {
+        val base = displayName
+            .trim()
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace(UNSAFE_NAME_CHARS_RE, "")
+            .trim()
+        if (base.isEmpty()) return "query.jpg"
+        val stem = TRAILING_SHORT_EXT_RE.replace(base, "").trim().ifEmpty { "query" }
+        val bounded = if (stem.length > 96) stem.take(96) else stem
+        return "$bounded.jpg"
+    }
+
+    fun shouldStartSlotsForSync(
+        hasCurrentImage: Boolean,
+        currentToken: String,
+        slotStartedToken: String,
+    ): Boolean = hasCurrentImage && currentToken.isNotEmpty() && slotStartedToken != currentToken
+}
+
+/**
  * Keeps one active WebView per enabled search site inside a single FrameLayout,
  * toggling visibility instead of detaching/recreating so all sites upload and render
  * concurrently in the background.
@@ -71,16 +134,27 @@ class ParallelWebViewPool(
     private class SiteSlot(
         var config: SearchSiteConfig,
         val webView: WebView,
-        @Volatile var uploadDispatchedForToken: String = "",
+        @Volatile var activeSlotToken: String = "",
+        @Volatile var reloadCounter: Int = 0,
+        @Volatile var uploadConfirmedForToken: String = "",
+        @Volatile var injectDispatchedUrl: String = "",
         @Volatile var searchStartedForToken: String = "",
+        @Volatile var awaitingNavigationStart: Boolean = false,
         @Volatile var clearHistoryOnResultFinish: Boolean = false,
     )
 
     private val slots = linkedMapOf<String, SiteSlot>()
+    @Volatile
     private var currentImage: PreparedSearchImage? = null
+    @Volatile
     private var currentImageBase64: String = ""
+    @Volatile
     private var currentSearchToken: String = ""
+    private var latestSearchRequestSeq: Long = 0L
     private var activeSiteId: String = ""
+
+    @Volatile
+    var isDarkTheme: Boolean = false
 
     @Volatile
     var manualPickNextChooser: Boolean = false
@@ -98,6 +172,8 @@ class ParallelWebViewPool(
         _extractedResults.asSharedFlow()
 
     fun syncSites(sites: List<SearchSiteConfig>, activeId: String) {
+        // Bind activeSiteId BEFORE launching slots so lazyOnSelect evaluates against the real active tab.
+        activeSiteId = activeId
         val enabledSites = sites.filter { it.enabled }.sortedBy { it.order }
         val enabledIds = enabledSites.mapTo(mutableSetOf()) { it.id }
 
@@ -112,6 +188,7 @@ class ParallelWebViewPool(
             _tabStates.update { it - id }
         }
 
+        val hasImg = currentImage != null
         // Create or update enabled sites
         for (site in enabledSites) {
             val existing = slots[site.id]
@@ -129,11 +206,18 @@ class ParallelWebViewPool(
                 _tabStates.update {
                     it + (site.id to SiteTabRuntimeState(siteId = site.id, currentUrl = site.url))
                 }
-                if (currentImage != null && slot.searchStartedForToken != currentSearchToken) {
+                if (WebSearchDispatchPolicy.shouldStartSlotsForSync(hasImg, currentSearchToken, slot.searchStartedForToken)) {
+                    slot.activeSlotToken = currentSearchToken
                     launchSearchOnSlot(slot)
                 }
             } else {
                 existing.config = site
+                if (WebSearchDispatchPolicy.shouldStartSlotsForSync(hasImg, currentSearchToken, existing.searchStartedForToken)) {
+                    if (existing.activeSlotToken.isEmpty()) {
+                        existing.activeSlotToken = currentSearchToken
+                    }
+                    launchSearchOnSlot(existing)
+                }
             }
         }
 
@@ -147,40 +231,120 @@ class ParallelWebViewPool(
         }
         val activeSlot = slots[siteId]
         if (activeSlot != null &&
-            currentImage != null &&
-            currentSearchToken.isNotEmpty() &&
-            activeSlot.searchStartedForToken != currentSearchToken
+            WebSearchDispatchPolicy.shouldStartSlotsForSync(
+                currentImage != null,
+                currentSearchToken,
+                activeSlot.searchStartedForToken,
+            )
         ) {
+            if (activeSlot.activeSlotToken.isEmpty()) {
+                activeSlot.activeSlotToken = currentSearchToken
+            }
             launchSearchOnSlot(activeSlot)
         }
     }
 
-    fun startParallelSearch(image: PreparedSearchImage) {
-        val newToken = "${image.id}_${image.webSearchFile.lastModified()}_${image.webSearchFile.length()}"
-        if (newToken == currentSearchToken) {
+    suspend fun startParallelSearch(image: PreparedSearchImage) {
+        val newToken = WebSearchDispatchPolicy.buildBaseSearchToken(
+            imageId = image.id,
+            fileLastModified = image.webSearchFile.lastModified(),
+            fileLength = image.webSearchFile.length(),
+        )
+        if (newToken == currentSearchToken && currentImage != null && currentImageBase64.isNotEmpty()) {
+            for (slot in slots.values) {
+                if (WebSearchDispatchPolicy.shouldStartSlotsForSync(true, currentSearchToken, slot.searchStartedForToken)) {
+                    if (slot.activeSlotToken.isEmpty()) {
+                        slot.activeSlotToken = currentSearchToken
+                    }
+                    launchSearchOnSlot(slot)
+                }
+            }
             return
         }
+
+        val reqSeq = ++latestSearchRequestSeq
+        val encoded = withContext(Dispatchers.IO) { encodeFileBase64(image.webSearchFile) }
+        if (reqSeq != latestSearchRequestSeq) {
+            return
+        }
+
         currentImage = image
-        currentImageBase64 = encodeFileBase64(image.webSearchFile)
+        currentImageBase64 = encoded
         currentSearchToken = newToken
 
         for (slot in slots.values) {
-            slot.uploadDispatchedForToken = ""
+            slot.reloadCounter = 0
+            slot.activeSlotToken = newToken
+            slot.uploadConfirmedForToken = ""
+            slot.injectDispatchedUrl = ""
             slot.searchStartedForToken = ""
             launchSearchOnSlot(slot)
         }
     }
 
-    fun reloadSite(siteId: String) {
-        val slot = slots[siteId] ?: return
-        slot.uploadDispatchedForToken = ""
-        slot.searchStartedForToken = ""
-        launchSearchOnSlot(slot, forceImmediate = true)
+    suspend fun reloadSite(siteId: String, fallbackImage: PreparedSearchImage? = null) {
+        val img = currentImage ?: fallbackImage ?: return
+        val expectedToken = WebSearchDispatchPolicy.buildBaseSearchToken(
+            imageId = img.id,
+            fileLastModified = img.webSearchFile.lastModified(),
+            fileLength = img.webSearchFile.length(),
+        )
+        val wasRebound = currentImage == null || currentSearchToken != expectedToken || currentImageBase64.isEmpty()
+        if (wasRebound) {
+            val reqSeq = ++latestSearchRequestSeq
+            val encoded = withContext(Dispatchers.IO) { encodeFileBase64(img.webSearchFile) }
+            if (reqSeq != latestSearchRequestSeq) {
+                return
+            }
+            currentImage = img
+            currentImageBase64 = encoded
+            currentSearchToken = expectedToken
+        }
+
+        val slot = slots[siteId]
+        if (slot != null) {
+            slot.reloadCounter += 1
+            slot.activeSlotToken = WebSearchDispatchPolicy.buildSlotToken(currentSearchToken, slot.reloadCounter)
+            slot.uploadConfirmedForToken = ""
+            slot.injectDispatchedUrl = ""
+            slot.searchStartedForToken = ""
+            launchSearchOnSlot(slot, forceImmediate = true)
+        }
+        if (wasRebound) {
+            for (other in slots.values) {
+                if (other.config.id != siteId && other.searchStartedForToken != currentSearchToken) {
+                    other.reloadCounter = 0
+                    other.activeSlotToken = currentSearchToken
+                    other.uploadConfirmedForToken = ""
+                    other.injectDispatchedUrl = ""
+                    launchSearchOnSlot(other)
+                }
+            }
+        }
+    }
+
+    fun onContainerAttached() {
+        val hasImg = currentImage != null
+        for (slot in slots.values) {
+            runCatching {
+                slot.webView.onResume()
+                slot.webView.resumeTimers()
+            }
+            if (WebSearchDispatchPolicy.shouldStartSlotsForSync(hasImg, currentSearchToken, slot.searchStartedForToken)) {
+                if (slot.activeSlotToken.isEmpty()) {
+                    slot.activeSlotToken = currentSearchToken
+                }
+                launchSearchOnSlot(slot)
+            }
+        }
     }
 
     fun openUrlInActiveOrSite(siteId: String, url: String) {
         val slot = slots[siteId] ?: slots.values.firstOrNull() ?: return
-        slot.uploadDispatchedForToken = currentSearchToken
+        val slotToken = slot.activeSlotToken.ifBlank { currentSearchToken }
+        slot.uploadConfirmedForToken = slotToken
+        slot.injectDispatchedUrl = url
+        slot.awaitingNavigationStart = false
         slot.webView.loadUrl(url)
     }
 
@@ -195,12 +359,17 @@ class ParallelWebViewPool(
     }
 
     fun clearActiveSearch() {
+        latestSearchRequestSeq += 1
         currentImage = null
         currentImageBase64 = ""
         currentSearchToken = ""
         for (slot in slots.values) {
-            slot.uploadDispatchedForToken = ""
+            slot.reloadCounter = 0
+            slot.activeSlotToken = ""
+            slot.uploadConfirmedForToken = ""
+            slot.injectDispatchedUrl = ""
             slot.searchStartedForToken = ""
+            slot.awaitingNavigationStart = false
             slot.clearHistoryOnResultFinish = false
             slot.webView.stopLoading()
             slot.webView.loadUrl("about:blank")
@@ -222,6 +391,7 @@ class ParallelWebViewPool(
     }
 
     fun destroyAll() {
+        latestSearchRequestSeq += 1
         for (slot in slots.values) {
             container.removeView(slot.webView)
             slot.webView.stopLoading()
@@ -233,6 +403,9 @@ class ParallelWebViewPool(
 
     private fun launchSearchOnSlot(slot: SiteSlot, forceImmediate: Boolean = false) {
         val site = slot.config
+        if (slot.activeSlotToken.isEmpty()) {
+            slot.activeSlotToken = currentSearchToken
+        }
         if (!forceImmediate && site.lazyOnSelect && site.id != activeSiteId) {
             updateState(site.id) {
                 it.copy(status = SiteLoadStatus.IDLE, progress = 0, message = "待切到此页时再搜(节省限额)")
@@ -248,6 +421,8 @@ class ParallelWebViewPool(
             launchDirectMultipartUpload(slot)
             return
         }
+        slot.awaitingNavigationStart = true
+        slot.injectDispatchedUrl = ""
         updateState(site.id) {
             it.copy(status = SiteLoadStatus.LOADING, progress = 5, message = "正在连接 ${site.name}...")
         }
@@ -258,15 +433,23 @@ class ParallelWebViewPool(
     private fun launchDirectMultipartUpload(slot: SiteSlot) {
         val site = slot.config
         val img = currentImage ?: return
+        val slotToken = slot.activeSlotToken.ifBlank { currentSearchToken }
+        slot.activeSlotToken = slotToken
         slot.searchStartedForToken = currentSearchToken
-        slot.uploadDispatchedForToken = currentSearchToken
+        slot.uploadConfirmedForToken = slotToken
+        slot.awaitingNavigationStart = false
         slot.clearHistoryOnResultFinish = true
         updateState(site.id) {
             it.copy(status = SiteLoadStatus.SEARCHING, progress = 15, message = "正在向 ${site.name} 直传图片...")
         }
-        val html = WebViewUploadScripts.buildDirectMultipartBootstrapHtml(site, img.displayName)
+        val uploadName = WebSearchDispatchPolicy.sanitizeUploadFileName(img.displayName)
+        val html = WebViewUploadScripts.buildDirectMultipartBootstrapHtml(
+            site = site,
+            fileName = uploadName,
+            darkTheme = isDarkTheme,
+        )
         slot.webView.stopLoading()
-        slot.webView.loadDataWithBaseURL(site.url, html, "text/html", "UTF-8", null)
+        slot.webView.loadDataWithBaseURL(site.url, html, "text/html", "UTF-8", site.url)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -344,11 +527,19 @@ class ParallelWebViewPool(
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 val slot = slots[site.id] ?: return
+                if (WebSearchDispatchPolicy.isIgnorablePageUrl(url)) {
+                    return
+                }
+                slot.awaitingNavigationStart = false
+                val slotToken = slot.activeSlotToken.ifBlank { currentSearchToken }
+                if (slot.uploadConfirmedForToken != slotToken) {
+                    slot.injectDispatchedUrl = ""
+                }
                 updateState(site.id) {
                     it.copy(
                         currentUrl = url.orEmpty(),
                         canGoBack = view?.canGoBack() == true,
-                        status = if (slot.uploadDispatchedForToken == currentSearchToken) {
+                        status = if (slotToken.isNotEmpty() && slot.uploadConfirmedForToken == slotToken) {
                             SiteLoadStatus.SEARCHING
                         } else {
                             SiteLoadStatus.LOADING
@@ -361,6 +552,16 @@ class ParallelWebViewPool(
                 runCatching { CookieManager.getInstance().flush() }
                 val slot = slots[site.id] ?: return
                 val currentUrl = url.orEmpty()
+                val isDirectMultipart = slot.config.uploadStrategy == UploadStrategy.DIRECT_MULTIPART_POST &&
+                    slot.config.postActionUrl.isNotBlank()
+                if (WebSearchDispatchPolicy.shouldIgnorePageFinished(
+                        url = currentUrl,
+                        awaitingNavigationStart = slot.awaitingNavigationStart,
+                        isDirectMultipart = isDirectMultipart,
+                    )
+                ) {
+                    return
+                }
                 val img = currentImage
                 if (img == null) {
                     updateState(site.id) {
@@ -380,14 +581,29 @@ class ParallelWebViewPool(
                     view?.evaluateJavascript(WebViewUploadScripts.buildGoogleCameraInterceptScript(), null)
                 }
 
-                if (slot.uploadDispatchedForToken != currentSearchToken) {
-                    // Lock synchronously on main thread so repeated onPageFinished events cannot double-submit.
-                    slot.uploadDispatchedForToken = currentSearchToken
-                    val tokenJs = "window.__acgTracerCurrentToken = '${currentSearchToken}';"
-                    val injectJs = WebViewUploadScripts.buildAutoInjectScript(slot.config, img.displayName)
-                    view?.evaluateJavascript(tokenJs + injectJs, null)
+                val slotToken = slot.activeSlotToken.ifBlank { currentSearchToken }
+                if (slot.uploadConfirmedForToken != slotToken) {
+                    if (slot.injectDispatchedUrl != currentUrl) {
+                        slot.injectDispatchedUrl = currentUrl
+                        val uploadName = WebSearchDispatchPolicy.sanitizeUploadFileName(img.displayName)
+                        val injectJs = WebViewUploadScripts.buildAutoInjectScript(
+                            site = slot.config,
+                            fileName = uploadName,
+                            uploadToken = slotToken,
+                        )
+                        updateState(site.id) {
+                            it.copy(
+                                status = SiteLoadStatus.LOADING,
+                                progress = 85,
+                                message = "正在向 ${slot.config.name} 填入图片...",
+                                currentUrl = currentUrl,
+                                canGoBack = view?.canGoBack() == true,
+                            )
+                        }
+                        view?.evaluateJavascript(injectJs, null)
+                    }
                 } else {
-                    val isBootstrapPage = slot.config.uploadStrategy == UploadStrategy.DIRECT_MULTIPART_POST &&
+                    val isBootstrapPage = isDirectMultipart &&
                         currentUrl.trimEnd('/') == slot.config.url.trimEnd('/')
                     if (!isBootstrapPage && slot.clearHistoryOnResultFinish) {
                         view?.clearHistory()
@@ -403,7 +619,6 @@ class ParallelWebViewPool(
                         )
                     }
                     if (!isBootstrapPage && slot.config.id == "saucenao") {
-                        val tokenSnapshot = currentSearchToken
                         view?.evaluateJavascript(
                             "(function(){var t=document.body?document.body.innerText:'';var m=t.match(/Daily Search Limit Exceeded|Search Rate Too High/i);return m?m[0]:'';})();",
                         ) { raw ->
@@ -422,7 +637,7 @@ class ParallelWebViewPool(
                                     )
                                 }
                             } else {
-                                scheduleResultExtraction(slot, tokenSnapshot, delayMs = 150L)
+                                scheduleResultExtraction(slot, slotToken, delayMs = 150L)
                             }
                         }
                     } else if (!isBootstrapPage) {
@@ -442,7 +657,7 @@ class ParallelWebViewPool(
                                 ),
                             )
                         } else {
-                            scheduleResultExtraction(slot, currentSearchToken, delayMs = 250L)
+                            scheduleResultExtraction(slot, slotToken, delayMs = 250L)
                         }
                     }
                 }
@@ -454,6 +669,14 @@ class ParallelWebViewPool(
                 error: WebResourceError?,
             ) {
                 if (request?.isForMainFrame == true) {
+                    val slot = slots[site.id]
+                    if (slot != null) {
+                        slot.awaitingNavigationStart = false
+                        val slotToken = slot.activeSlotToken.ifBlank { currentSearchToken }
+                        if (slot.uploadConfirmedForToken != slotToken) {
+                            slot.injectDispatchedUrl = ""
+                        }
+                    }
                     updateState(site.id) {
                         it.copy(
                             status = SiteLoadStatus.ERROR,
@@ -492,13 +715,14 @@ class ParallelWebViewPool(
                 val img = currentImage
                 if (img != null) {
                     val slot = slots[site.id]
-                    slot?.uploadDispatchedForToken = currentSearchToken
+                    val slotToken = slot?.activeSlotToken?.ifBlank { currentSearchToken } ?: currentSearchToken
+                    slot?.uploadConfirmedForToken = slotToken
                     updateState(site.id) {
                         it.copy(status = SiteLoadStatus.SEARCHING, message = "已自动填入当前图片")
                     }
                     filePathCallback.onReceiveValue(arrayOf(img.webContentUri))
                     if (slot != null) {
-                        scheduleResultExtraction(slot, currentSearchToken, delayMs = 1500L)
+                        scheduleResultExtraction(slot, slotToken, delayMs = 1500L)
                     }
                     return true
                 }
@@ -516,7 +740,8 @@ class ParallelWebViewPool(
     private fun scheduleResultExtraction(slot: SiteSlot, token: String, delayMs: Long = 0L) {
         if (token.isEmpty()) return
         val action = Runnable {
-            if (token == currentSearchToken && currentImage != null) {
+            val activeSlotToken = slot.activeSlotToken.ifBlank { currentSearchToken }
+            if ((token == currentSearchToken || token == activeSlotToken) && currentImage != null) {
                 slot.webView.evaluateJavascript(
                     WebViewUploadScripts.buildResultExtractScript(slot.config.id, token),
                     null,
@@ -549,7 +774,8 @@ class ParallelWebViewPool(
         fun getImageMime(): String = "image/jpeg"
 
         @JavascriptInterface
-        fun getFileName(): String = currentImage?.displayName ?: "query.jpg"
+        fun getFileName(): String =
+            WebSearchDispatchPolicy.sanitizeUploadFileName(currentImage?.displayName ?: "query.jpg")
 
         @JavascriptInterface
         fun triggerDirectUpload() {
@@ -567,19 +793,21 @@ class ParallelWebViewPool(
         @JavascriptInterface
         fun onAutoUploadState(state: String, detail: String) {
             val slot = slots[siteId]
+            val activeSlotToken = slot?.activeSlotToken?.ifBlank { currentSearchToken } ?: currentSearchToken
             val parsedStatus = when (state) {
                 "SEARCHING" -> {
-                    if (slot != null) slot.uploadDispatchedForToken = currentSearchToken
+                    if (slot != null) slot.uploadConfirmedForToken = activeSlotToken
                     SiteLoadStatus.SEARCHING
                 }
                 "DONE" -> {
-                    if (slot != null) slot.uploadDispatchedForToken = currentSearchToken
+                    if (slot != null) slot.uploadConfirmedForToken = activeSlotToken
                     SiteLoadStatus.DONE
                 }
                 "NEED_ACTION" -> {
-                    // Allow retry if a Cloudflare/interstitial page had no file input yet.
-                    if (slot != null && detail.contains("请点页面上传图标")) {
-                        slot.uploadDispatchedForToken = ""
+                    // Do not confirm upload on interstitial/challenge or missing-input states so subsequent page finishes re-inject.
+                    if (slot != null) {
+                        slot.uploadConfirmedForToken = ""
+                        slot.injectDispatchedUrl = ""
                     }
                     SiteLoadStatus.NEED_ACTION
                 }
@@ -593,19 +821,19 @@ class ParallelWebViewPool(
                 (parsedStatus == SiteLoadStatus.SEARCHING || parsedStatus == SiteLoadStatus.DONE) &&
                 slot.config.uploadStrategy != UploadStrategy.DIRECT_MULTIPART_POST
             ) {
-                val tokenSnapshot = currentSearchToken
                 slot.webView.post {
-                    scheduleResultExtraction(slot, tokenSnapshot, delayMs = 1200L)
+                    scheduleResultExtraction(slot, activeSlotToken, delayMs = 1200L)
                 }
             }
         }
 
         @JavascriptInterface
         fun onExtractedResults(searchToken: String, payloadJson: String) {
-            if (searchToken != currentSearchToken) return
+            val slot = slots[siteId] ?: return
+            val activeSlotToken = slot.activeSlotToken.ifBlank { currentSearchToken }
+            if (searchToken != currentSearchToken && searchToken != activeSlotToken) return
             val img = currentImage ?: return
-            val site = slots[siteId]?.config ?: return
-            val candidate = WebResultExtractor.parseExtractedPayload(site.id, site.name, payloadJson)
+            val candidate = WebResultExtractor.parseExtractedPayload(slot.config.id, slot.config.name, payloadJson)
                 ?: return
             _extractedResults.tryEmit(img to candidate)
         }

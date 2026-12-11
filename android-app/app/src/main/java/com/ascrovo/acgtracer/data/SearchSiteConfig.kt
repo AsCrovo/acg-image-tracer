@@ -86,6 +86,30 @@ data class AppLaunchSettings(
 )
 
 @Serializable
+enum class AppThemeMode(val storageKey: String, val label: String) {
+    SYSTEM("system", "跟随系统"),
+    LIGHT("light", "日间模式"),
+    DARK("dark", "夜间模式");
+
+    companion object {
+        fun fromStorageKey(raw: String?): AppThemeMode = when (raw?.trim()?.lowercase()) {
+            LIGHT.storageKey -> LIGHT
+            DARK.storageKey -> DARK
+            else -> SYSTEM
+        }
+
+        fun resolveIsDark(mode: AppThemeMode, systemDark: Boolean): Boolean = when (mode) {
+            SYSTEM -> systemDark
+            LIGHT -> false
+            DARK -> true
+        }
+
+        fun nextQuickToggleMode(mode: AppThemeMode, currentlyDark: Boolean): AppThemeMode =
+            if (currentlyDark) LIGHT else DARK
+    }
+}
+
+@Serializable
 data class SocialAccountSettings(
     val pixivPhpSessId: String = "",
     val pixivAccountName: String = "",

@@ -1,5 +1,6 @@
 package com.ascrovo.acgtracer
 
+import com.ascrovo.acgtracer.data.AppThemeMode
 import com.ascrovo.acgtracer.data.DefaultSearchSites
 import com.ascrovo.acgtracer.data.RelaySafetyPolicy
 import com.ascrovo.acgtracer.data.SearchSiteConfig
@@ -9,6 +10,7 @@ import com.ascrovo.acgtracer.data.UploadStrategy
 import com.ascrovo.acgtracer.network.FilenameMetadataEnricher
 import com.ascrovo.acgtracer.network.OriginalImageDownloader
 import com.ascrovo.acgtracer.network.PixivAccountClient
+import com.ascrovo.acgtracer.ui.webview.WebSearchDispatchPolicy
 import com.ascrovo.acgtracer.ui.webview.WebViewUploadScripts
 import com.ascrovo.acgtracer.util.ExternalAppLauncher
 import com.ascrovo.acgtracer.util.FilenameSourceParser
@@ -724,5 +726,419 @@ class TracerCoreLogicTest {
         val probe = SocialFollowLogic.parseXDomProbeResult(""""{\"status\":\"following\",\"displayName\":\"Mika\"}"""")
         assertEquals("following", probe.status)
         assertEquals("Mika", probe.displayName)
+    }
+
+    @Test
+    fun appThemeModeParsingResolutionAndQuickToggleWorkCleanly() {
+        assertEquals(AppThemeMode.SYSTEM, AppThemeMode.fromStorageKey(null))
+        assertEquals(AppThemeMode.SYSTEM, AppThemeMode.fromStorageKey("unknown"))
+        assertEquals(AppThemeMode.SYSTEM, AppThemeMode.fromStorageKey("system"))
+        assertEquals(AppThemeMode.LIGHT, AppThemeMode.fromStorageKey("light"))
+        assertEquals(AppThemeMode.DARK, AppThemeMode.fromStorageKey("DARK"))
+
+        assertTrue(AppThemeMode.resolveIsDark(AppThemeMode.SYSTEM, systemDark = true))
+        assertFalse(AppThemeMode.resolveIsDark(AppThemeMode.SYSTEM, systemDark = false))
+        assertFalse(AppThemeMode.resolveIsDark(AppThemeMode.LIGHT, systemDark = true))
+        assertTrue(AppThemeMode.resolveIsDark(AppThemeMode.DARK, systemDark = false))
+
+        assertEquals(AppThemeMode.LIGHT, AppThemeMode.nextQuickToggleMode(AppThemeMode.SYSTEM, currentlyDark = true))
+        assertEquals(AppThemeMode.DARK, AppThemeMode.nextQuickToggleMode(AppThemeMode.SYSTEM, currentlyDark = false))
+        assertEquals(AppThemeMode.LIGHT, AppThemeMode.nextQuickToggleMode(AppThemeMode.DARK, currentlyDark = true))
+        assertEquals(AppThemeMode.DARK, AppThemeMode.nextQuickToggleMode(AppThemeMode.LIGHT, currentlyDark = false))
+    }
+
+    @Test
+    fun webSearchDispatchPolicyHandlesReloadTokensNavigationAndFilenames() {
+        val base = WebSearchDispatchPolicy.buildBaseSearchToken("img1", 1234L, 567L)
+        assertEquals("img1_1234_567", base)
+        assertEquals("img1_1234_567", WebSearchDispatchPolicy.buildSlotToken(base, 0))
+        assertEquals("img1_1234_567_r1", WebSearchDispatchPolicy.buildSlotToken(base, 1))
+        assertEquals("img1_1234_567_r2", WebSearchDispatchPolicy.buildSlotToken(base, 2))
+
+        assertTrue(WebSearchDispatchPolicy.isIgnorablePageUrl(null))
+        assertTrue(WebSearchDispatchPolicy.isIgnorablePageUrl("  "))
+        assertTrue(WebSearchDispatchPolicy.isIgnorablePageUrl("about:blank"))
+        assertTrue(WebSearchDispatchPolicy.isIgnorablePageUrl("chrome-error://chromewebdata/"))
+        assertTrue(WebSearchDispatchPolicy.isIgnorablePageUrl("data:text/html,abc"))
+        assertFalse(WebSearchDispatchPolicy.isIgnorablePageUrl("https://ascii2d.net/"))
+
+        assertTrue(
+            WebSearchDispatchPolicy.shouldIgnorePageFinished(
+                url = "about:blank",
+                awaitingNavigationStart = false,
+                isDirectMultipart = false,
+            ),
+        )
+        assertTrue(
+            WebSearchDispatchPolicy.shouldIgnorePageFinished(
+                url = "chrome-error://chromewebdata/",
+                awaitingNavigationStart = false,
+                isDirectMultipart = true,
+            ),
+        )
+        assertTrue(
+            WebSearchDispatchPolicy.shouldIgnorePageFinished(
+                url = "https://ascii2d.net/",
+                awaitingNavigationStart = true,
+                isDirectMultipart = false,
+            ),
+        )
+        assertFalse(
+            WebSearchDispatchPolicy.shouldIgnorePageFinished(
+                url = "https://ascii2d.net/",
+                awaitingNavigationStart = false,
+                isDirectMultipart = false,
+            ),
+        )
+        assertFalse(
+            WebSearchDispatchPolicy.shouldIgnorePageFinished(
+                url = "https://saucenao.com/",
+                awaitingNavigationStart = true,
+                isDirectMultipart = true,
+            ),
+        )
+
+        assertEquals(
+            "0123456789abcdef0123456789abcdef.jpg",
+            WebSearchDispatchPolicy.sanitizeUploadFileName("0123456789abcdef0123456789abcdef.png"),
+        )
+        assertEquals("sample.jpg", WebSearchDispatchPolicy.sanitizeUploadFileName("sample.webp"))
+        assertEquals("md5only.jpg", WebSearchDispatchPolicy.sanitizeUploadFileName("md5only"))
+        assertEquals("query.jpg", WebSearchDispatchPolicy.sanitizeUploadFileName(""))
+
+        assertTrue(WebSearchDispatchPolicy.shouldStartSlotsForSync(true, base, ""))
+        assertFalse(WebSearchDispatchPolicy.shouldStartSlotsForSync(true, base, base))
+        assertFalse(WebSearchDispatchPolicy.shouldStartSlotsForSync(false, base, ""))
+        assertFalse(WebSearchDispatchPolicy.shouldStartSlotsForSync(true, "", ""))
+    }
+
+    @Test
+    fun webViewUploadScriptsSupportRotatedTokensChallengesAndDarkBootstrap() {
+        val site = DefaultSearchSites.builtInSites().first { it.id == "ascii2d" }
+        val js = WebViewUploadScripts.buildAutoInjectScript(
+            site = site,
+            fileName = "0123456789abcdef.jpg",
+            uploadToken = "tok1_r2",
+        )
+        assertTrue(js.contains("tok1_r2"))
+        assertTrue(js.contains("__acgInjectTimer"))
+        assertTrue(js.contains("shadowRoot"))
+        assertTrue(js.contains("challenges.cloudflare.com"))
+
+        val google = DefaultSearchSites.builtInSites().first { it.id == "google_lens" }
+        val darkHtml = WebViewUploadScripts.buildDirectMultipartBootstrapHtml(
+            site = google,
+            fileName = "sample.jpg",
+            darkTheme = true,
+        )
+        assertTrue(darkHtml.contains("#11131a"))
+        assertTrue(darkHtml.contains("form.submit()"))
+        assertTrue(darkHtml.contains("retryBtn"))
+
+        // SauceNAO scraper strips the "Twitter " / "X " label and keeps the pixiv ID hint.
+        val saucenaoScript = WebViewUploadScripts.buildResultExtractScript("saucenao", "tok1")
+        assertTrue(saucenaoScript.contains("""replace(/^(?:twitter|x)\s+(?=@)/i, '')"""))
+        assertTrue(saucenaoScript.contains("pixivIdHint"))
+        assertTrue(saucenaoScript.contains("""\((?:pixiv|Pixiv)\s+(\d{2,12})\)"""))
+    }
+
+    @Test
+    fun gelbooruPostHtmlParsesXAndPixivAndDanbooruSources() {
+        // 1. Gelbooru post whose Source: is an X/Twitter status link, plus tag triple.
+        val gelbooruXHtml = """
+            <html><body>
+              <div id="tag_list">
+                <li class="tag-type-source">Source: <a rel="noopener noreferrer" href="https://twitter.com/NeoN_0000_/status/1890123456789012345">https://twitter.com/NeoN_0000_/status/1890123456789012345</a></li>
+                <li class="tag-type-artist"><a href="index.php?page=post&amp;s=list&amp;tags=neo_n_0000_">neo_n_0000_</a></li>
+                <li class="tag-type-copyright"><a href="index.php?page=post&amp;s=list&amp;tags=arknights">arknights</a></li>
+                <li class="tag-type-character"><a href="index.php?page=post&amp;s=list&amp;tags=surtr_%28arknights%29">surtr_(arknights)</a></li>
+                <li class="tag-type-general"><a href="index.php?page=post&amp;s=list&amp;tags=blue_sky">blue_sky</a></li>
+              </div>
+            </body></html>
+        """.trimIndent()
+        val gelbooruXOrigin = FilenameMetadataEnricher.parseGelbooruPostHtml(gelbooruXHtml, "332211")
+        assertNotNull(gelbooruXOrigin)
+        assertEquals("https://x.com/NeoN_0000_/status/1890123456789012345", gelbooruXOrigin!!.originalSourceUrl)
+        assertEquals("X/Twitter", gelbooruXOrigin.originalPlatform)
+        assertEquals("1890123456789012345", gelbooruXOrigin.pid)
+        assertEquals("NeoN_0000_", gelbooruXOrigin.authorId)
+        assertEquals("neo_n_0000_", gelbooruXOrigin.artist)
+        assertEquals("arknights", gelbooruXOrigin.work)
+        assertEquals("surtr_(arknights)", gelbooruXOrigin.character)
+        assertEquals("332211", gelbooruXOrigin.postId)
+        assertEquals("https://gelbooru.com/index.php?page=post&s=view&id=332211", gelbooruXOrigin.postUrl)
+
+        // 2. Source is a Pixiv link hidden behind HTML entities (&amp;) in the href.
+        val gelbooruPixivHtml = """
+            <li class="tag-type-source">Source: <a href="https://www.pixiv.net/member_illust.php?mode=medium&amp;illust_id=151703767">pixiv</a></li>
+            <li class="tag-type-artist"><a href="index.php?page=post&amp;s=list&amp;tags=mika_pikazo">mika_pikazo</a></li>
+        """.trimIndent()
+        val gelbooruPixivOrigin = FilenameMetadataEnricher.parseGelbooruPostHtml(gelbooruPixivHtml, "445566")
+        assertNotNull(gelbooruPixivOrigin)
+        assertEquals("https://www.pixiv.net/artworks/151703767", gelbooruPixivOrigin!!.originalSourceUrl)
+        assertEquals("Pixiv", gelbooruPixivOrigin.originalPlatform)
+        assertEquals("151703767", gelbooruPixivOrigin.pid)
+        assertEquals("mika_pikazo", gelbooruPixivOrigin.artist)
+
+        // 3. A plain-text Source URL (no anchor) is still recognised.
+        val gelbooruPlainHtml = """
+            <li class="tag-type-source">Source: https://x.com/askzy/status/1890999888777666555</li>
+        """.trimIndent()
+        val gelbooruPlainOrigin = FilenameMetadataEnricher.parseGelbooruPostHtml(gelbooruPlainHtml, "778899")
+        assertNotNull(gelbooruPlainOrigin)
+        assertEquals("https://x.com/askzy/status/1890999888777666555", gelbooruPlainOrigin!!.originalSourceUrl)
+        assertEquals("askzy", gelbooruPlainOrigin.authorId)
+
+        // 4. A Danbooru source must survive as the 1-hop follow-up target...
+        val gelbooruDanbooruHtml = """
+            <li class="tag-type-source">Source: <a href="https://danbooru.donmai.us/posts/7654321">danbooru</a></li>
+        """.trimIndent()
+        val gelbooruDanbooruOrigin = FilenameMetadataEnricher.parseGelbooruPostHtml(gelbooruDanbooruHtml, "112233")
+        assertNotNull(gelbooruDanbooruOrigin)
+        assertEquals("https://danbooru.donmai.us/posts/7654321", gelbooruDanbooruOrigin!!.originalSourceUrl)
+        assertEquals("Danbooru", gelbooruDanbooruOrigin.originalPlatform)
+        assertEquals("7654321", gelbooruDanbooruOrigin.pid)
+
+        // ...while a Gelbooru self-link is excluded rather than treated as the original.
+        val gelbooruSelfHtml = """
+            <li class="tag-type-source">Source: <a href="https://gelbooru.com/index.php?page=post&amp;s=view&amp;id=999">self</a></li>
+            <li class="tag-type-artist"><a href="index.php?page=post&amp;s=list&amp;tags=neo_n_0000_">neo_n_0000_</a></li>
+        """.trimIndent()
+        val gelbooruSelfOrigin = FilenameMetadataEnricher.parseGelbooruPostHtml(gelbooruSelfHtml, "332211")
+        assertNotNull(gelbooruSelfOrigin)
+        assertEquals("", gelbooruSelfOrigin!!.originalSourceUrl)
+        assertEquals("", gelbooruSelfOrigin.originalPlatform)
+        assertEquals("neo_n_0000_", gelbooruSelfOrigin.artist)
+
+        assertNull(FilenameMetadataEnricher.parseGelbooruPostHtml("   "))
+        assertNull(FilenameMetadataEnricher.parseGelbooruPostHtml("<html><body>no tags here</body></html>", "1"))
+    }
+
+    @Test
+    fun moebooruPostJsonParsesYandereAndKonachanOrigins() {
+        val yandereJson = """
+            [{"id":1122334,"source":"https://twitter.com/askzy/status/1890123456789012345","tags":"artist:ask_(askzy) copyright:arknights character:surtr_(arknights) blue_sky"}]
+        """.trimIndent()
+        val yandereOrigin = FilenameMetadataEnricher.parseMoebooruPostJson(yandereJson, "yande.re")
+        assertNotNull(yandereOrigin)
+        assertEquals("https://x.com/askzy/status/1890123456789012345", yandereOrigin!!.originalSourceUrl)
+        assertEquals("X/Twitter", yandereOrigin.originalPlatform)
+        assertEquals("askzy", yandereOrigin.authorId)
+        assertEquals("1890123456789012345", yandereOrigin.pid)
+        assertEquals("ask_(askzy)", yandereOrigin.artist)
+        assertEquals("arknights", yandereOrigin.work)
+        assertEquals("surtr_(arknights)", yandereOrigin.character)
+        assertEquals("https://yande.re/post/show/1122334", yandereOrigin.postUrl)
+
+        val konachanJson = """
+            {"id":445566,"source":"https://www.pixiv.net/artworks/151703767","tags":"artist:mika_pikazo copyright:hololive"}
+        """.trimIndent()
+        val konachanOrigin = FilenameMetadataEnricher.parseMoebooruPostJson(konachanJson, "https://konachan.com/")
+        assertNotNull(konachanOrigin)
+        assertEquals("https://www.pixiv.net/artworks/151703767", konachanOrigin!!.originalSourceUrl)
+        assertEquals("Pixiv", konachanOrigin.originalPlatform)
+        assertEquals("151703767", konachanOrigin.pid)
+        assertEquals("mika_pikazo", konachanOrigin.artist)
+        assertEquals("https://konachan.com/post/show/445566", konachanOrigin.postUrl)
+
+        // Moebooru self-links are dropped, cross-booru links are kept for the 1-hop follow.
+        val selfLink = FilenameMetadataEnricher.parseMoebooruPostJson(
+            """[{"id":7,"source":"https://konachan.net/post/show/7","tags":"artist:ask"}]""",
+            "konachan.com",
+        )
+        assertEquals("", selfLink?.originalSourceUrl)
+        val crossLink = FilenameMetadataEnricher.parseMoebooruPostJson(
+            """[{"id":8,"source":"https://danbooru.donmai.us/posts/7654321","tags":"artist:ask"}]""",
+            "yande.re",
+        )
+        assertEquals("https://danbooru.donmai.us/posts/7654321", crossLink?.originalSourceUrl)
+
+        assertNull(FilenameMetadataEnricher.parseMoebooruPostJson("not json", "yande.re"))
+        assertNull(FilenameMetadataEnricher.parseMoebooruPostJson("[]", "yande.re"))
+    }
+
+    @Test
+    fun gelbooruMoebooruCandidatesTriggerOriginEnrichment() {
+        fun cand(platform: String, pid: String, originalSourceUrl: String = "") = WebExtractedCandidate(
+            siteId = "saucenao",
+            siteName = "SauceNAO",
+            sourceUrl = when (platform) {
+                "Gelbooru" -> "https://gelbooru.com/index.php?page=post&s=view&id=$pid"
+                "Yande.re" -> "https://yande.re/post/show/$pid"
+                "Konachan" -> "https://konachan.com/post/show/$pid"
+                else -> ""
+            },
+            platform = platform,
+            pid = pid,
+            originalSourceUrl = originalSourceUrl,
+        )
+
+        for (platform in listOf("Gelbooru", "Yande.re", "Konachan")) {
+            val clue = WebResultExtractor.toFilenameClueForEnrichment(cand(platform, "332211"))
+            assertNotNull(clue)
+            assertEquals(platform, clue!!.platform)
+            assertEquals("332211", clue.pid)
+            // Already-origin-resolved candidates need no enrichment.
+            assertNull(
+                WebResultExtractor.toFilenameClueForEnrichment(
+                    cand(platform, "332211", originalSourceUrl = "https://www.pixiv.net/artworks/151703767"),
+                ),
+            )
+        }
+        // Platforms with no origin resolver must not be queued for booru enrichment.
+        assertNull(WebResultExtractor.toFilenameClueForEnrichment(cand("E-Hentai", "12345")))
+        assertNull(WebResultExtractor.toFilenameClueForEnrichment(cand("Gelbooru", "")))
+    }
+
+    @Test
+    fun webResultBannerBeatsUnresolvedMd5ButNotResolvedFilename() {
+        val liveWeb = WebExtractedCandidate(
+            siteId = "saucenao",
+            siteName = "SauceNAO",
+            sourceUrl = "https://gelbooru.com/index.php?page=post&s=view&id=332211",
+            platform = "Gelbooru",
+            pid = "332211",
+            artist = "neo_n_0000_",
+        )
+
+        // No live web candidate -> filename banner always wins.
+        assertFalse(
+            WebResultExtractor.shouldPreferWebResultOverFilenameBanner(
+                clue = null,
+                liveWebCand = null,
+                isWebSearchBypassed = false,
+            ),
+        )
+
+        // No filename clue at all -> web result wins.
+        assertTrue(
+            WebResultExtractor.shouldPreferWebResultOverFilenameBanner(
+                clue = null,
+                liveWebCand = liveWeb,
+                isWebSearchBypassed = false,
+            ),
+        )
+
+        // Unresolved MD5 placeholder must never hide the recognised web result.
+        val md5Clue = FilenameSourceParser.parse("0123456789abcdef0123456789abcdef.png")
+        assertEquals("MD5", md5Clue.platform)
+        assertFalse(md5Clue.enriched)
+        assertTrue(
+            WebResultExtractor.shouldPreferWebResultOverFilenameBanner(
+                clue = md5Clue,
+                liveWebCand = liveWeb,
+                isWebSearchBypassed = false,
+            ),
+        )
+
+        // A resolved MD5 clue (now a Danbooru post) wins back the banner.
+        val resolvedMd5 = md5Clue.copy(
+            platform = "Danbooru",
+            pid = "7654321",
+            enriched = true,
+            highConfidence = true,
+            artist = "ask",
+        )
+        assertFalse(
+            WebResultExtractor.shouldPreferWebResultOverFilenameBanner(
+                clue = resolvedMd5,
+                liveWebCand = liveWeb,
+                isWebSearchBypassed = false,
+            ),
+        )
+
+        // High-confidence filename clue normally wins, but a bypassed web search hands over
+        // to the live web candidate.
+        val pixivClue = FilenameSourceParser.parse("151703767_p0.png")
+        assertTrue(pixivClue.matched && pixivClue.highConfidence)
+        assertFalse(
+            WebResultExtractor.shouldPreferWebResultOverFilenameBanner(
+                clue = pixivClue,
+                liveWebCand = liveWeb,
+                isWebSearchBypassed = false,
+            ),
+        )
+        assertTrue(
+            WebResultExtractor.shouldPreferWebResultOverFilenameBanner(
+                clue = pixivClue,
+                liveWebCand = liveWeb,
+                isWebSearchBypassed = true,
+            ),
+        )
+
+        // Low-confidence clue with no artist/pid/origin is unresolved too.
+        val blankClue = FilenameSourceParser.parse("random_artwork_name.png")
+        assertFalse(blankClue.matched)
+        assertTrue(
+            WebResultExtractor.shouldPreferWebResultOverFilenameBanner(
+                clue = blankClue,
+                liveWebCand = liveWeb,
+                isWebSearchBypassed = false,
+            ),
+        )
+    }
+
+    @Test
+    fun socialFollowFallsBackToPrefixedXArtistOnGelbooru() {
+        // Gelbooru post without a Source URL: the artist tag itself carries "Twitter @handle".
+        val fromTwitterTag = SocialFollowLogic.resolveFollowTarget(
+            platform = "Gelbooru",
+            originalPlatform = "",
+            authorId = "",
+            artist = "Twitter @NeoN_0000_",
+            pid = "332211",
+            primaryUrl = "https://gelbooru.com/index.php?page=post&s=view&id=332211",
+        )
+        assertEquals(SocialPlatform.X, fromTwitterTag?.platform)
+        assertEquals("NeoN_0000_", fromTwitterTag?.accountId)
+        // X handles are case-insensitive, so the cache key normalises them to lower case.
+        assertEquals("x:neon_0000_", fromTwitterTag?.cacheKey)
+
+        val fromXTag = SocialFollowLogic.resolveFollowTarget(
+            platform = "Konachan",
+            originalPlatform = "",
+            authorId = "neo_n_0000_",
+            artist = "X @NeoN_0000_",
+            pid = "445566",
+            primaryUrl = "https://konachan.com/post/show/445566",
+        )
+        assertEquals(SocialPlatform.X, fromXTag?.platform)
+        assertEquals("neo_n_0000_", fromXTag?.accountId)
+
+        // Yande.re author tags often come as bare handles in the artist field.
+        val fromBareHandle = SocialFollowLogic.resolveFollowTarget(
+            platform = "Yande.re",
+            originalPlatform = "",
+            authorId = "askzy",
+            artist = "twitter @askzy",
+            pid = "1122334",
+            primaryUrl = "https://yande.re/post/show/1122334",
+        )
+        assertEquals(SocialPlatform.X, fromBareHandle?.platform)
+        assertEquals("askzy", fromBareHandle?.accountId)
+
+        // A plain artist name with no X hint must not fabricate an X follow target.
+        assertNull(
+            SocialFollowLogic.resolveFollowTarget(
+                platform = "Gelbooru",
+                originalPlatform = "",
+                authorId = "",
+                artist = "ask_(askzy)",
+                pid = "332211",
+                primaryUrl = "https://gelbooru.com/index.php?page=post&s=view&id=332211",
+            ),
+        )
+
+        // Reserved pseudo-handles stay rejected even with a prefix.
+        assertNull(
+            SocialFollowLogic.resolveFollowTarget(
+                platform = "Gelbooru",
+                originalPlatform = "",
+                authorId = "",
+                artist = "Twitter @home",
+                pid = "332211",
+                primaryUrl = "https://gelbooru.com/index.php?page=post&s=view&id=332211",
+            ),
+        )
     }
 }

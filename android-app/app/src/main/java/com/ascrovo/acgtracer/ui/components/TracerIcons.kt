@@ -20,11 +20,11 @@ object TracerIcons {
                 strokeLineJoin = StrokeJoin.Round,
             ) {
                 moveTo(11f, 4f)
-                arcTo(7f, 7f, 0f, isMoreThanHalf = true, isPositiveArc = true, 4f, 11f)
-                arcTo(7f, 7f, 0f, isMoreThanHalf = true, isPositiveArc = true, 11f, 4f)
+                arcTo(7f, 7f, 0f, isMoreThanHalf = false, isPositiveArc = true, 11f, 18f)
+                arcTo(7f, 7f, 0f, isMoreThanHalf = false, isPositiveArc = true, 11f, 4f)
                 close()
-                moveTo(20f, 20f)
-                lineTo(16.1f, 16.1f)
+                moveTo(20.5f, 20.5f)
+                lineTo(16f, 16f)
             }
         }
     }
@@ -77,8 +77,10 @@ object TracerIcons {
                 verticalLineTo(5f)
                 arcTo(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 5f, 3f)
                 close()
-                moveTo(8.5f, 9.5f)
-                arcTo(1.5f, 1.5f, 0f, isMoreThanHalf = true, isPositiveArc = true, 7f, 8f)
+                moveTo(8.5f, 7f)
+                arcTo(1.5f, 1.5f, 0f, isMoreThanHalf = false, isPositiveArc = true, 8.5f, 10f)
+                arcTo(1.5f, 1.5f, 0f, isMoreThanHalf = false, isPositiveArc = true, 8.5f, 7f)
+                close()
                 moveTo(21f, 15.5f)
                 lineTo(16.2f, 11.2f)
                 lineTo(6.5f, 21f)
@@ -114,11 +116,11 @@ object TracerIcons {
                 strokeLineCap = StrokeCap.Round,
                 strokeLineJoin = StrokeJoin.Round,
             ) {
-                moveTo(20f, 11f)
-                arcTo(8f, 8f, 0f, isMoreThanHalf = true, isPositiveArc = false, 18.2f, 16.5f)
-                moveTo(20f, 5f)
-                verticalLineTo(11f)
-                horizontalLineTo(14f)
+                moveTo(18.55f, 16.59f)
+                arcTo(8f, 8f, 0f, isMoreThanHalf = true, isPositiveArc = true, 19.73f, 9.93f)
+                moveTo(20f, 4.8f)
+                lineTo(19.73f, 9.93f)
+                lineTo(14.6f, 9.6f)
             }
         }
     }
@@ -132,15 +134,15 @@ object TracerIcons {
                 strokeLineJoin = StrokeJoin.Round,
             ) {
                 moveTo(12f, 3f)
-                arcTo(9f, 9f, 0f, isMoreThanHalf = true, isPositiveArc = true, 3f, 12f)
-                arcTo(9f, 9f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 3f)
+                arcTo(9f, 9f, 0f, isMoreThanHalf = false, isPositiveArc = true, 12f, 21f)
+                arcTo(9f, 9f, 0f, isMoreThanHalf = false, isPositiveArc = true, 12f, 3f)
                 close()
-                moveTo(3.5f, 12f)
-                horizontalLineTo(20.5f)
+                moveTo(3f, 12f)
+                horizontalLineTo(21f)
                 moveTo(12f, 3f)
-                curveTo(14.5f, 6f, 14.5f, 18f, 12f, 21f)
+                curveTo(15f, 6.2f, 15f, 17.8f, 12f, 21f)
                 moveTo(12f, 3f)
-                curveTo(9.5f, 6f, 9.5f, 18f, 12f, 21f)
+                curveTo(9f, 6.2f, 9f, 17.8f, 12f, 21f)
             }
         }
     }
@@ -149,30 +151,39 @@ object TracerIcons {
         vectorIcon("Settings") {
             path(
                 stroke = SolidColor(Color.Black),
-                strokeLineWidth = 1.9f,
+                strokeLineWidth = 1.8f,
                 strokeLineCap = StrokeCap.Round,
                 strokeLineJoin = StrokeJoin.Round,
             ) {
-                moveTo(12f, 8.8f)
-                arcTo(3.2f, 3.2f, 0f, isMoreThanHalf = true, isPositiveArc = true, 8.8f, 12f)
-                arcTo(3.2f, 3.2f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 8.8f)
+                moveTo(12f, 9f)
+                arcTo(3f, 3f, 0f, isMoreThanHalf = false, isPositiveArc = true, 12f, 15f)
+                arcTo(3f, 3f, 0f, isMoreThanHalf = false, isPositiveArc = true, 12f, 9f)
                 close()
-                moveTo(12f, 3f)
-                verticalLineTo(5f)
-                moveTo(12f, 19f)
-                verticalLineTo(21f)
-                moveTo(3f, 12f)
-                horizontalLineTo(5f)
-                moveTo(19f, 12f)
-                horizontalLineTo(21f)
-                moveTo(5.6f, 5.6f)
-                lineTo(7.1f, 7.1f)
-                moveTo(16.9f, 16.9f)
-                lineTo(18.4f, 18.4f)
-                moveTo(18.4f, 5.6f)
-                lineTo(16.9f, 7.1f)
-                moveTo(7.1f, 16.9f)
-                lineTo(5.6f, 18.4f)
+                moveTo(9.82f, 5.66f)
+                lineTo(10.05f, 2.81f)
+                lineTo(13.95f, 2.81f)
+                lineTo(14.18f, 5.66f)
+                lineTo(16.40f, 6.94f)
+                lineTo(18.98f, 5.71f)
+                lineTo(20.94f, 9.09f)
+                lineTo(18.58f, 10.72f)
+                lineTo(18.58f, 13.28f)
+                lineTo(20.94f, 14.91f)
+                lineTo(18.98f, 18.29f)
+                lineTo(16.40f, 17.06f)
+                lineTo(14.18f, 18.34f)
+                lineTo(13.95f, 21.19f)
+                lineTo(10.05f, 21.19f)
+                lineTo(9.82f, 18.34f)
+                lineTo(7.60f, 17.06f)
+                lineTo(5.02f, 18.29f)
+                lineTo(3.06f, 14.91f)
+                lineTo(5.42f, 13.28f)
+                lineTo(5.42f, 10.72f)
+                lineTo(3.06f, 9.09f)
+                lineTo(5.02f, 5.71f)
+                lineTo(7.60f, 6.94f)
+                close()
             }
         }
     }
@@ -316,13 +327,15 @@ object TracerIcons {
                 strokeLineCap = StrokeCap.Round,
                 strokeLineJoin = StrokeJoin.Round,
             ) {
-                moveTo(9f, 9f)
+                moveTo(10.5f, 9f)
                 horizontalLineTo(19f)
                 arcTo(1.5f, 1.5f, 0f, isMoreThanHalf = false, isPositiveArc = true, 20.5f, 10.5f)
                 verticalLineTo(19.5f)
                 arcTo(1.5f, 1.5f, 0f, isMoreThanHalf = false, isPositiveArc = true, 19f, 21f)
                 horizontalLineTo(10.5f)
                 arcTo(1.5f, 1.5f, 0f, isMoreThanHalf = false, isPositiveArc = true, 9f, 19.5f)
+                verticalLineTo(10.5f)
+                arcTo(1.5f, 1.5f, 0f, isMoreThanHalf = false, isPositiveArc = true, 10.5f, 9f)
                 close()
                 moveTo(6f, 15f)
                 horizontalLineTo(5f)
@@ -442,6 +455,54 @@ object TracerIcons {
                 verticalLineTo(16f)
                 moveTo(13.5f, 10.5f)
                 verticalLineTo(16f)
+            }
+        }
+    }
+
+    val Sun: ImageVector by lazy {
+        vectorIcon("Sun") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(12f, 8f)
+                arcTo(4f, 4f, 0f, isMoreThanHalf = false, isPositiveArc = true, 12f, 16f)
+                arcTo(4f, 4f, 0f, isMoreThanHalf = false, isPositiveArc = true, 12f, 8f)
+                close()
+                moveTo(12f, 2.5f)
+                verticalLineTo(4.7f)
+                moveTo(12f, 19.3f)
+                verticalLineTo(21.5f)
+                moveTo(2.5f, 12f)
+                horizontalLineTo(4.7f)
+                moveTo(19.3f, 12f)
+                horizontalLineTo(21.5f)
+                moveTo(5.3f, 5.3f)
+                lineTo(6.9f, 6.9f)
+                moveTo(17.1f, 17.1f)
+                lineTo(18.7f, 18.7f)
+                moveTo(18.7f, 5.3f)
+                lineTo(17.1f, 6.9f)
+                moveTo(6.9f, 17.1f)
+                lineTo(5.3f, 18.7f)
+            }
+        }
+    }
+
+    val Moon: ImageVector by lazy {
+        vectorIcon("Moon") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(13.2f, 3.6f)
+                arcTo(8.5f, 8.5f, 0f, isMoreThanHalf = true, isPositiveArc = false, 20.4f, 13.2f)
+                arcTo(6.5f, 6.5f, 0f, isMoreThanHalf = false, isPositiveArc = true, 13.2f, 3.6f)
+                close()
             }
         }
     }

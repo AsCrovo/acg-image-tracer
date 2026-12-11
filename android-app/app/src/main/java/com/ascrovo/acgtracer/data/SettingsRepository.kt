@@ -44,6 +44,7 @@ class SettingsRepository(private val context: Context) {
         val PREFER_NATIVE_APP = booleanPreferencesKey("prefer_native_app")
         val PREFERRED_PIXIV_PACKAGE = stringPreferencesKey("preferred_pixiv_package")
         val SOCIAL_ACCOUNT_JSON = stringPreferencesKey("social_account_json")
+        val THEME_MODE = stringPreferencesKey("app_theme_mode")
     }
 
     val searchSitesFlow: Flow<List<SearchSiteConfig>> = context.dataStore.data.map { prefs ->
@@ -102,6 +103,10 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
+    val themeModeFlow: Flow<AppThemeMode> = context.dataStore.data.map { prefs ->
+        AppThemeMode.fromStorageKey(prefs[Keys.THEME_MODE])
+    }
+
     suspend fun saveSearchSites(sites: List<SearchSiteConfig>) {
         val normalized = sites.mapIndexed { idx, s -> s.copy(order = idx) }
         context.dataStore.edit { prefs ->
@@ -154,6 +159,12 @@ class SettingsRepository(private val context: Context) {
     suspend fun saveSocialAccountSettings(settings: SocialAccountSettings) {
         context.dataStore.edit { prefs ->
             prefs[Keys.SOCIAL_ACCOUNT_JSON] = json.encodeToString(settings)
+        }
+    }
+
+    suspend fun saveThemeMode(mode: AppThemeMode) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.THEME_MODE] = mode.storageKey
         }
     }
 

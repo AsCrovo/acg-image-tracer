@@ -545,8 +545,13 @@ object WebResultExtractor {
 
     fun toFilenameClueForEnrichment(candidate: WebExtractedCandidate): FilenameClue? {
         if (candidate.pid.isBlank()) return null
-        val isBooruNeedingOrigin = candidate.platform in setOf("Danbooru", "Safebooru") &&
-            candidate.originalSourceUrl.isBlank()
+        val isBooruNeedingOrigin = candidate.platform in setOf(
+            "Danbooru",
+            "Safebooru",
+            "Gelbooru",
+            "Yande.re",
+            "Konachan",
+        ) && candidate.originalSourceUrl.isBlank()
         val isPixivNeedingMeta = candidate.platform == "Pixiv" &&
             (candidate.artist.isBlank() || candidate.authorId.isBlank())
         if (!isBooruNeedingOrigin && !isPixivNeedingMeta) return null
@@ -562,6 +567,28 @@ object WebResultExtractor {
             title = candidate.title,
             highConfidence = true,
         )
+    }
+
+    /**
+     * Decides whether a recognized web-search hit should win over the local filename banner.
+     * Unresolved (low-confidence / not-yet-enriched) filename clues must never hide a
+     * recognized web result, otherwise the MD5 placeholder banner keeps overriding it.
+     */
+    fun shouldPreferWebResultOverFilenameBanner(
+        clue: FilenameClue?,
+        liveWebCand: WebExtractedCandidate?,
+        isWebSearchBypassed: Boolean,
+    ): Boolean {
+        if (liveWebCand == null) return false
+        if (clue == null || !clue.matched) return true
+        if (isWebSearchBypassed) return true
+        val isUnresolvedMd5 = clue.platform.equals("MD5", ignoreCase = true) && !clue.enriched
+        val isUnresolvedLowConfidence = !clue.highConfidence &&
+            clue.artist.isBlank() &&
+            clue.pid.isBlank() &&
+            clue.originalSourceUrl.isBlank()
+        if (isUnresolvedMd5 || isUnresolvedLowConfidence) return true
+        return false
     }
 
     fun sourceMethodLabel(sourceMethod: String): String = when (sourceMethod) {

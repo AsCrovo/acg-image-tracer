@@ -42,6 +42,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.ascrovo.acgtracer.data.AppLaunchSettings
+import com.ascrovo.acgtracer.data.AppThemeMode
 import com.ascrovo.acgtracer.data.ConnectionMode
 import com.ascrovo.acgtracer.data.FilenameMatchSettings
 import com.ascrovo.acgtracer.data.ServerConnectionSettings
@@ -57,6 +58,8 @@ fun ServerSettingsSheet(
     filenameMatchSettings: FilenameMatchSettings,
     appLaunchSettings: AppLaunchSettings = AppLaunchSettings(),
     socialAccountSettings: SocialAccountSettings = SocialAccountSettings(),
+    themeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    onSelectThemeMode: (AppThemeMode) -> Unit = {},
     pixivVerifyLoading: Boolean = false,
     pixivVerifyMessage: String? = null,
     relayEnabled: Boolean,
@@ -110,6 +113,42 @@ fun ServerSettingsSheet(
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold,
             )
+
+            // App Theme Mode (Day / Night / System)
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                ),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "界面主题（日 / 夜间模式）",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "支持跟随系统自动切换，或手动锁定日间 / 夜间模式（网页直传过渡页同步适配）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        AppThemeMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = themeMode == mode,
+                                onClick = { onSelectThemeMode(mode) },
+                                label = { Text(mode.label, maxLines = 1, softWrap = false) },
+                            )
+                        }
+                    }
+                }
+            }
 
             // Emergency Server Relay & VPN Safety Card
             Card(

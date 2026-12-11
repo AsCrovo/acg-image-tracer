@@ -77,6 +77,14 @@ object SocialFollowLogic {
         RegexOption.IGNORE_CASE,
     )
     private val BARE_HANDLE_RE = Regex("""^[A-Za-z0-9_]{1,30}$""")
+    private val PREFIXED_X_ARTIST_RE = Regex(
+        """^(?:twitter|x)\s+@([A-Za-z0-9_]{1,30})$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val PREFIXED_X_PREFIX_RE = Regex(
+        """^(?:twitter|x)\s+@""",
+        RegexOption.IGNORE_CASE,
+    )
     private val RESERVED_X_HANDLES = setOf(
         "i",
         "home",
@@ -104,15 +112,29 @@ object SocialFollowLogic {
         val lowerEff = effPlatform.lowercase()
         val urls = listOf(primaryUrl.trim(), secondaryUrl.trim()).filter { it.isNotEmpty() }
 
+        val prefixedXHandle = artist.trim()
+            .let { PREFIXED_X_ARTIST_RE.find(it)?.groupValues?.getOrNull(1).orEmpty() }
+            .takeIf { it.isNotEmpty() && it.lowercase() !in RESERVED_X_HANDLES }
+            .orEmpty()
+
         val isX = lowerEff.contains("twitter") ||
             lowerEff == "x" ||
             lowerEff.contains("x/") ||
             urls.any { it.contains("x.com/", true) || it.contains("twitter.com/", true) }
 
+        // Gelbooru/Moebooru posts without a Source URL only expose the artist as a
+        // "Twitter @handle" / "X @handle" tag — still treat that as an X target.
+        val artistLooksPrefixed = PREFIXED_X_PREFIX_RE.containsMatchIn(artist.trim())
+        val authorIdHandle = authorId.trim().removePrefix("@")
+            .takeIf { BARE_HANDLE_RE.matches(it) && it.lowercase() !in RESERVED_X_HANDLES }
+            .orEmpty()
+        val fallbackIsX = !isX && (prefixedXHandle.isNotEmpty() ||
+            (artistLooksPrefixed && authorIdHandle.isNotEmpty()))
+
         val isPixiv = lowerEff.contains("pixiv") ||
             urls.any { it.contains("pixiv.net/", true) || it.contains("pximg.net/", true) }
 
-        if (isX) {
+        if (isX || fallbackIsX) {
             var handle = authorId.trim().removePrefix("@")
             if (handle.isBlank() || handle.lowercase() in RESERVED_X_HANDLES) {
                 handle = ""
@@ -124,6 +146,9 @@ object SocialFollowLogic {
                         break
                     }
                 }
+            }
+            if (handle.isBlank() && prefixedXHandle.isNotEmpty()) {
+                handle = prefixedXHandle
             }
             if (handle.isBlank()) {
                 val trimmedArtist = artist.trim()
