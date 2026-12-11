@@ -88,10 +88,38 @@ object ShareImageIngestor {
         }
 
     /**
+     * Reads the sender-supplied original file name out of a share intent.
+     *
+     * Only meaningful for a single-image [Intent.ACTION_SEND]: a multi-image share has no way to
+     * say which name belongs to which picture, so it is ignored there rather than guessed at.
+     * Returns `null` whenever the value is missing or does not survive sanitising, which is exactly
+     * when the caller should keep using the `ContentResolver` display name.
+     */
+    fun extractOriginalFilenameHint(intent: Intent?, uriCount: Int): String? {
+        if (intent == null || uriCount != 1) return null
+        if (intent.action != Intent.ACTION_SEND) return null
+        val raw = runCatching {
+            intent.getStringExtra(SourceAppContract.EXTRA_ORIGINAL_FILENAME)
+        }.getOrNull()
+        return SourceAppContract.sanitizeOriginalFilename(raw)
+    }
+
+    /**
      * Immediately copies Android ContentResolver streams into private cache
      * before temporary URI permissions expire, then generates WebView and AI variants.
+     *
+     * [originalFilenameHint] is the sender-supplied file name from
+     * [SourceAppContract.EXTRA_ORIGINAL_FILENAME]. A `FileProvider` or MediaStore URI does not
+     * reliably preserve the real name, and the name is what makes the local filename parser hit
+     * instantly, so it takes priority over what the resolver reports - after being sanitised, and
+     * only for a single-image share. When it is absent the old resolver path runs unchanged, so
+     * shares from the gallery, WeChat, QQ or a browser behave exactly as before.
      */
-    suspend fun ingestUris(context: Context, uris: List<Uri>): List<PreparedSearchImage> =
+    suspend fun ingestUris(
+        context: Context,
+        uris: List<Uri>,
+        originalFilenameHint: String? = null,
+    ): List<PreparedSearchImage> =
         withContext(Dispatchers.IO) {
             val dir = File(context.cacheDir, CACHE_SUBDIR).apply { mkdirs() }
             // Keep cache tidy (max 24 recent files)
@@ -129,7 +157,15 @@ object ShareImageIngestor {
                             "${context.packageName}.fileprovider",
                             webFile,
                         )
-                        val resolvedName = resolveDisplayName(context, uri, fallback = "share_$baseId.jpg")
+                        val resolvedName = SourceAppContract.pickDisplayName(
+                            extraFilename = if (uris.size == 1) originalFilenameHint else null,
+                            resolverName = resolveDisplayName(
+                                context,
+                                uri,
+                                fallback = "share_$baseId.jpg",
+                            ),
+                            fallback = "share_$baseId.jpg",
+                        )
                         val clue = FilenameSourceParser.parse(resolvedName)
                         results += PreparedSearchImage(
                             id = baseId,

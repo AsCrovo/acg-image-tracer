@@ -81,6 +81,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import coil3.compose.AsyncImage
 import com.ascrovo.acgtracer.AcgTracerApp
 import com.ascrovo.acgtracer.data.AppLaunchSettings
+import com.ascrovo.acgtracer.data.AppThemeMode
 import com.ascrovo.acgtracer.data.ConnectionMode
 import com.ascrovo.acgtracer.data.FilenameMatchSettings
 import com.ascrovo.acgtracer.data.RelaySafetyPolicy
@@ -122,6 +123,7 @@ import com.ascrovo.acgtracer.util.PreparedSearchImage
 import com.ascrovo.acgtracer.util.ShareImageIngestor
 import com.ascrovo.acgtracer.util.SocialFollowLogic
 import com.ascrovo.acgtracer.util.SocialPlatform
+import com.ascrovo.acgtracer.util.SourceAppContract
 import com.ascrovo.acgtracer.util.WebExtractedCandidate
 import com.ascrovo.acgtracer.util.WebResultExtractor
 import kotlinx.coroutines.launch
@@ -141,6 +143,11 @@ fun MainTracerScreen(
     sessionTrafficBytes: Long,
     onAddSessionTraffic: (Long) -> Unit,
     onResetSessionTraffic: () -> Unit,
+    themeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    isDarkTheme: Boolean = false,
+    onSelectThemeMode: (AppThemeMode) -> Unit = {},
+    sourceAppPackage: String? = null,
+    onReturnToSourceApp: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as AcgTracerApp
@@ -209,6 +216,7 @@ fun MainTracerScreen(
     val tabStates by webViewPool.tabStates.collectAsState()
 
     SideEffect {
+        webViewPool.isDarkTheme = isDarkTheme
         webViewPool.onTryOpenNativeApp = { url ->
             val prefs = appLaunchPrefs
             if (prefs.preferNativeApp) {
@@ -480,10 +488,33 @@ fun MainTracerScreen(
                                     } else {
                                         currentBest.pid.ifBlank { enriched.pid }
                                     }
+                                    val resolvedAuthorId = when {
+                                        enriched.originalPlatform == "Pixiv" &&
+                                            enriched.authorId.isNotBlank() &&
+                                            enriched.authorId.all { it.isDigit() } -> enriched.authorId
+                                        enriched.originalPlatform == "X/Twitter" &&
+                                            enriched.authorId.isNotBlank() -> enriched.authorId
+                                        else -> currentBest.authorId.ifBlank { enriched.authorId }
+                                    }
+                                    val currentArtistLooksPrefixed = Regex(
+                                        """^(?:twitter|x)\s+@""",
+                                        RegexOption.IGNORE_CASE,
+                                    ).containsMatchIn(currentBest.artist.trim())
+                                    val shouldTakeEnrichedArtist = enriched.artist.isNotBlank() && (
+                                        currentBest.artist.isBlank() ||
+                                            currentArtistLooksPrefixed ||
+                                            (enriched.originalPlatform == "Pixiv" &&
+                                                enriched.authorId.isNotBlank() &&
+                                                enriched.artist != currentBest.artist)
+                                    )
                                     val merged = currentBest.copy(
                                         pid = resolvedPid,
-                                        artist = currentBest.artist.ifBlank { enriched.artist },
-                                        authorId = currentBest.authorId.ifBlank { enriched.authorId },
+                                        artist = if (shouldTakeEnrichedArtist) {
+                                            enriched.artist
+                                        } else {
+                                            currentBest.artist
+                                        },
+                                        authorId = resolvedAuthorId,
                                         title = currentBest.title.ifBlank { enriched.title.ifBlank { enriched.work } },
                                         originalSourceUrl = currentBest.originalSourceUrl.ifBlank { enriched.originalSourceUrl },
                                         originalPlatform = currentBest.originalPlatform.ifBlank { enriched.originalPlatform },
@@ -518,14 +549,32 @@ fun MainTracerScreen(
     }
 
     val currentLiveWebCandidate = currentImage?.let { bestWebCandidateByImageId[it.id] }
+    val isWebSearchBypassedForCurrent =
+        currentImage != null && currentImage.id in webSearchBypassedImageIds
+    val preferWebOverFilenameBanner = WebResultExtractor.shouldPreferWebResultOverFilenameBanner(
+        clue = effectiveClue,
+        liveWebCand = currentLiveWebCandidate,
+        isWebSearchBypassed = isWebSearchBypassedForCurrent,
+    )
     val activeFollowTarget = remember(
         currentImage?.id,
         effectiveClue,
         currentLiveWebCandidate,
         shouldPauseWebSearch,
+        preferWebOverFilenameBanner,
     ) {
         if (currentImage == null) {
             null
+        } else if (preferWebOverFilenameBanner && !shouldPauseWebSearch && currentLiveWebCandidate != null) {
+            SocialFollowLogic.resolveFollowTarget(
+                platform = currentLiveWebCandidate.platform,
+                originalPlatform = currentLiveWebCandidate.originalPlatform,
+                authorId = currentLiveWebCandidate.authorId,
+                artist = currentLiveWebCandidate.artist,
+                pid = currentLiveWebCandidate.pid,
+                primaryUrl = currentLiveWebCandidate.preferredOpenUrl,
+                secondaryUrl = currentLiveWebCandidate.sourceUrl,
+            )
         } else if (shouldPauseWebSearch || effectiveClue?.matched == true) {
             val c = effectiveClue ?: currentImage.filenameClue
             SocialFollowLogic.resolveFollowTarget(
@@ -567,14 +616,21 @@ fun MainTracerScreen(
         }
     }
 
-    LaunchedEffect(currentImage?.id, currentImage?.webSearchFile?.absolutePath, shouldPauseWebSearch) {
+    LaunchedEffect(
+        currentImage?.id,
+        currentImage?.webSearchFile?.absolutePath,
+        shouldPauseWebSearch,
+        enabledSites.isNotEmpty(),
+    ) {
         if (currentImage == null || shouldPauseWebSearch) {
             webViewPool.clearActiveSearch()
-        } else if (enabledSites.isNotEmpty()) {
+        } else {
             webViewPool.startParallelSearch(currentImage)
-            pendingKeywordSearch?.let { (siteId, keywordUrl) ->
-                pendingKeywordSearch = null
-                webViewPool.openUrlInActiveOrSite(siteId, keywordUrl)
+            if (enabledSites.isNotEmpty()) {
+                pendingKeywordSearch?.let { (siteId, keywordUrl) ->
+                    pendingKeywordSearch = null
+                    webViewPool.openUrlInActiveOrSite(siteId, keywordUrl)
+                }
             }
         }
     }
@@ -941,8 +997,13 @@ fun MainTracerScreen(
                                     if (shouldPauseWebSearch && currentImage != null) {
                                         enrichedCluesByImageId = enrichedCluesByImageId - currentImage.id
                                         enrichTriggerNonce++
-                                    } else {
-                                        activeSite?.let { webViewPool.reloadSite(it.id) }
+                                    } else if (currentImage != null) {
+                                        val targetSiteId = activeSite?.id ?: enabledSites.firstOrNull()?.id
+                                        if (targetSiteId != null) {
+                                            scope.launch {
+                                                webViewPool.reloadSite(targetSiteId, fallbackImage = currentImage)
+                                            }
+                                        }
                                     }
                                 },
                                 modifier = Modifier.size(32.dp),
@@ -961,8 +1022,8 @@ fun MainTracerScreen(
                                     .background(
                                         Brush.linearGradient(
                                             colors = listOf(
-                                                MaterialTheme.colorScheme.primary,
-                                                MaterialTheme.colorScheme.tertiary,
+                                                Color(0xFF4F62D4),
+                                                Color(0xFFA84664),
                                             ),
                                         ),
                                     ),
@@ -1030,6 +1091,18 @@ fun MainTracerScreen(
                             }
                         } else {
                             IconButton(
+                                onClick = {
+                                    onSelectThemeMode(AppThemeMode.nextQuickToggleMode(themeMode, isDarkTheme))
+                                },
+                                modifier = Modifier.size(34.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (isDarkTheme) TracerIcons.Sun else TracerIcons.Moon,
+                                    contentDescription = if (isDarkTheme) "切换日间模式" else "切换夜间模式",
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            IconButton(
                                 onClick = { showHistorySheet = true },
                                 modifier = Modifier.size(34.dp),
                             ) {
@@ -1076,6 +1149,14 @@ fun MainTracerScreen(
                                 )
                             }
                         }
+                    }
+
+                    // "Back to the organiser" strip. Shown only while a PhotoSweep share is the
+                    // current image, and deliberately a slim muted row instead of another top-bar
+                    // button: the toolbar is already at its width limit on a narrow phone, and
+                    // this is a convenience, not the primary action.
+                    if (sourceAppPackage == SourceAppContract.PHOTOSWEEP_PACKAGE && currentImage != null) {
+                        SourceAppReturnBanner(onClick = onReturnToSourceApp)
                     }
 
                     // Multi-image selector strip
@@ -1310,7 +1391,35 @@ fun MainTracerScreen(
             } else {
                 Column(modifier = Modifier.fillMaxSize()) {
                     val activeClue = effectiveClue
-                    if (activeClue != null && activeClue.matched) {
+                    val liveWebCand = bestWebCandidateByImageId[currentImage.id]
+                    if (liveWebCand != null && (preferWebOverFilenameBanner || activeClue?.matched != true)) {
+                        WebResultCompactBanner(
+                            candidate = liveWebCand,
+                            isEnriching = enrichingWebImageId == currentImage.id,
+                            isArtistFavorited = liveWebCand.artist.isNotBlank() &&
+                                TraceHistoryLogic.normalizeArtistKey(liveWebCand.artist) in favoriteArtistKeys,
+                            onOpenSource = { url -> openUrlWithAppPrefs(url) },
+                            onCopyText = { label, value -> copyToClipboardWithNotice(label, value) },
+                            onDownloadOriginal = { url, artist -> triggerDownloadOriginal(url, artist) },
+                            onFavoriteArtist = { artist, platform, url ->
+                                triggerToggleFavoriteArtist(artist, platform, url)
+                            },
+                            followTarget = activeFollowTarget,
+                            followState = resolveFollowUiState(activeFollowTarget),
+                            onFollowAction = { t -> triggerFollowMutation(t, true) },
+                            onUnfollowRequest = { t -> pendingUnfollowTarget = t },
+                            onOpenSocialLogin = { p -> activeSocialLoginPlatform = p },
+                            onRetryOrWebFollow = { t ->
+                                if (t.platform == SocialPlatform.X &&
+                                    resolveFollowUiState(t).state == FollowCheckState.NEED_INTERACTION
+                                ) {
+                                    activeInAppXTarget = t
+                                } else {
+                                    triggerCheckFollow(t, forceRefresh = true)
+                                }
+                            },
+                        )
+                    } else if (activeClue != null && activeClue.matched) {
                         val canReturnToCard = currentImage.filenameClue.highConfidence &&
                             filenameMatchPrefs.skipWebSearchOnMatch &&
                             currentImage.id in webSearchBypassedImageIds
@@ -1339,7 +1448,6 @@ fun MainTracerScreen(
                             },
                         )
                     } else {
-                        val liveWebCand = bestWebCandidateByImageId[currentImage.id]
                         if (liveWebCand != null) {
                             WebResultCompactBanner(
                                 candidate = liveWebCand,
@@ -1377,6 +1485,7 @@ fun MainTracerScreen(
                         AndroidView(
                             factory = {
                                 (webViewPool.container.parent as? ViewGroup)?.removeView(webViewPool.container)
+                                webViewPool.onContainerAttached()
                                 webViewPool.container
                             },
                             modifier = Modifier.fillMaxSize(),
@@ -1473,6 +1582,8 @@ fun MainTracerScreen(
             filenameMatchSettings = filenameMatchPrefs,
             appLaunchSettings = appLaunchPrefs,
             socialAccountSettings = socialAccountPrefs,
+            themeMode = themeMode,
+            onSelectThemeMode = onSelectThemeMode,
             pixivVerifyLoading = pixivVerifyLoading,
             pixivVerifyMessage = pixivVerifyMessage,
             relayEnabled = serverRelayEnabled,
@@ -1823,6 +1934,45 @@ fun MainTracerScreen(
                 activeInAppXTarget = null
             },
         )
+    }
+}
+
+@Composable
+private fun SourceAppReturnBanner(onClick: () -> Unit) {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onClick)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = TracerIcons.ArrowBack,
+                contentDescription = null,
+                modifier = Modifier.size(15.dp),
+            )
+            Text(
+                text = "返回图片整理",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "PhotoSweep",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.7f),
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
     }
 }
 

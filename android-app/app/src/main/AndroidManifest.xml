@@ -5,6 +5,13 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <queries>
+        <!--
+        Optional companion: PhotoSweep (com.photosweep) can hand a photo over for tracing.
+        Declared here so "back to the organiser" can probe whether that app is still installed
+        before offering the shortcut, instead of throwing ActivityNotFoundException.
+        -->
+        <package android:name="com.photosweep" />
+
         <package android:name="org.eu.cocomi.pxvek" />
         <package android:name="ceui.lisa.pixiv" />
         <package android:name="com.perol.asdpl.pixivez" />
