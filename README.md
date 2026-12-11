@@ -2,11 +2,39 @@
 
 跨平台（**Android + Windows PC + 可选 AI 服务端**）二次元插画 / 番剧截图 / 漫图溯源与自动归档套件，聚焦低流量、高速直出、多引擎协同与 AI 深度考据。
 
+**当前版本：`v1.1.0`** · [下载最新版本](https://github.com/AsCrovo/acg-image-tracer/releases/latest)
+
 ## 模块结构
 
 - [`android-app/`](android-app)：原生 Android 应用（Kotlin + Jetpack Compose + Material 3 + JSch），全部基于 Android 标准系统接口实现，兼容各品牌机型。
 - [`pc-app/`](pc-app)：Windows PC 端批量处理桌面程序（Python + PySide6 + Playwright），支持拖入文件夹批量搜图、安全归档、Orca CLI 协同，以及打包无终端窗口的独立 `.exe`。
 - [`server/`](server)：可选的自建 FastAPI + SQLite AI 辅助溯源后端（支持 OpenAI 兼容网关 / Google GenAI 接口及出站代理），内含可独立调用的 `tracer_core` 与 `tracer_cli.py`。
+
+---
+
+## 下载安装
+
+前往 [Releases](https://github.com/AsCrovo/acg-image-tracer/releases) 页面下载。`v1.1.0` 提供三个文件：
+
+| 文件 | 适用平台 | 说明 |
+|:--|:--|:--|
+| `AcgImageTracer-v1.1.0-android.apk` | Android 8.0+（`minSdk 26`） | 直接安装即可。**沿用 debug 签名**，可从 `v1.0.0` 直接覆盖安装，本地历史与设置保留。 |
+| `AcgImageTracerPC-v1.1.0-win64.zip` | Windows 10 / 11 (x64) | 便携版，解压后双击 `AcgImageTracerPC\AcgImageTracerPC.exe`（无控制台黑框）。 |
+| `SHA256SUMS.txt` | 通用 | 上述两个产物的 SHA-256 校验值。 |
+
+校验完整性：
+
+```powershell
+# Windows PowerShell
+Get-FileHash .\AcgImageTracer-v1.1.0-android.apk -Algorithm SHA256
+```
+
+```bash
+# macOS / Linux
+sha256sum -c SHA256SUMS.txt
+```
+
+> **关于签名**：自 `v1.1.0` 起 Android Release APK 复用 debug 签名配置（`signingConfig = signingConfigs.getByName("debug")`），保证 release / debug 两种构建的 `applicationId` 与签名身份一致，**可原地覆盖升级而不丢失本地数据**。证书 SHA-256 固定为 `62346eb743643b20fc5b6ea3a715eb1c8ec0dbd56d66ce5fa0eb86e692d16db8`。
 
 ---
 
@@ -16,7 +44,7 @@
 - **通用系统分享与文档直选**：支持系统相册 / 截屏悬浮窗分享直达（`ACTION_SEND` / `ACTION_SEND_MULTIPLE`），以及内置 `OpenMultipleDocuments` 文件/相册选图（保留原始文件名）。
 - **文件名极速识别 + 轻量元数据补全**：自动识别 `151703767_p0.png`、`pid_`、`drawn_by_`、`yande.re`、`Konachan`、`danbooru`、`gelbooru`、`safebooru`、`twitter/x` 及 32 位 MD5；命中高置信度文件名时优先展示出处卡片并暂停网页搜图以省电省流，同时后台轻量补全画师/作品/角色信息（可在设置关闭）。
 - **13 个内置搜索引擎站源**：默认开启 7 路后台并行 WebView（SauceNAO、Ascii2d、Google 识图、Yandex、Trace.moe、搜图Bot、AnimeTrace），并按需提供 E-Hentai、Copyseeker、百度识图、IQDB、3D IQDB 与必应识图懒加载切换；内置区域裁剪重搜与 SauceNAO 限额耗尽提示。
-- **高清原图直下、字段一键复制、Pixiv/X 账号联动与本地历史 / 画师收藏**：支持直接解析并下载 Danbooru / Safebooru / Yande.re / Konachan / Gelbooru / Pixiv 原图至系统相册 `Pictures/AcgImageTracer`；针对搜到或文件名识别到的 **作品 PID / 作者 ID / 画师用户名** 提供独立一键复制按钮，对 **Danbooru / Safebooru** 来源自动抓取出对应帖内的原始出处链接（Pixiv / X）；支持在设置中网页登录或导入会话 **联动 Pixiv 与 X 账号**，识别作者后直接检测是否已关注并在应用内一键关注 / 确认取关；点击 Pixiv / X 等出处链接（及内置网页内跳转）优先直接唤醒 **Pixiv Viewer / PixEz / Shaft / X** 等已安装的本地客户端；自动将所有溯源结果存入本地 SQLite 历史记录（含 360px 缩略图、星标保留与**清理未星标二次确认防误触弹窗**）。
+- **高清原图直下、字段一键复制、Pixiv/X 账号联动与本地历史 / 画师收藏**：支持直接解析并下载 Danbooru / Safebooru / Yande.re / Konachan / Gelbooru / Pixiv 原图至系统相册 `Pictures/AcgImageTracer`；针对搜到或文件名识别到的 **作品 PID / 作者 ID / 画师用户名** 提供独立一键复制按钮，对 **Danbooru / Safebooru / Gelbooru** 来源自动抓取出对应帖内的原始出处链接（Pixiv / X）；支持在设置中网页登录或导入会话 **联动 Pixiv 与 X 账号**，识别作者后直接检测是否已关注并在应用内一键关注 / 确认取关；点击 Pixiv / X 等出处链接（及内置网页内跳转）优先直接唤醒 **Pixiv Viewer / PixEz / Shaft / X** 等已安装的本地客户端；自动将所有溯源结果存入本地 SQLite 历史记录（含 360px 缩略图、星标保留与**清理未星标二次确认防误触弹窗**）。
 - **可选远程 AI 考据与按需 SSH 隧道**：平时 0 后台连接；点击「AI 溯源」后按需通过内置 SSH 隧道（或直连/本地转发端口）唤醒服务端 Flash 快筛 / Pro 联网深搜；内置 VPN/本地代理检测，防止开梯子时误走服务器中转流量。
 
 ### 2. PC 端（[`pc-app/`](pc-app)）
@@ -25,11 +53,30 @@
 - **缩略图 dHash 二次视觉复核**：对中低置信度或泛化结果自动拉取缩略图计算感知 dHash，视觉一致自动提权命中，构图不符自动过滤误判。
 - **SauceNAO 多 API Key 轮换、限流暂歇与耗尽告警**：支持配置多个 SauceNAO API Key，自动区分 30 秒短限与 24 小时日限；遇到速率限制立即暂时停用 SauceNAO（冷却后自动恢复，也可在界面一键手动暂停/恢复本批 SauceNAO），不阻塞其他引擎并支持实时逐张流式刷新、多维度排序与横向滚动审阅。
 - **Ctrl+V 剪贴板粘贴与 Windows 右键菜单**：支持 `Ctrl+V` / 按钮粘贴剪贴板截图或图片直链立即搜图；设置页支持一键安装/卸载当前用户（HKCU，免管理员权限）Windows 资源管理器右键菜单，单图右键 `--auto-start` 自动开搜。
-- **高清原图安全替换、账号关注联动与标准元数据无损写回**：支持对 **PID / 作者 ID / 用户名** 一键分字段复制、自动解析 **Danbooru / Safebooru** 条目的原始 Pixiv / X 出处链接；支持 **联动 Pixiv / X 账号**（网页登录或粘贴本机 `PHPSESSID`），在详情面板直接检测作者是否已关注并一键关注 / 取关；并支持解析下载各站原图，可选将低清原图备份至 `_replaced_backup/` + 生成 `undo_replace.ps1` 后安全替换；归档时可选将画师、标题、作品/角色与出处链接无损写入标准 PNG `iTXt`/`XMP`、JPEG `EXIF+XMP`、WebP `RIFF EXIF+XMP`（仅标准通用元数据，不绑定专有图库格式）。
+- **高清原图安全替换、账号关注联动与标准元数据无损写回**：支持对 **PID / 作者 ID / 用户名** 一键分字段复制、自动解析 **Danbooru / Safebooru / Gelbooru** 条目的原始 Pixiv / X 出处链接；支持 **联动 Pixiv / X 账号**（网页登录或粘贴本机 `PHPSESSID`），在详情面板直接检测作者是否已关注并一键关注 / 取关；并支持解析下载各站原图，可选将低清原图备份至 `_replaced_backup/` + 生成 `undo_replace.ps1` 后安全替换；归档时可选将画师、标题、作品/角色与出处链接无损写入标准 PNG `iTXt`/`XMP`、JPEG `EXIF+XMP`、WebP `RIFF EXIF+XMP`（仅标准通用元数据，不绑定专有图库格式）。
 - **安全确定性归档与 Orca CLI 协同**：按来源作品/画师归类，支持「复制 / 移动（自动生成 PowerShell 一键撤销脚本）/ 仅生成文档报告」，生成离线 HTML 画廊与 Markdown/CSV 清单，支持调用本机 Orca Agent 并提供 `build_exe.py` 打包独立 `AcgImageTracerPC.exe`。
 
 ### 3. 自建 AI 服务端（[`server/`](server)）
 - FastAPI + SQLite dHash 相似缓存 + Flash 结构化快筛（OCR/角色）+ Danbooru/Trace.moe 确定性反查 + Pro Search-Grounding 深搜 + 多 Key SauceNAO 应急中转。
+
+---
+
+## v1.1.0 新特性
+
+### Android 端
+
+- **Booru 溯源元数据补全**：`FilenameMetadataEnricher` 新增 **Gelbooru / Moebooru** 帖子 HTML 解析（`li` 区块、`href` 属性、tag 查询），使**没有 Source 字段**的 booru 帖子也能解析出原始 X / Pixiv 出处；`WebResultExtractor` 的出处解析从 Danbooru / Safebooru 扩展到 **Gelbooru、Yande.re、Konachan**，并修复「未解析的文件名线索把已识别的网页结果压掉」的问题；`SocialFollowModels` 在无 Source URL 时把 `Twitter @handle` / `X @handle` 画师标签识别为可关注目标。
+- **浅色 / 深色主题模式**：新增 `AppThemeMode`（跟随系统 / 浅色 / 深色）并持久化到 DataStore，设置页新增主题选择卡片。
+- **WebView 上传前条件门控**：从 `ParallelWebViewPool` 中抽出 `WebSearchDispatchPolicy`，统一管理**上传令牌、导航过滤与同步门控**；`WebViewUploadScripts` 把上传令牌带入注入脚本，确保图片在正确的页面上下文里上传，避免竞态导致的空搜。
+- **接收 PhotoSweep 跨 App 联动及顶部一键返回**：新增 `util/SourceAppContract`，以纯逻辑校验 `EXTRA_ORIGINAL_FILENAME`（只取最后一段路径、剥离路径穿越与控制字符、空值拒绝）并解析 `EXTRA_SOURCE_APP`。`ShareImageIngestor` 在单图 `ACTION_SEND` 时**让发送方的原始文件名优先于 resolver 的 `DISPLAY_NAME`**，使 `151703767_p0.png` 穿过 FileProvider URI 后依然完整，本地解析器可瞬间命中；多图分享与无该 extra 的场景行为完全不变。顶部新增一条**「返回整理器」**细条，仅在来自 PhotoSweep 时显示，点击通过结束 tracer 任务回到 PhotoSweep（若其任务已不存在则将其带回前台）。
+- **Release 沿用 debug 签名，支持覆盖安装**：release 与 debug 构建签名身份一致，可原地升级而不丢失本地数据。
+- Manifest 新增 `<queries><package android:name="com.photosweep" /></queries>`，让 Android 11+ 能正确探测 PhotoSweep 是否仍在安装。
+
+### Windows PC 端
+
+- **Booru 原图与出处解析扩展**：`filename_parser` 新增 **Gelbooru / Moebooru** HTML 解析（tag 提取、命名空间标签、source 链接规范化），与既有 Danbooru 路径并行；`batch_engine` 把出处补全的正则从 Danbooru / Safebooru 扩展到 **Gelbooru、Yande.re、Konachan**，并统一走 `enrich_booru_post_url`。
+- **本地历史管理与主题切换**：`store` 新增完整历史管理 API——整批与单项星标、备注、删除批/项、清理已缺失文件、清空缓存、重跑重置与导出；界面新增**历史标签页**与**日间 / 夜间主题切换**，并支持高清下载、社交账号关注操作、单图 Ascii2d 查图与 Orca 刷新/派发线程。`config` 新增 `theme_mode` 设置，主窗口扩展为四个标签页，传入命令行路径时不再自动加载最近历史。
+- **通过 CDP 接管用户真实 Chrome 运行 Ascii2d 搜图**：Ascii2d 第二阶段不再默认启动 Playwright 自带的 Chromium，而是**接管你自己的 Chrome / Edge**——可指定可执行文件与独立 `--user-data-dir` 配置目录，通过 `--remote-debugging-port` + CDP 附加到真实浏览器标签页，程序只负责上传图片、等待结果页并回读 `color` / `bovw`。**不注入反检测脚本、不伪装浏览器指纹、不自动点击或破解人机验证、不复用验证 Cookie**：遇到验证只把窗口切前台由你本人操作一次，之后该配置目录里的正常会话持续生效。`.gitignore` 同步忽略 CDP Chrome 配置目录与 `dist_staging` 输出。
 
 ---
 
@@ -60,12 +107,18 @@ cd pc-app
 python -m pytest -v
 ```
 
-打包为无控制台窗口的独立 Windows `.exe`（`dist/AcgImageTracerPC/AcgImageTracerPC.exe`）：
+打包为无控制台窗口的独立 Windows `.exe`（默认 `dist/AcgImageTracerPC/AcgImageTracerPC.exe`）：
 
 ```bash
 cd pc-app
 pip install pyinstaller
 python build_exe.py
+```
+
+可用 `--distpath <目录>` 把产物输出到仓库之外，避免污染工作树：
+
+```bash
+python build_exe.py --distpath %TEMP%\acg-pc-build\dist
 ```
 
 ### 三、可选：自建 Linux AI 服务端部署
@@ -78,3 +131,19 @@ ssh user@<YOUR_SERVER_IP> "cd /tmp/acg-tracer-src && bash deploy_server.sh"
 ```
 
 脚本会安装至 `/opt/acg-tracer`、配置仅监听 `127.0.0.1:8090` 的受限内存 `acg-tracer.service`（匹配手机端模式 A 按需 SSH 隧道，无需暴露公网端口），并在 `/var/lib/acg-tracer/.env` 中生成随机 `TRACER_API_TOKEN`（可按需配置 `AISTUDIO_API_KEY`、`TRACER_OUTBOUND_PROXY` 与多组 `SAUCENAO_API_KEYS`）。
+
+---
+
+## 与 PhotoSweep 联动
+
+PhotoSweep（[`AsCrovo/PhotoSweep`](https://github.com/AsCrovo/PhotoSweep)）整理相册时，底栏与长按菜单提供**「图片溯源」**按钮，会把当前照片连同原始文件名通过标准 `ACTION_SEND` 交给本应用。两者之间**没有任何共享模块或依赖**，只靠 Intent 通信，因此各自独立发布、独立授权。
+
+收到联动请求后，本应用顶部会出现**「返回整理器」**细条，溯源完成即可一键回到 PhotoSweep 继续整理。
+
+---
+
+## 隐私说明
+
+- 本应用需要联网（`INTERNET` / `ACCESS_NETWORK_STATE`）以调用搜图站点、下载原图与可选的 AI 服务端，这是其功能前提。
+- **仓库与发布包中不包含任何个人数据**：不含浏览器配置目录（如 `ascii2d_chrome_profile`）、不含用户历史数据库（`*.db` / `*.sqlite`）、不含 API Key / Cookie / 会话文件、不含运行日志。上述路径均已在 `.gitignore` 中排除，Release ZIP 打包时亦经过逐文件清单审计。
+- 你自己的 `pc_config.json`（含 SauceNAO Key 等）与历史库只存在于本机运行目录，不会随发布包分发。
