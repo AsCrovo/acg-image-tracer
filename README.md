@@ -2,7 +2,7 @@
 
 跨平台（**Android + Windows PC + 可选 AI 服务端**）二次元插画 / 番剧截图 / 漫图溯源与自动归档套件，聚焦低流量、高速直出、多引擎协同与 AI 深度考据。
 
-**当前版本：`v1.1.0`** · [下载最新版本](https://github.com/AsCrovo/acg-image-tracer/releases/latest)
+**当前版本：`v1.2.0`** · [下载最新版本](https://github.com/AsCrovo/acg-image-tracer/releases/latest)
 
 ## 模块结构
 
@@ -14,19 +14,19 @@
 
 ## 下载安装
 
-前往 [Releases](https://github.com/AsCrovo/acg-image-tracer/releases) 页面下载。`v1.1.0` 提供三个文件：
+前往 [Releases](https://github.com/AsCrovo/acg-image-tracer/releases) 页面下载。`v1.2.0` 提供三个文件：
 
 | 文件 | 适用平台 | 说明 |
 |:--|:--|:--|
-| `AcgImageTracer-v1.1.0-android.apk` | Android 8.0+（`minSdk 26`） | 直接安装即可。**沿用 debug 签名**，可从 `v1.0.0` 直接覆盖安装，本地历史与设置保留。 |
-| `AcgImageTracerPC-v1.1.0-win64.zip` | Windows 10 / 11 (x64) | 便携版，解压后双击 `AcgImageTracerPC\AcgImageTracerPC.exe`（无控制台黑框）。 |
+| `AcgImageTracer-v1.2.0-android.apk` | Android 8.0+（`minSdk 26`） | 直接安装即可。**沿用 debug 签名**，可从 `v1.0.0` / `v1.1.0` 直接覆盖安装，本地历史与设置保留。 |
+| `AcgImageTracerPC-v1.2.0-win64.zip` | Windows 10 / 11 (x64) | 便携版，解压后双击 `AcgImageTracerPC\AcgImageTracerPC.exe`（无控制台黑框）。 |
 | `SHA256SUMS.txt` | 通用 | 上述两个产物的 SHA-256 校验值。 |
 
 校验完整性：
 
 ```powershell
 # Windows PowerShell
-Get-FileHash .\AcgImageTracer-v1.1.0-android.apk -Algorithm SHA256
+Get-FileHash .\AcgImageTracer-v1.2.0-android.apk -Algorithm SHA256
 ```
 
 ```bash
@@ -34,7 +34,7 @@ Get-FileHash .\AcgImageTracer-v1.1.0-android.apk -Algorithm SHA256
 sha256sum -c SHA256SUMS.txt
 ```
 
-> **关于签名**：自 `v1.1.0` 起 Android Release APK 复用 debug 签名配置（`signingConfig = signingConfigs.getByName("debug")`），保证 release / debug 两种构建的 `applicationId` 与签名身份一致，**可原地覆盖升级而不丢失本地数据**。证书 SHA-256 固定为 `62346eb743643b20fc5b6ea3a715eb1c8ec0dbd56d66ce5fa0eb86e692d16db8`。
+> **关于签名**：自 `v1.1.0` 起 Android Release APK 复用 debug 签名配置（`signingConfig = signingConfigs.getByName("debug")`），保证 release / debug 两种构建的 `applicationId` 与签名身份一致，**可原地覆盖升级而不丢失本地数据**。`v1.2.0` 继续沿用同一签名，证书 SHA-256 固定为 `62346eb743643b20fc5b6ea3a715eb1c8ec0dbd56d66ce5fa0eb86e692d16db8`。
 
 ---
 
@@ -60,6 +60,27 @@ sha256sum -c SHA256SUMS.txt
 - FastAPI + SQLite dHash 相似缓存 + Flash 结构化快筛（OCR/角色）+ Danbooru/Trace.moe 确定性反查 + Pro Search-Grounding 深搜 + 多 Key SauceNAO 应急中转。
 
 ---
+
+## v1.2.0 新特性
+
+### Android 端
+
+- **SauceNAO API Key 获取引导与配置**：新增 `SauceNaoSettings`（持久化到 DataStore）与 `SauceNaoKeySupport`（共享获取步骤、官方链接、Key 规范化与内置 SauceNAO 站源的 `api_key` 注入）。设置页新增「🔑 SauceNAO API Key」卡片，支持粘贴保存、从剪贴板导入、一键打开 SauceNAO API 页面与账号页；首页未配置 Key 时显示获取引导卡片；站源管理与限额提示也会指向设置。未配置时继续使用网页匿名额度。
+- **搜索站源与 WebView 细节同步**：主界面改为把注入 Key 后的**启用站源**同步给 `ParallelWebViewPool`，确保配置 SauceNAO API Key 后 WebView 使用带 `api_key` 的新地址与隐藏字段；SauceNAO 日限 / 30 秒限流提示文案同步引导用户到「设置」填入免费 API Key 提升额度。
+
+### Windows PC 端
+
+- **SauceNAO API Key 获取引导**：设置页「SauceNAO API Keys」输入框下方新增获取步骤、额度提示与「🌐 打开 SauceNAO API 页面获取 Key」「注册 / 登录账号」按钮；限额告警横幅新增「去浏览器获取 API Key」一键跳转；未配置提示文案更清晰（多 Key 轮换等既有能力保持不变）。
+
+### 自建 AI 服务端
+
+- `deploy_server.sh` 与 `tracer_core/config.py` 补充 SauceNAO API Key 的获取步骤与免费账号额度说明（每 30 秒及每日请求限制）。
+
+### 质量声明
+
+- **Android 单元测试**：新增 SauceNAO Key 引导与 multipart `api_key` 注入测试，全部通过。
+- **PC 端单元测试**：新增 SauceNAO 引导文案与系统浏览器跳转 smoke 测试，全部通过。
+- **APK Manifest 核验**：`versionName='1.2.0'`、`versionCode='3'`，与 `v1.1.0` 同签名（debug 签名），可直接覆盖安装。
 
 ## v1.1.0 新特性
 
