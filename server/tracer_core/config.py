@@ -67,7 +67,14 @@ class TracerConfig:
 
 
 def load_config() -> TracerConfig:
-    """Load configuration from environment variables with sensible defaults."""
+    """Load configuration from environment variables with sensible defaults.
+
+    SauceNAO API Keys (``SAUCENAO_API_KEY`` / ``SAUCENAO_API_KEYS``, comma-separated)
+    are optional. To obtain a free key, register or log in at
+    https://saucenao.com/user.php, then open https://saucenao.com/user.php?page=search-api
+    and copy the API Key shown there. Free accounts are subject to per-30-second and
+    daily request limits, so several keys can be configured for automatic rotation.
+    """
     api_key = os.environ.get("AISTUDIO_API_KEY", "").strip()
     if not api_key:
         env_file = Path(os.environ.get("AISTUDIO_ENV_FILE", "/var/lib/aistudio2api/.env"))

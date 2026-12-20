@@ -414,6 +414,26 @@ def test_pyside6_gui_offscreen_smoke(tmp_path):
 
     win.saucenao_keys_edit.setPlainText("key_one\nkey_two, key_one")
     assert "2 个 API Key" in win.saucenao_key_count_label.text()
+    # SauceNAO API Key guidance near the settings input & one-click external browser entry
+    assert hasattr(win, "saucenao_key_guide_label")
+    assert "user.php?page=search-api" in win.saucenao_key_guide_label.text()
+    assert "30 秒" in win.saucenao_key_guide_label.text()
+    assert hasattr(win, "btn_open_saucenao_api_page")
+    assert hasattr(win, "btn_open_saucenao_account_page")
+    assert hasattr(win, "btn_get_saucenao_key")
+    opened_key_urls: list[str] = []
+    with patch("ui.main_window.QDesktopServices.openUrl", side_effect=lambda u: opened_key_urls.append(u.toString()) or True):
+        win.btn_open_saucenao_api_page.click()
+        win.btn_open_saucenao_account_page.click()
+        win.btn_get_saucenao_key.click()
+    assert opened_key_urls == [
+        "https://saucenao.com/user.php?page=search-api",
+        "https://saucenao.com/user.php",
+        "https://saucenao.com/user.php?page=search-api",
+    ]
+    win.saucenao_keys_edit.setPlainText("")
+    assert "匿名额度" in win.saucenao_key_count_label.text()
+    win.saucenao_keys_edit.setPlainText("key_one\nkey_two, key_one")
     assert win.quota_alert_banner.isHidden()
     win._on_batch_progress(
         BatchProgress(

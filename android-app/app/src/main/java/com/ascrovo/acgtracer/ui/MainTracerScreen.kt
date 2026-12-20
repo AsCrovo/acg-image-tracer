@@ -86,6 +86,8 @@ import com.ascrovo.acgtracer.data.ConnectionMode
 import com.ascrovo.acgtracer.data.FilenameMatchSettings
 import com.ascrovo.acgtracer.data.RelaySafetyPolicy
 import com.ascrovo.acgtracer.data.RelaySettings
+import com.ascrovo.acgtracer.data.SauceNaoKeySupport
+import com.ascrovo.acgtracer.data.SauceNaoSettings
 import com.ascrovo.acgtracer.data.SearchSiteConfig
 import com.ascrovo.acgtracer.data.ServerConnectionSettings
 import com.ascrovo.acgtracer.data.SocialAccountSettings
@@ -166,6 +168,9 @@ fun MainTracerScreen(
     val socialAccountPrefs by app.settingsRepository.socialAccountSettingsFlow.collectAsState(
         initial = SocialAccountSettings(),
     )
+    val sauceNaoPrefs by app.settingsRepository.sauceNaoSettingsFlow.collectAsState(
+        initial = SauceNaoSettings(),
+    )
     val proxyVpnStatus by app.proxyVpnDetector.status.collectAsState()
     val tunnelStatus by app.sshTunnel.status.collectAsState()
     val historyEntries by app.historyRepository.historyFlow.collectAsState()
@@ -174,7 +179,11 @@ fun MainTracerScreen(
         favoriteArtists.map { it.artistKey }.toHashSet()
     }
 
-    val enabledSites = remember(sites) { sites.filter { it.enabled }.sortedBy { it.order } }
+    val enabledSites = remember(sites, sauceNaoPrefs.apiKey) {
+        SauceNaoKeySupport.applyToSites(sites, sauceNaoPrefs.apiKey)
+            .filter { it.enabled }
+            .sortedBy { it.order }
+    }
     var activeTabIndex by remember { mutableIntStateOf(0) }
     val safeTabIndex = activeTabIndex.coerceIn(0, (enabledSites.size - 1).coerceAtLeast(0))
     val activeSite: SearchSiteConfig? = enabledSites.getOrNull(safeTabIndex)
@@ -433,7 +442,7 @@ fun MainTracerScreen(
 
     LaunchedEffect(enabledSites, activeSite?.id) {
         if (enabledSites.isNotEmpty()) {
-            webViewPool.syncSites(sites, activeSite?.id ?: enabledSites.first().id)
+            webViewPool.syncSites(enabledSites, activeSite?.id ?: enabledSites.first().id)
         }
     }
 
@@ -1349,9 +1358,17 @@ fun MainTracerScreen(
                     proxyVpnDetail = proxyVpnStatus.detail,
                     isProxyActive = proxyVpnStatus.isAnyProxyOrVpnActive,
                     serverSettings = serverSettings,
+                    sauceNaoKeyConfigured = sauceNaoPrefs.isConfigured,
                     onPickImage = onPickImageFromGallery,
                     onOpenSites = { showSiteManager = true },
                     onOpenServerSettings = { showServerSettings = true },
+                    onOpenSauceNaoApiPage = {
+                        openExternalUrl(
+                            context = context,
+                            url = SauceNaoKeySupport.API_PAGE_URL,
+                            preferNativeApp = false,
+                        )
+                    },
                 )
             } else if (shouldPauseWebSearch) {
                 val activeClueForCard = effectiveClue ?: currentImage.filenameClue
@@ -1582,6 +1599,7 @@ fun MainTracerScreen(
             filenameMatchSettings = filenameMatchPrefs,
             appLaunchSettings = appLaunchPrefs,
             socialAccountSettings = socialAccountPrefs,
+            sauceNaoSettings = sauceNaoPrefs,
             themeMode = themeMode,
             onSelectThemeMode = onSelectThemeMode,
             pixivVerifyLoading = pixivVerifyLoading,
@@ -1607,6 +1625,9 @@ fun MainTracerScreen(
                 scope.launch {
                     app.settingsRepository.saveAppLaunchSettings(preferNative, preferredPkg)
                 }
+            },
+            onSaveSauceNaoSettings = { next ->
+                scope.launch { app.settingsRepository.saveSauceNaoSettings(next) }
             },
             onOpenSocialLogin = { plat -> activeSocialLoginPlatform = plat },
             onVerifyAndSavePixivCookie = { cookieStr -> verifyAndSavePixivSession(cookieStr) },
@@ -2178,9 +2199,11 @@ private fun EmptyStartView(
     proxyVpnDetail: String,
     isProxyActive: Boolean,
     serverSettings: ServerConnectionSettings,
+    sauceNaoKeyConfigured: Boolean = true,
     onPickImage: () -> Unit,
     onOpenSites: () -> Unit,
     onOpenServerSettings: () -> Unit,
+    onOpenSauceNaoApiPage: () -> Unit = {},
 ) {
     val sshConfigured = when (serverSettings.connectionMode) {
         ConnectionMode.SSH_TUNNEL ->
@@ -2390,6 +2413,71 @@ private fun EmptyStartView(
                                     )
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2.5 Optional SauceNAO API Key guidance card (shown until a key is configured)
+        if (!sauceNaoKeyConfigured) {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = TracerIcons.Settings,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "SauceNAO API Key 未配置（可选）",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text(
+                        text = "当前使用 SauceNAO 网页匿名额度。免费注册并填入 API Key 可提升每 30 秒及每日请求额度，" +
+                            "减少「额度已用尽 / 触发 30 秒频次限制」中断。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = onOpenSauceNaoApiPage,
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Icon(
+                                imageVector = TracerIcons.OpenInNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("去浏览器获取 API Key", maxLines = 1, softWrap = false)
+                        }
+                        TextButton(
+                            onClick = onOpenServerSettings,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Text("去设置填写", maxLines = 1, softWrap = false)
                         }
                     }
                 }

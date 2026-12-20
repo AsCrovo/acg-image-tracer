@@ -630,9 +630,9 @@ class ParallelWebViewPool(
                                         status = SiteLoadStatus.ERROR,
                                         progress = 100,
                                         message = if (isDaily) {
-                                            "SauceNAO 今日额度已用尽，请切换其他标签页（Ascii2d/Google/Yandex）或点「AI 溯源」"
+                                            "SauceNAO 今日额度已用尽：可切换其他标签页（Ascii2d/Google/Yandex）、点「AI 溯源」，或在「设置」填入免费 API Key 提升每 30 秒及每日额度"
                                         } else {
-                                            "SauceNAO 触发 30 秒频次限制，请稍后刷新或切换其他标签页"
+                                            "SauceNAO 触发 30 秒频次限制，请稍后刷新/切换其他标签页，或在「设置」填入免费 API Key 提升额度"
                                         },
                                     )
                                 }

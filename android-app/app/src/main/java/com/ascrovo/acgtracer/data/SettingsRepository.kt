@@ -45,6 +45,7 @@ class SettingsRepository(private val context: Context) {
         val PREFERRED_PIXIV_PACKAGE = stringPreferencesKey("preferred_pixiv_package")
         val SOCIAL_ACCOUNT_JSON = stringPreferencesKey("social_account_json")
         val THEME_MODE = stringPreferencesKey("app_theme_mode")
+        val SAUCENAO_API_KEY = stringPreferencesKey("saucenao_api_key")
     }
 
     val searchSitesFlow: Flow<List<SearchSiteConfig>> = context.dataStore.data.map { prefs ->
@@ -107,6 +108,10 @@ class SettingsRepository(private val context: Context) {
         AppThemeMode.fromStorageKey(prefs[Keys.THEME_MODE])
     }
 
+    val sauceNaoSettingsFlow: Flow<SauceNaoSettings> = context.dataStore.data.map { prefs ->
+        SauceNaoSettings(apiKey = prefs[Keys.SAUCENAO_API_KEY].orEmpty())
+    }
+
     suspend fun saveSearchSites(sites: List<SearchSiteConfig>) {
         val normalized = sites.mapIndexed { idx, s -> s.copy(order = idx) }
         context.dataStore.edit { prefs ->
@@ -165,6 +170,12 @@ class SettingsRepository(private val context: Context) {
     suspend fun saveThemeMode(mode: AppThemeMode) {
         context.dataStore.edit { prefs ->
             prefs[Keys.THEME_MODE] = mode.storageKey
+        }
+    }
+
+    suspend fun saveSauceNaoSettings(settings: SauceNaoSettings) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.SAUCENAO_API_KEY] = SauceNaoKeySupport.normalizeApiKey(settings.apiKey)
         }
     }
 

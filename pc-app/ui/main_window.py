@@ -94,6 +94,9 @@ from presets.agent_presets import list_all_presets, render_prompt_template
 PC_CLI_PATH = str(_CONFIG_PC_CLI_PATH)
 SERVER_CLI_PATH = str(_CONFIG_SERVER_CLI_PATH)
 
+SAUCENAO_ACCOUNT_URL = "https://saucenao.com/user.php"
+SAUCENAO_API_PAGE_URL = "https://saucenao.com/user.php?page=search-api"
+
 DARK_STYLE = """
 QMainWindow, QWidget {
     background-color: #151822;
@@ -258,6 +261,12 @@ QFrame#humanVerifyBanner {
     background-color: #1D2542;
     border: 1px solid #6C7BFF;
     border-radius: 10px;
+    padding: 4px;
+}
+QFrame#keyGuideCard {
+    background-color: #1B2233;
+    border: 1px solid #3B4A75;
+    border-radius: 8px;
     padding: 4px;
 }
 QLabel#humanVerifyLabel {
@@ -493,6 +502,12 @@ QFrame#humanVerifyBanner {
     background-color: #EAF0FF;
     border: 1px solid #4355B9;
     border-radius: 10px;
+    padding: 4px;
+}
+QFrame#keyGuideCard {
+    background-color: #F1F4FB;
+    border: 1px solid #CBD3E4;
+    border-radius: 8px;
     padding: 4px;
 }
 QLabel#humanVerifyLabel {
@@ -1176,6 +1191,8 @@ class AcgTracerPcWindow(QMainWindow):
         self.quota_alert_label.setWordWrap(True)
         btn_open_keys = QPushButton("去设置补充 Key")
         btn_open_keys.clicked.connect(self._focus_saucenao_keys_tab)
+        self.btn_get_saucenao_key = QPushButton("去浏览器获取 API Key")
+        self.btn_get_saucenao_key.clicked.connect(self._open_saucenao_api_page)
         self.btn_banner_toggle_saucenao = QPushButton("恢复 SauceNAO")
         self.btn_banner_toggle_saucenao.clicked.connect(self._toggle_saucenao_pause)
         self.btn_banner_toggle_saucenao.hide()
@@ -1184,6 +1201,7 @@ class AcgTracerPcWindow(QMainWindow):
         alert_layout.addWidget(self.quota_alert_label, 1)
         alert_layout.addWidget(self.btn_banner_toggle_saucenao)
         alert_layout.addWidget(btn_open_keys)
+        alert_layout.addWidget(self.btn_get_saucenao_key)
         alert_layout.addWidget(btn_dismiss_alert)
         self.quota_alert_banner.hide()
         main_layout.addWidget(self.quota_alert_banner)
@@ -1617,6 +1635,40 @@ class AcgTracerPcWindow(QMainWindow):
         self._update_saucenao_key_count()
         keys_layout.addWidget(self.saucenao_keys_edit)
         keys_layout.addWidget(self.saucenao_key_count_label)
+
+        self.saucenao_key_guide_card = QFrame()
+        self.saucenao_key_guide_card.setObjectName("keyGuideCard")
+        guide_layout = QVBoxLayout(self.saucenao_key_guide_card)
+        guide_layout.setContentsMargins(10, 8, 10, 8)
+        guide_layout.setSpacing(4)
+        self.saucenao_key_guide_label = QLabel(
+            "获取 SauceNAO API Key：\n"
+            "1. 打开 saucenao.com/user.php 注册或登录 SauceNAO 账号；\n"
+            "2. 打开 API 页面（user.php?page=search-api），复制页面上的 API Key；\n"
+            "3. 粘贴到上方输入框（每行一个或用逗号分隔），保存后立即生效。\n"
+            "提示：未配置时使用网页匿名额度；免费账号有每 30 秒及每日请求额度限制（约 4 次/30 秒、100 次/天，以 API 页面实时显示为准）。"
+        )
+        self.saucenao_key_guide_label.setObjectName("mutedLabel")
+        self.saucenao_key_guide_label.setWordWrap(True)
+        guide_layout.addWidget(self.saucenao_key_guide_label)
+
+        guide_btn_row = QHBoxLayout()
+        guide_btn_row.setSpacing(8)
+        self.btn_open_saucenao_api_page = QPushButton("🌐 打开 SauceNAO API 页面获取 Key")
+        self.btn_open_saucenao_api_page.setToolTip(
+            "在系统浏览器打开 https://saucenao.com/user.php?page=search-api 复制 API Key"
+        )
+        self.btn_open_saucenao_api_page.clicked.connect(self._open_saucenao_api_page)
+        self.btn_open_saucenao_account_page = QPushButton("注册 / 登录账号")
+        self.btn_open_saucenao_account_page.setToolTip(
+            "在系统浏览器打开 https://saucenao.com/user.php 注册或登录 SauceNAO 账号"
+        )
+        self.btn_open_saucenao_account_page.clicked.connect(self._open_saucenao_account_page)
+        guide_btn_row.addWidget(self.btn_open_saucenao_api_page)
+        guide_btn_row.addWidget(self.btn_open_saucenao_account_page)
+        guide_btn_row.addStretch(1)
+        guide_layout.addLayout(guide_btn_row)
+        keys_layout.addWidget(self.saucenao_key_guide_card)
 
         self.chk_fn_skip = _ContrastCheckBox("文件名含 pid / drawn_by / yande.re 等时直接识别并跳过反向搜图（强烈推荐）")
         self.chk_fn_skip.setChecked(self.config.skip_reverse_search_on_filename_match)
@@ -2531,6 +2583,12 @@ class AcgTracerPcWindow(QMainWindow):
         self.tabs.setCurrentIndex(2)
         self.saucenao_keys_edit.setFocus()
 
+    def _open_saucenao_api_page(self) -> None:
+        QDesktopServices.openUrl(QUrl(SAUCENAO_API_PAGE_URL))
+
+    def _open_saucenao_account_page(self) -> None:
+        QDesktopServices.openUrl(QUrl(SAUCENAO_ACCOUNT_URL))
+
     def _update_saucenao_key_count(self) -> None:
         keys = parse_api_keys(self.saucenao_keys_edit.toPlainText())
         if keys:
@@ -2538,7 +2596,9 @@ class AcgTracerPcWindow(QMainWindow):
                 f"已配置 {len(keys)} 个 API Key（约 {len(keys) * 100} 次/天，额度耗尽自动轮换）"
             )
         else:
-            self.saucenao_key_count_label.setText("未填写 API Key（将使用当前出口 IP 匿名额度）")
+            self.saucenao_key_count_label.setText(
+                "未填写 API Key（将使用当前出口 IP 匿名额度；可点下方按钮到浏览器获取免费 Key）"
+            )
 
     def _sync_settings_to_config(self, include_orca: bool = False) -> None:
         keys = parse_api_keys(self.saucenao_keys_edit.toPlainText())

@@ -32,8 +32,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.ascrovo.acgtracer.data.SauceNaoKeySupport
 import com.ascrovo.acgtracer.data.SearchSiteConfig
 import com.ascrovo.acgtracer.data.UploadStrategy
 
@@ -44,6 +46,7 @@ fun SiteManagerSheet(
     onSaveSites: (List<SearchSiteConfig>) -> Unit,
     onResetBuiltIns: () -> Unit,
 ) {
+    val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var editableSites by remember(sites) { mutableStateOf(sites.sortedBy { it.order }) }
 
@@ -205,6 +208,32 @@ fun SiteManagerSheet(
                                     )
                                 },
                             )
+                        }
+                        if (site.id == "saucenao") {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "免费注册账号并在 API 页面复制 Key 填入「设置 → SauceNAO API Key」，可提升每 30 秒及每日请求额度。",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(
+                                    onClick = {
+                                        openExternalUrl(
+                                            context = context,
+                                            url = SauceNaoKeySupport.API_PAGE_URL,
+                                            preferNativeApp = false,
+                                        )
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 4.dp),
+                                ) {
+                                    Text("获取 Key", maxLines = 1, softWrap = false)
+                                }
+                            }
                         }
                     }
                 }

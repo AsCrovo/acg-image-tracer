@@ -3,6 +3,8 @@ package com.ascrovo.acgtracer
 import com.ascrovo.acgtracer.data.AppThemeMode
 import com.ascrovo.acgtracer.data.DefaultSearchSites
 import com.ascrovo.acgtracer.data.RelaySafetyPolicy
+import com.ascrovo.acgtracer.data.SauceNaoKeySupport
+import com.ascrovo.acgtracer.data.SauceNaoSettings
 import com.ascrovo.acgtracer.data.SearchSiteConfig
 import com.ascrovo.acgtracer.data.TraceHistoryEntry
 import com.ascrovo.acgtracer.data.TraceHistoryLogic
@@ -132,6 +134,54 @@ class TracerCoreLogicTest {
         assertTrue(js.contains("AcgTracerBridge.getImageBase64()"))
         assertTrue(js.contains("test_art.jpg"))
         assertTrue(js.contains("DataTransfer"))
+    }
+
+    @Test
+    fun sauceNaoKeySupportExposesOfficialGuideAndAttachesKeyToBuiltInSite() {
+        assertEquals("https://saucenao.com/user.php", SauceNaoKeySupport.ACCOUNT_URL)
+        assertEquals("https://saucenao.com/user.php?page=search-api", SauceNaoKeySupport.API_PAGE_URL)
+        assertTrue(SauceNaoKeySupport.guideSteps.size >= 3)
+        assertTrue(SauceNaoKeySupport.API_PAGE_URL in SauceNaoKeySupport.guideSteps[1])
+        assertTrue(SauceNaoKeySupport.FREE_QUOTA_HINT.contains("30 秒"))
+        assertTrue(SauceNaoKeySupport.FREE_QUOTA_HINT.contains("每日"))
+        assertTrue(SauceNaoKeySupport.UNCONFIGURED_HINT.contains("API 页面"))
+
+        val sites = DefaultSearchSites.builtInSites()
+        val unchanged = SauceNaoKeySupport.applyToSites(sites, "  \n ")
+        assertEquals(sites, unchanged)
+
+        val withKey = SauceNaoKeySupport.applyToSites(sites, " key_with_quotes & spaces \n")
+        val sauce = withKey.first { it.id == "saucenao" }
+        assertEquals("key_with_quotes & spaces", sauce.extraFields["api_key"])
+        assertEquals(
+            "https://saucenao.com/search.php?api_key=key_with_quotes+%26+spaces",
+            sauce.postActionUrl,
+        )
+        val other = withKey.first { it.id == "ascii2d" }
+        assertTrue(other.extraFields.isEmpty())
+        assertFalse(other.postActionUrl.contains("api_key"))
+
+        // Re-applying a different key replaces the previous query parameter instead of stacking it.
+        val replaced = SauceNaoKeySupport.applyToSites(withKey, "next_key")
+        val replacedSauce = replaced.first { it.id == "saucenao" }
+        assertEquals("https://saucenao.com/search.php?api_key=next_key", replacedSauce.postActionUrl)
+        assertEquals("next_key", replacedSauce.extraFields["api_key"])
+        assertFalse(replacedSauce.postActionUrl.contains("key_with_quotes"))
+
+        assertFalse(SauceNaoSettings().isConfigured)
+        assertFalse(SauceNaoSettings(" \n ").isConfigured)
+        assertTrue(SauceNaoSettings("abc123").isConfigured)
+        assertEquals("abc123", SauceNaoKeySupport.normalizeApiKey("abc123\r\n"))
+    }
+
+    @Test
+    fun directMultipartBootstrapHtmlEmitsSauceNaoApiKeyExtraFields() {
+        val sites = SauceNaoKeySupport.applyToSites(DefaultSearchSites.builtInSites(), "demo_key_123")
+        val sauce = sites.first { it.id == "saucenao" }
+        val html = WebViewUploadScripts.buildDirectMultipartBootstrapHtml(sauce, "sample.jpg")
+        assertTrue(html.contains("https://saucenao.com/search.php?api_key=demo_key_123"))
+        assertTrue(html.contains("api_key"))
+        assertTrue(html.contains("demo_key_123"))
     }
 
     @Test

@@ -82,6 +82,19 @@ sha256sum -c SHA256SUMS.txt
 
 ## 快速开始
 
+### 〇、可选：获取并配置 SauceNAO API Key
+
+SauceNAO 不填 API Key 也能使用网页匿名额度，但额度较少、容易触发「30 秒频次限制 / 今日额度已用尽」。注册免费账号并填入 API Key 可以提升额度（PC 端与自建服务端还会在多个 Key 之间自动轮换）：
+
+1. 打开 [SauceNAO 账号页](https://saucenao.com/user.php)，没有账号先 **Register** 注册并登录；
+2. 登录后打开 [SauceNAO API 页面](https://saucenao.com/user.php?page=search-api)，复制页面上显示的 **API Key**（一串字母数字）；
+3. 把 API Key 填入软件：
+   - **Android 端**：右上角「设置」→「SauceNAO API Key」卡片粘贴并保存（同一卡片内提供「打开 SauceNAO API 页面」「注册 / 登录账号」「从剪贴板粘贴」与展开式获取步骤；首页在未配置时也会显示获取引导卡片）；
+   - **PC 端**：「3. 引擎与代理设置」→「SauceNAO API Keys」粘贴后保存（支持每行一个或用逗号分隔多个 Key；输入框下方有获取步骤与「🌐 打开 SauceNAO API 页面获取 Key」按钮，限流告警横幅中也可一键跳转）；
+   - **自建服务端**：在 `/var/lib/acg-tracer/.env` 中设置 `SAUCENAO_API_KEYS=<key1>,<key2>`（或 `SAUCENAO_API_KEY`）后重启 `acg-tracer.service`。
+
+> **额度提示**：免费账号存在 **每 30 秒的短时频次限制** 以及 **每日请求总额度**（常见口径约为每 30 秒 4 次、每日 100 次，具体以 [API 页面](https://saucenao.com/user.php?page=search-api) 与账号当前显示为准）。额度耗尽后 SauceNAO 会暂时不可用，本软件会自动切换其他引擎（Ascii2d / Google / Yandex / Trace.moe 等）或稍后重试；请勿把 API Key 提交到公开仓库或分享给他人。
+
 ### 一、Android 端编译安装
 
 ```bash

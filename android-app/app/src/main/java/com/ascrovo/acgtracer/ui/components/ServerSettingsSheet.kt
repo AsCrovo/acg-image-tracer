@@ -1,9 +1,14 @@
 package com.ascrovo.acgtracer.ui.components
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -14,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material3.Button
@@ -22,10 +28,12 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -45,6 +53,8 @@ import com.ascrovo.acgtracer.data.AppLaunchSettings
 import com.ascrovo.acgtracer.data.AppThemeMode
 import com.ascrovo.acgtracer.data.ConnectionMode
 import com.ascrovo.acgtracer.data.FilenameMatchSettings
+import com.ascrovo.acgtracer.data.SauceNaoKeySupport
+import com.ascrovo.acgtracer.data.SauceNaoSettings
 import com.ascrovo.acgtracer.data.ServerConnectionSettings
 import com.ascrovo.acgtracer.data.SocialAccountSettings
 import com.ascrovo.acgtracer.data.SshAuthType
@@ -58,6 +68,7 @@ fun ServerSettingsSheet(
     filenameMatchSettings: FilenameMatchSettings,
     appLaunchSettings: AppLaunchSettings = AppLaunchSettings(),
     socialAccountSettings: SocialAccountSettings = SocialAccountSettings(),
+    sauceNaoSettings: SauceNaoSettings = SauceNaoSettings(),
     themeMode: AppThemeMode = AppThemeMode.SYSTEM,
     onSelectThemeMode: (AppThemeMode) -> Unit = {},
     pixivVerifyLoading: Boolean = false,
@@ -74,6 +85,7 @@ fun ServerSettingsSheet(
     onSaveServerSettings: (ServerConnectionSettings) -> Unit,
     onSaveFilenameMatchSettings: (skipWeb: Boolean, enrichOnline: Boolean) -> Unit,
     onSaveAppLaunchSettings: (preferNativeApp: Boolean, preferredPixivPackage: String) -> Unit = { _, _ -> },
+    onSaveSauceNaoSettings: (SauceNaoSettings) -> Unit = {},
     onOpenSocialLogin: (SocialPlatform) -> Unit = {},
     onVerifyAndSavePixivCookie: (String) -> Unit = {},
     onDisconnectSocial: (SocialPlatform) -> Unit = {},
@@ -85,11 +97,21 @@ fun ServerSettingsSheet(
 ) {
     val context = LocalContext.current
     val detectedPixivApps = remember(context) { ExternalAppLauncher.detectInstalledPixivApps(context) }
+    val clipboardManager = remember(context) {
+        context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+    }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var draft by remember(serverSettings) { mutableStateOf(serverSettings) }
     var draftPort by remember(serverSettings) { mutableStateOf(serverSettings.sshPort.toString()) }
     var draftRemotePort by remember(serverSettings) { mutableStateOf(serverSettings.remoteTargetPort.toString()) }
     var manualPixivCookie by remember { mutableStateOf("") }
+    var draftSauceNaoKey by remember(sauceNaoSettings.apiKey) { mutableStateOf(sauceNaoSettings.apiKey) }
+    var sauceNaoGuideExpanded by remember { mutableStateOf(false) }
+
+    fun openSauceNaoPage(url: String) {
+        // SauceNAO guidance is a normal web page: always hand it to the external browser.
+        openExternalUrl(context = context, url = url, preferNativeApp = false)
+    }
 
     fun buildCurrentDraft(): ServerConnectionSettings = draft.copy(
         sshPort = draftPort.toIntOrNull() ?: 22,
@@ -144,6 +166,186 @@ fun ServerSettingsSheet(
                                 selected = themeMode == mode,
                                 onClick = { onSelectThemeMode(mode) },
                                 label = { Text(mode.label, maxLines = 1, softWrap = false) },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // SauceNAO API Key card: key entry + inline guide + one-tap external browser pages
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                ),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "🔑 SauceNAO API Key（可选，提升搜索额度）",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = if (SauceNaoSettings(draftSauceNaoKey).isConfigured) "已配置" else "未配置（匿名额度）",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (SauceNaoSettings(draftSauceNaoKey).isConfigured) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
+                    Text(
+                        text = SauceNaoKeySupport.FREE_QUOTA_HINT,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedTextField(
+                            value = draftSauceNaoKey,
+                            onValueChange = { draftSauceNaoKey = SauceNaoKeySupport.normalizeApiKey(it) },
+                            label = { Text("SauceNAO API Key") },
+                            placeholder = { Text("粘贴从 API 页面复制的 Key") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Button(
+                            onClick = {
+                                onSaveSauceNaoSettings(SauceNaoSettings(apiKey = draftSauceNaoKey))
+                                Toast.makeText(context, "SauceNAO API Key 已保存", Toast.LENGTH_SHORT).show()
+                            },
+                            enabled = SauceNaoKeySupport.normalizeApiKey(draftSauceNaoKey) !=
+                                SauceNaoKeySupport.normalizeApiKey(sauceNaoSettings.apiKey),
+                        ) {
+                            Text("保存", maxLines = 1, softWrap = false)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            onClick = { openSauceNaoPage(SauceNaoKeySupport.API_PAGE_URL) },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Icon(
+                                imageVector = TracerIcons.OpenInNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("打开 SauceNAO API 页面", maxLines = 1, softWrap = false)
+                        }
+                        TextButton(
+                            onClick = {
+                                val pasted = runCatching {
+                                    clipboardManager?.primaryClip
+                                        ?.takeIf { it.itemCount > 0 }
+                                        ?.getItemAt(0)
+                                        ?.coerceToText(context)
+                                        ?.toString()
+                                        .orEmpty()
+                                }.getOrDefault("")
+                                val normalized = SauceNaoKeySupport.normalizeApiKey(pasted)
+                                if (normalized.isNotEmpty()) {
+                                    draftSauceNaoKey = normalized
+                                } else {
+                                    Toast.makeText(context, "剪贴板没有可用的 API Key", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Text("从剪贴板粘贴", maxLines = 1, softWrap = false)
+                        }
+                    }
+                    if (!SauceNaoSettings(draftSauceNaoKey).isConfigured) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = SauceNaoKeySupport.UNCONFIGURED_HINT,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                                Text(
+                                    text = "获取 SauceNAO API Key（3 步）",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                SauceNaoKeySupport.guideSteps.forEachIndexed { idx, step ->
+                                    Text(
+                                        text = "${idx + 1}. $step",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        TextButton(
+                            onClick = { openSauceNaoPage(SauceNaoKeySupport.ACCOUNT_URL) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Text("注册 / 登录账号", maxLines = 1, softWrap = false)
+                        }
+                        TextButton(
+                            onClick = { sauceNaoGuideExpanded = !sauceNaoGuideExpanded },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = if (sauceNaoGuideExpanded) "收起获取步骤" else "如何获取 API Key？",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                    if (sauceNaoGuideExpanded) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = "获取步骤（详细）",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            SauceNaoKeySupport.guideSteps.forEachIndexed { idx, step ->
+                                Text(
+                                    text = "${idx + 1}. $step",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Text(
+                                text = "打开页面后保持在浏览器中，复制显示的一串字母数字 Key，再回到本应用粘贴并点「保存」即可生效。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }

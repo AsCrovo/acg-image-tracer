@@ -86,6 +86,14 @@ data class AppLaunchSettings(
 )
 
 @Serializable
+data class SauceNaoSettings(
+    val apiKey: String = "",
+) {
+    val isConfigured: Boolean
+        get() = SauceNaoKeySupport.normalizeApiKey(apiKey).isNotEmpty()
+}
+
+@Serializable
 enum class AppThemeMode(val storageKey: String, val label: String) {
     SYSTEM("system", "跟随系统"),
     LIGHT("light", "日间模式"),

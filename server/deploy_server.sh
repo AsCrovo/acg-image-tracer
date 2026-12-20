@@ -55,7 +55,10 @@ TRACER_FLASH_MODEL=gemini-2.5-flash
 TRACER_PRO_MODEL=gemini-2.5-pro
 TRACER_OUTBOUND_PROXY=http://127.0.0.1:7897
 TRACER_DB_PATH=/var/lib/acg-tracer/tracer_cache.db
-# Optional: comma-separated SauceNAO API keys for relay rotation
+# Optional: comma-separated SauceNAO API keys for relay rotation.
+# How to get a free key: register or log in at https://saucenao.com/user.php,
+# then open https://saucenao.com/user.php?page=search-api and copy the API Key.
+# Free accounts have per-30-second and daily request limits; multiple keys rotate automatically.
 # SAUCENAO_API_KEYS=
 EOF
   sudo chown "$SERVICE_USER:$SERVICE_USER" "$DATA_DIR/.env"
