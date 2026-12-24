@@ -44,6 +44,7 @@ def resolve_runtime_paths(
     )
 
 
+APP_VERSION = "1.2.1"
 APP_DIR, RESOURCE_DIR, PC_CLI_PATH, SERVER_CLI_PATH = resolve_runtime_paths()
 DEFAULT_CONFIG_PATH = APP_DIR / "pc_config.json"
 

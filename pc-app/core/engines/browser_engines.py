@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
@@ -26,6 +28,42 @@ logger = logging.getLogger(__name__)
 
 HumanVerifyCallback = Callable[[str, str], Awaitable[bool]]
 ASCII2D_PROFILE_DIR = APP_DIR / "ascii2d_browser_profile"
+HUMAN_VERIFY_TIMEOUT_SEC = 300.0
+
+
+async def wait_human_verify_event(
+    event: threading.Event,
+    *,
+    is_cancelled: Callable[[], bool] | None = None,
+    timeout_sec: float | None = None,
+    poll_interval: float = 0.05,
+) -> bool:
+    """Wait for a ``threading.Event`` without parking an uncancellable thread.
+
+    ``await asyncio.to_thread(event.wait)`` creates a worker thread that stays
+    blocked until the event is set.  When the verification is instead resolved
+    by the page poller (or the search is cancelled), that thread keeps
+    ``asyncio.run`` waiting during executor shutdown and the calling QThread
+    never finishes.  Polling in small async steps keeps the coroutine fully
+    cancellable and lets the event loop exit immediately.
+
+    Returns ``True`` when the event was set, ``False`` on cancellation or
+    timeout.
+    """
+
+    deadline = (
+        time.monotonic() + max(0.0, float(timeout_sec))
+        if timeout_sec is not None
+        else None
+    )
+    interval = max(0.01, float(poll_interval))
+    while not event.is_set():
+        if is_cancelled is not None and is_cancelled():
+            return False
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(interval)
+    return True
 
 
 def is_human_challenge_html(title: str, html_snippet: str) -> bool:
@@ -74,6 +112,7 @@ class PlaywrightFallbackSearcher:
         use_system_chrome: bool = True,
         browser_executable: str = "",
         profile_dir: Path | str | None = None,
+        human_verify_timeout_sec: float = HUMAN_VERIFY_TIMEOUT_SEC,
     ) -> None:
         self.proxy_url = proxy_url.strip()
         self.headless = headless
@@ -83,6 +122,7 @@ class PlaywrightFallbackSearcher:
         self.use_system_chrome = use_system_chrome
         self.browser_executable = (browser_executable or "").strip()
         self.profile_dir = Path(profile_dir) if profile_dir else ASCII2D_PROFILE_DIR
+        self.human_verify_timeout_sec = float(human_verify_timeout_sec)
         self._pw: Playwright | None = None
         self._browser: Browser | None = None
         self._ascii2d_ctx: Any = None
@@ -124,17 +164,17 @@ class PlaywrightFallbackSearcher:
             self._ascii2d_ctx = None
             self._ascii2d_page = None
         if self._ascii2d_ctx is not None:
-            try:
-                await self._ascii2d_ctx.close()
-            except Exception:
-                pass
+            with suppress(Exception):
+                await asyncio.wait_for(self._ascii2d_ctx.close(), timeout=10.0)
             self._ascii2d_ctx = None
             self._ascii2d_page = None
         if self._browser is not None:
-            await self._browser.close()
+            with suppress(Exception):
+                await asyncio.wait_for(self._browser.close(), timeout=10.0)
             self._browser = None
         if self._pw is not None:
-            await self._pw.stop()
+            with suppress(Exception):
+                await asyncio.wait_for(self._pw.stop(), timeout=10.0)
             self._pw = None
 
     async def _ensure_ascii2d_page(self) -> Any:
@@ -214,29 +254,59 @@ class PlaywrightFallbackSearcher:
 
             msg = f"{site_name} 触发了人机验证，请在前台弹出的浏览器窗口中手动点击完成验证（完成后程序会自动识别，也可点击「✅ 我已完成验证，继续」）。"
             verify_task = asyncio.create_task(self.on_human_verify(site_name, msg))
-            if hasattr(page, "url"):
-                async def _poll_resolved() -> bool:
-                    while True:
-                        await asyncio.sleep(1.0)
-                        try:
-                            if callable(getattr(page, "is_closed", None)) and page.is_closed():
-                                return False
-                            t_now = await page.title()
-                            s_now = (await self._safe_content(page, attempts=2))[:6000]
-                            if t_now and not is_human_challenge_html(t_now, s_now):
-                                return True
-                        except Exception:
-                            continue
+            poll_task: asyncio.Task[Any] | None = None
+            timeout_sec = max(0.1, float(self.human_verify_timeout_sec))
+            try:
+                if hasattr(page, "url"):
+                    async def _poll_resolved() -> bool:
+                        while True:
+                            await asyncio.sleep(1.0)
+                            try:
+                                if callable(getattr(page, "is_closed", None)) and page.is_closed():
+                                    return False
+                                t_now = await page.title()
+                                s_now = (await self._safe_content(page, attempts=2))[:6000]
+                                if t_now and not is_human_challenge_html(t_now, s_now):
+                                    return True
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                continue
 
-                poll_task = asyncio.create_task(_poll_resolved())
-                done, pending = await asyncio.wait({verify_task, poll_task}, return_when=asyncio.FIRST_COMPLETED)
-                for p_task in pending:
-                    p_task.cancel()
-                    with suppress(asyncio.CancelledError, Exception):
-                        await p_task
-                proceed = bool(next(iter(done)).result())
-            else:
-                proceed = bool(await verify_task)
+                    poll_task = asyncio.create_task(_poll_resolved())
+                    done, pending = await asyncio.wait(
+                        {verify_task, poll_task},
+                        timeout=timeout_sec,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for p_task in pending:
+                        p_task.cancel()
+                    for p_task in pending:
+                        with suppress(asyncio.CancelledError, Exception):
+                            await p_task
+                    if not done:
+                        raise EngineRateLimitedError(
+                            f"{site_name} 人机验证等待超时（{int(timeout_sec)} 秒），已跳过",
+                            is_daily_limit=True,
+                        )
+                    if verify_task in done:
+                        proceed = bool(verify_task.result())
+                    else:
+                        proceed = bool(poll_task.result())
+                else:
+                    try:
+                        proceed = bool(await asyncio.wait_for(verify_task, timeout=timeout_sec))
+                    except asyncio.TimeoutError:
+                        raise EngineRateLimitedError(
+                            f"{site_name} 人机验证等待超时（{int(timeout_sec)} 秒），已跳过",
+                            is_daily_limit=True,
+                        ) from None
+            finally:
+                for task in (verify_task, poll_task):
+                    if task is not None and not task.done():
+                        task.cancel()
+                        with suppress(asyncio.CancelledError, Exception):
+                            await task
 
             if not proceed:
                 raise EngineRateLimitedError(

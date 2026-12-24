@@ -2,7 +2,7 @@
 
 跨平台（**Android + Windows PC + 可选 AI 服务端**）二次元插画 / 番剧截图 / 漫图溯源与自动归档套件，聚焦低流量、高速直出、多引擎协同与 AI 深度考据。
 
-**当前版本：`v1.2.0`** · [下载最新版本](https://github.com/AsCrovo/acg-image-tracer/releases/latest)
+**当前版本：`v1.2.1`**（PC 端修复版；Android APK 与服务端沿用 `v1.2.0`） · [下载最新版本](https://github.com/AsCrovo/acg-image-tracer/releases/latest)
 
 ## 模块结构
 
@@ -14,19 +14,19 @@
 
 ## 下载安装
 
-前往 [Releases](https://github.com/AsCrovo/acg-image-tracer/releases) 页面下载。`v1.2.0` 提供三个文件：
+前往 [Releases](https://github.com/AsCrovo/acg-image-tracer/releases) 页面下载。本次 `v1.2.1` 仅更新 Windows PC 端，提供便携版 ZIP 与校验文件；Android APK 沿用 `v1.2.0` Release：
 
 | 文件 | 适用平台 | 说明 |
 |:--|:--|:--|
-| `AcgImageTracer-v1.2.0-android.apk` | Android 8.0+（`minSdk 26`） | 直接安装即可。**沿用 debug 签名**，可从 `v1.0.0` / `v1.1.0` 直接覆盖安装，本地历史与设置保留。 |
-| `AcgImageTracerPC-v1.2.0-win64.zip` | Windows 10 / 11 (x64) | 便携版，解压后双击 `AcgImageTracerPC\AcgImageTracerPC.exe`（无控制台黑框）。 |
-| `SHA256SUMS.txt` | 通用 | 上述两个产物的 SHA-256 校验值。 |
+| `AcgImageTracerPC-v1.2.1-win64.zip` | Windows 10 / 11 (x64) | 最新 PC 便携版，解压后双击 `AcgImageTracerPC\AcgImageTracerPC.exe`（无控制台黑框）。 |
+| `SHA256SUMS.txt` | 通用 | `v1.2.1` 发布产物的 SHA-256 校验值。 |
+| `AcgImageTracer-v1.2.0-android.apk`（见 `v1.2.0` Release） | Android 8.0+（`minSdk 26`） | 无代码变更，直接安装即可。**沿用 debug 签名**，可原地覆盖安装，本地历史与设置保留。 |
 
 校验完整性：
 
 ```powershell
 # Windows PowerShell
-Get-FileHash .\AcgImageTracer-v1.2.0-android.apk -Algorithm SHA256
+Get-FileHash .\AcgImageTracerPC-v1.2.1-win64.zip -Algorithm SHA256
 ```
 
 ```bash
@@ -60,6 +60,25 @@ sha256sum -c SHA256SUMS.txt
 - FastAPI + SQLite dHash 相似缓存 + Flash 结构化快筛（OCR/角色）+ Danbooru/Trace.moe 确定性反查 + Pro Search-Grounding 深搜 + 多 Key SauceNAO 应急中转。
 
 ---
+
+## v1.2.1 新特性
+
+### Windows PC 端
+
+- **修复「Ascii2d 搜此图」永久卡在「⏳ Ascii2d 搜图中...」**：
+  - 修复 `_open_selected_in_ascii2d` 读取不存在属性 `self.chk_enrich_filename`（应为 `self.chk_fn_enrich`）导致的同步 `AttributeError`，异常发生在线程启动前使按钮永远禁用。
+  - 修复 `SingleAscii2dThread` 与 `BatchWorkerThread` 人机验证等待路径使用 `asyncio.to_thread(event.wait)` 无超时的问题：新增可取消、带超时的 `wait_human_verify_event`，避免页面轮询器胜出或取消后 `asyncio.run` 退出时死锁在 `shutdown_default_executor`。
+  - 增加启动异常兜底、`finished` 信号兜底、防重入与 `done_signal` 单次发射保护；搜图期间切换选中图片不再覆盖用户当前查看项。
+- **优化主窗口最小尺寸与自适应缩放**：
+  - 引入可换行与垂直居中的 `FlowLayout` / `make_flow_row`，为设置页、详情面板及 Orca 参数子页添加 `QScrollArea`，为组合框与标签设置合理 `SizeAdjustPolicy` / `wordWrap`。
+  - 主窗口最小尺寸由 `1686×1446` 降至 **`617×518`**，可舒适缩放到 `860×560` 及更小且不重叠裁切，默认启动尺寸仍为 `1240×820`。
+- **版本常量**：`pc-app/core/config.py` 新增 `APP_VERSION = "1.2.1"`，窗口标题同步显示版本号。
+
+### 质量声明
+
+- **PC 端单元测试**：`43 passed`（新增人机验证等待/轮询胜出/超时、单图 Ascii2d 状态机与切图、主窗口最小尺寸回归测试）。
+- **服务端单元测试**：`4 passed`。
+- **Android 端 / 服务端**：本版本无代码改动，Android 继续使用 `v1.2.0` APK（`versionCode 3`，同一 debug 签名）。
 
 ## v1.2.0 新特性
 

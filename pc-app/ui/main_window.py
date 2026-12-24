@@ -46,6 +46,8 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QStyle,
@@ -57,18 +59,24 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from ui.flow_layout import FlowLayout, make_flow_row
 
 from core.batch_engine import BatchProgress, BatchSearchRunner
 from core.bundle import BundlePaths, generate_handoff_bundle
 from core.config import (
     APP_DIR,
+    APP_VERSION,
     DEFAULT_CONFIG_PATH,
     PC_CLI_PATH as _CONFIG_PC_CLI_PATH,
     SERVER_CLI_PATH as _CONFIG_SERVER_CLI_PATH,
     PcTracerConfig,
     parse_api_keys,
 )
-from core.engines.browser_engines import PlaywrightFallbackSearcher
+from core.engines.browser_engines import (
+    HUMAN_VERIFY_TIMEOUT_SEC,
+    PlaywrightFallbackSearcher,
+    wait_human_verify_event,
+)
 from core.engines.fast_engines import EngineHit, EngineRateLimitedError
 from core.filename_parser import enrich_booru_post_url
 from core.hd_fetcher import HdDownloadResult, download_hd_image, resolve_hd_image_info
@@ -625,12 +633,14 @@ class BatchWorkerThread(QThread):
         self._runner: BatchSearchRunner | None = None
         self._verify_event = threading.Event()
         self._verify_continue = False
+        self._cancelled = False
 
     def resolve_human_verify(self, should_continue: bool) -> None:
         self._verify_continue = bool(should_continue)
         self._verify_event.set()
 
     def request_pause(self) -> None:
+        self._cancelled = True
         if self._runner is not None:
             self._runner.request_pause()
         self.resolve_human_verify(False)
@@ -644,11 +654,17 @@ class BatchWorkerThread(QThread):
         self._runner = BatchSearchRunner(self.config, store)
 
         async def _await_human_verify(site_name: str, message: str) -> bool:
+            if self._cancelled:
+                return False
             self._verify_continue = False
             self._verify_event.clear()
             self.human_verify_signal.emit(site_name, message)
-            await asyncio.to_thread(self._verify_event.wait)
-            return self._verify_continue
+            signalled = await wait_human_verify_event(
+                self._verify_event,
+                is_cancelled=lambda: self._cancelled,
+                timeout_sec=HUMAN_VERIFY_TIMEOUT_SEC,
+            )
+            return signalled and self._verify_continue and not self._cancelled
 
         try:
             run_id, items = asyncio.run(
@@ -667,6 +683,7 @@ class BatchWorkerThread(QThread):
         except Exception as exc:
             self.error_signal.emit(str(exc))
         finally:
+            self._runner = None
             store.close()
 
 
@@ -687,6 +704,7 @@ class SingleAscii2dThread(QThread):
         use_system_chrome: bool = True,
         browser_executable: str = "",
         profile_dir: Path | str | None = None,
+        human_verify_timeout_sec: float = HUMAN_VERIFY_TIMEOUT_SEC,
     ) -> None:
         super().__init__()
         self._file_path = file_path
@@ -698,6 +716,7 @@ class SingleAscii2dThread(QThread):
         self._use_system_chrome = use_system_chrome
         self._browser_executable = browser_executable
         self._profile_dir = profile_dir
+        self._human_verify_timeout_sec = float(human_verify_timeout_sec)
         self._verify_event = threading.Event()
         self._verify_continue = False
         self._cancelled = False
@@ -711,16 +730,30 @@ class SingleAscii2dThread(QThread):
         self.resolve_human_verify(False)
 
     def run(self) -> None:
+        emitted = False
+
+        def _emit_once(hits: list[dict[str, Any]], err: str) -> None:
+            nonlocal emitted
+            if not emitted:
+                emitted = True
+                self.done_signal.emit(self._file_path, hits, err)
+
         async def _await_verify(site_name: str, message: str) -> bool:
             if self._cancelled:
                 return False
             self._verify_continue = False
             self._verify_event.clear()
             self.human_verify_signal.emit(site_name, message)
-            await asyncio.to_thread(self._verify_event.wait)
-            return self._verify_continue and not self._cancelled
+            signalled = await wait_human_verify_event(
+                self._verify_event,
+                is_cancelled=lambda: self._cancelled,
+                timeout_sec=self._human_verify_timeout_sec,
+            )
+            return signalled and self._verify_continue and not self._cancelled
 
         async def _work() -> list[dict[str, Any]]:
+            if self._cancelled:
+                return []
             dhash_int = int(self._dhash_hex, 16) if self._dhash_hex else 0
             async with PlaywrightFallbackSearcher(
                 proxy_url=self._proxy_url,
@@ -731,12 +764,15 @@ class SingleAscii2dThread(QThread):
                 use_system_chrome=self._use_system_chrome,
                 browser_executable=self._browser_executable,
                 profile_dir=self._profile_dir,
+                human_verify_timeout_sec=self._human_verify_timeout_sec,
             ) as searcher:
                 hits = await searcher.search_ascii2d(
                     Path(self._file_path),
                     orig_dhash=dhash_int,
                     max_hamming=self._max_hamming,
                 )
+            if self._cancelled:
+                return []
             if hits and self._enrich_metadata:
                 enriched: list[EngineHit] = []
                 for h in hits:
@@ -810,11 +846,19 @@ class SingleAscii2dThread(QThread):
 
         try:
             res = asyncio.run(_work())
-            self.done_signal.emit(self._file_path, res, "")
+            if self._cancelled:
+                _emit_once([], "已取消 Ascii2d 搜图")
+            else:
+                _emit_once(res, "")
         except EngineRateLimitedError as exc:
-            self.done_signal.emit(self._file_path, [], str(exc))
+            _emit_once([], str(exc))
+        except asyncio.CancelledError:
+            _emit_once([], "Ascii2d 搜图已取消")
         except Exception as exc:
-            self.done_signal.emit(self._file_path, [], str(exc))
+            _emit_once([], str(exc))
+        finally:
+            if not emitted:
+                _emit_once([], "Ascii2d 搜图异常中断")
 
 
 class OrcaRefreshThread(QThread):
@@ -1048,6 +1092,8 @@ class AcgTracerPcWindow(QMainWindow):
         self._orca_dispatch_worker: OrcaDispatchThread | None = None
         self._hd_worker: HdDownloadThread | None = None
         self._single_ascii2d_worker: SingleAscii2dThread | None = None
+        self._active_ascii2d_threads: set[SingleAscii2dThread] = set()
+        self._single_ascii2d_pending_path: str = ""
         self._social_action_worker: SocialActionThread | None = None
         self._social_login_worker: SocialBrowserLoginThread | None = None
         self._social_login_wait_event: threading.Event | None = None
@@ -1063,7 +1109,7 @@ class AcgTracerPcWindow(QMainWindow):
         self._live_refresh_timer.setInterval(150)
         self._live_refresh_timer.timeout.connect(self._reload_table)
 
-        self.setWindowTitle("ACG Image Tracer PC — 批量二次元图片溯源与 Orca Agent 协同")
+        self.setWindowTitle(f"ACG Image Tracer PC v{APP_VERSION} — 批量二次元图片溯源与 Orca Agent 协同")
         self.resize(1240, 820)
         self.setAcceptDrops(True)
 
@@ -1098,6 +1144,7 @@ class AcgTracerPcWindow(QMainWindow):
         for w in (
             self._batch_worker,
             self._single_ascii2d_worker,
+            *self._active_ascii2d_threads,
             self._orca_refresh_worker,
             self._orca_dispatch_worker,
             self._hd_worker,
@@ -1105,6 +1152,8 @@ class AcgTracerPcWindow(QMainWindow):
             self._social_login_worker,
         ):
             if w is not None and w.isRunning():
+                if isinstance(w, SingleAscii2dThread):
+                    w.request_cancel()
                 w.wait(2000)
         super().closeEvent(event)
 
@@ -1112,12 +1161,14 @@ class AcgTracerPcWindow(QMainWindow):
         root = QWidget()
         self.setCentralWidget(root)
         main_layout = QVBoxLayout(root)
-        main_layout.setContentsMargins(14, 12, 14, 12)
-        main_layout.setSpacing(10)
+        main_layout.setContentsMargins(10, 8, 10, 8)
+        main_layout.setSpacing(6)
 
         # 1. Drop & Control Header
-        top_box = QGroupBox("批量输入与运行控制（支持直接把整个图片文件夹或单图拖入窗口）")
+        top_box = QGroupBox("批量输入与运行控制（支持直接拖入文件夹或单图）")
         top_layout = QVBoxLayout(top_box)
+        top_layout.setContentsMargins(10, 6, 10, 8)
+        top_layout.setSpacing(6)
 
         row1 = QHBoxLayout()
         self.input_edit = QLineEdit()
@@ -1133,10 +1184,7 @@ class AcgTracerPcWindow(QMainWindow):
         self.btn_toggle_theme.clicked.connect(self._toggle_theme_mode)
         row1.addWidget(QLabel("输入路径:"))
         row1.addWidget(self.input_edit, 1)
-        row1.addWidget(btn_pick_dir)
-        row1.addWidget(btn_pick_files)
-        row1.addWidget(self.btn_paste_clipboard)
-        row1.addWidget(self.btn_toggle_theme)
+        row1.addWidget(make_flow_row([btn_pick_dir, btn_pick_files, self.btn_paste_clipboard, self.btn_toggle_theme]))
         top_layout.addLayout(row1)
 
         row2 = QHBoxLayout()
@@ -1146,6 +1194,8 @@ class AcgTracerPcWindow(QMainWindow):
         btn_pick_out.clicked.connect(self._pick_output_dir)
 
         self.mode_combo = QComboBox()
+        self.mode_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.mode_combo.setMinimumContentsLength(10)
         self.mode_combo.addItem("复制归类 (安全默认，不动原图)", "copy")
         self.mode_combo.addItem("移动归类 (附一键回滚脚本)", "move")
         self.mode_combo.addItem("仅生成文档报告 (不复制/移动)", "report_only")
@@ -1164,16 +1214,15 @@ class AcgTracerPcWindow(QMainWindow):
         row2.addWidget(QLabel("输出目录:"))
         row2.addWidget(self.output_edit, 1)
         row2.addWidget(btn_pick_out)
-        row2.addWidget(QLabel("归类方式:"))
-        row2.addWidget(self.mode_combo)
-        row2.addWidget(self.btn_start)
-        row2.addWidget(self.btn_pause)
+        row2.addWidget(make_flow_row([QLabel("归类方式:"), self.mode_combo, self.btn_start, self.btn_pause]))
         top_layout.addLayout(row2)
 
         row3 = QHBoxLayout()
         self.progress_bar = QProgressBar()
         self.progress_bar.setValue(0)
         self.stats_label = QLabel("待开始 · 支持断点续传 & 文件名 PID/drawn_by 极速识别")
+        self.stats_label.setWordWrap(True)
+        self.stats_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         row3.addWidget(self.progress_bar, 1)
         row3.addWidget(self.stats_label, 1)
         top_layout.addLayout(row3)
@@ -1183,9 +1232,9 @@ class AcgTracerPcWindow(QMainWindow):
         # Prominent SauceNAO quota exhaustion alert banner (hidden until triggered)
         self.quota_alert_banner = QFrame()
         self.quota_alert_banner.setObjectName("quotaAlertBanner")
-        alert_layout = QHBoxLayout(self.quota_alert_banner)
+        alert_layout = QVBoxLayout(self.quota_alert_banner)
         alert_layout.setContentsMargins(12, 8, 12, 8)
-        alert_layout.setSpacing(10)
+        alert_layout.setSpacing(6)
         self.quota_alert_label = QLabel("")
         self.quota_alert_label.setObjectName("quotaAlertLabel")
         self.quota_alert_label.setWordWrap(True)
@@ -1198,20 +1247,19 @@ class AcgTracerPcWindow(QMainWindow):
         self.btn_banner_toggle_saucenao.hide()
         btn_dismiss_alert = QPushButton("忽略")
         btn_dismiss_alert.clicked.connect(self._dismiss_quota_alert)
-        alert_layout.addWidget(self.quota_alert_label, 1)
-        alert_layout.addWidget(self.btn_banner_toggle_saucenao)
-        alert_layout.addWidget(btn_open_keys)
-        alert_layout.addWidget(self.btn_get_saucenao_key)
-        alert_layout.addWidget(btn_dismiss_alert)
+        alert_layout.addWidget(self.quota_alert_label)
+        alert_layout.addWidget(
+            make_flow_row([self.btn_banner_toggle_saucenao, btn_open_keys, self.btn_get_saucenao_key, btn_dismiss_alert])
+        )
         self.quota_alert_banner.hide()
         main_layout.addWidget(self.quota_alert_banner)
 
         # Interactive human-verification prompt banner (hidden until Ascii2d challenge appears)
         self.human_verify_banner = QFrame()
         self.human_verify_banner.setObjectName("humanVerifyBanner")
-        hv_layout = QHBoxLayout(self.human_verify_banner)
+        hv_layout = QVBoxLayout(self.human_verify_banner)
         hv_layout.setContentsMargins(12, 8, 12, 8)
-        hv_layout.setSpacing(10)
+        hv_layout.setSpacing(6)
         self.human_verify_label = QLabel("")
         self.human_verify_label.setObjectName("humanVerifyLabel")
         self.human_verify_label.setWordWrap(True)
@@ -1220,14 +1268,14 @@ class AcgTracerPcWindow(QMainWindow):
         self.btn_verify_continue.clicked.connect(self._on_verify_continue)
         self.btn_verify_skip = QPushButton("⏭ 跳过 Ascii2d")
         self.btn_verify_skip.clicked.connect(self._on_verify_skip)
-        hv_layout.addWidget(self.human_verify_label, 1)
-        hv_layout.addWidget(self.btn_verify_continue)
-        hv_layout.addWidget(self.btn_verify_skip)
+        hv_layout.addWidget(self.human_verify_label)
+        hv_layout.addWidget(make_flow_row([self.btn_verify_continue, self.btn_verify_skip]))
         self.human_verify_banner.hide()
         main_layout.addWidget(self.human_verify_banner)
 
         # 2. Main Tabs
         self.tabs = QTabWidget()
+        self.tabs.setUsesScrollButtons(True)
         self.tabs.addTab(self._build_results_tab(), "1. 批量结果与单图审阅")
         self.tabs.addTab(self._build_orca_tab(), "2. Orca 自定义 Agent 协同")
         self.tabs.addTab(self._build_settings_tab(), "3. 引擎与代理设置")
@@ -1239,6 +1287,7 @@ class AcgTracerPcWindow(QMainWindow):
         sb.setSizeGripEnabled(False)
         self.notice_label = QLabel("💬 就绪 · 操作消息与引擎提醒将显示在此处，不会覆盖上方进度")
         self.notice_label.setObjectName("noticeLabel")
+        self.notice_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         sb.addWidget(self.notice_label, 1)
 
     def _show_notice(self, message: str, level: str = "info") -> None:
@@ -1263,6 +1312,7 @@ class AcgTracerPcWindow(QMainWindow):
         color = colors.get(level, default_col)
         self.notice_label.setStyleSheet(f"color: {color}; font-size: 12px;")
         self.notice_label.setText(message)
+        self.notice_label.setToolTip(message)
 
     def _apply_theme(self, mode: str, persist: bool = False) -> None:
         norm = "light" if str(mode).lower() == "light" else "dark"
@@ -1308,7 +1358,7 @@ class AcgTracerPcWindow(QMainWindow):
         page = QWidget()
         layout = QVBoxLayout(page)
 
-        filter_row = QHBoxLayout()
+        filter_widgets: list[QWidget] = []
         self.filter_buttons: dict[str, QPushButton] = {}
         for key, label in [
             ("ALL", "全部"),
@@ -1323,9 +1373,7 @@ class AcgTracerPcWindow(QMainWindow):
             btn.setChecked(key == "ALL")
             btn.clicked.connect(lambda _=False, k=key: self._set_filter(k))
             self.filter_buttons[key] = btn
-            filter_row.addWidget(btn)
-
-        filter_row.addStretch(1)
+            filter_widgets.append(btn)
 
         self.btn_organize = QPushButton("📦 按当前结果安全归档")
         self.btn_organize.setObjectName("accentBtn")
@@ -1338,10 +1386,8 @@ class AcgTracerPcWindow(QMainWindow):
         self.btn_goto_orca.setObjectName("primaryBtn")
         self.btn_goto_orca.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
 
-        filter_row.addWidget(self.btn_organize)
-        filter_row.addWidget(self.btn_open_gallery)
-        filter_row.addWidget(self.btn_goto_orca)
-        layout.addLayout(filter_row)
+        filter_widgets.extend([self.btn_organize, self.btn_open_gallery, self.btn_goto_orca])
+        layout.addWidget(make_flow_row(filter_widgets, h_spacing=6, v_spacing=6))
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
@@ -1350,11 +1396,9 @@ class AcgTracerPcWindow(QMainWindow):
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.setSpacing(6)
 
-        sort_row = QHBoxLayout()
-        sort_row.setContentsMargins(0, 0, 0, 0)
-        sort_row.setSpacing(8)
-        sort_row.addWidget(QLabel("排序:"))
         self.sort_combo = QComboBox()
+        self.sort_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.sort_combo.setMinimumContentsLength(10)
         for label, col, order in [
             ("默认顺序", -1, Qt.SortOrder.AscendingOrder),
             ("相似度：高 → 低", 3, Qt.SortOrder.DescendingOrder),
@@ -1367,29 +1411,36 @@ class AcgTracerPcWindow(QMainWindow):
         ]:
             self.sort_combo.addItem(label, (col, int(order.value)))
         self.sort_combo.currentIndexChanged.connect(self._on_sort_combo_changed)
-        sort_row.addWidget(self.sort_combo)
 
         self.btn_toggle_saucenao = QPushButton("⏸ 停用 SauceNAO")
         self.btn_toggle_saucenao.setCheckable(True)
         self.btn_toggle_saucenao.setToolTip("当 SauceNAO 频次受限或较慢时，可手动在本批中暂停/恢复 SauceNAO，不影响其他引擎")
         self.btn_toggle_saucenao.clicked.connect(self._toggle_saucenao_pause)
-        sort_row.addWidget(self.btn_toggle_saucenao)
 
         self.btn_rerun_unresolved = QPushButton("🔄 重跑疑似/未找到")
         self.btn_rerun_unresolved.setToolTip("保留已确定条目缓存，仅清空并重跑 AMBIGUOUS / UNMATCHED 项（含启用 Ascii2d 浏览器补搜）")
         self.btn_rerun_unresolved.clicked.connect(self._rerun_unresolved_batch)
-        sort_row.addWidget(self.btn_rerun_unresolved)
 
         self.btn_open_history = QPushButton("🕒 历史记录")
         self.btn_open_history.setToolTip("查看以往扫描过的批次与图片记录，无需重新扫描文件夹")
         self.btn_open_history.clicked.connect(lambda: self.tabs.setCurrentIndex(3))
-        sort_row.addWidget(self.btn_open_history)
 
-        sort_row.addStretch(1)
         self.table_count_label = QLabel("当前显示: 0 / 0 项")
         self.table_count_label.setObjectName("mutedLabel")
-        sort_row.addWidget(self.table_count_label)
-        left_layout.addLayout(sort_row)
+        left_layout.addWidget(
+            make_flow_row(
+                [
+                    QLabel("排序:"),
+                    self.sort_combo,
+                    self.btn_toggle_saucenao,
+                    self.btn_rerun_unresolved,
+                    self.btn_open_history,
+                    self.table_count_label,
+                ],
+                h_spacing=6,
+                v_spacing=6,
+            )
+        )
 
         self.table = QTableWidget(0, 7)
         self.table.setHorizontalHeaderLabels(["文件名", "分级", "最佳引擎", "相似度", "画师", "作品/角色", "判定说明"])
@@ -1415,13 +1466,16 @@ class AcgTracerPcWindow(QMainWindow):
 
         detail_panel = QWidget()
         detail_layout = QVBoxLayout(detail_panel)
+        detail_layout.setContentsMargins(4, 0, 4, 0)
+        detail_layout.setSpacing(6)
         self.preview_label = QLabel("点击左侧任意行查看原图与全部候选出处")
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_label.setMinimumHeight(260)
+        self.preview_label.setMinimumHeight(140)
+        self.preview_label.setWordWrap(True)
+        self.preview_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.preview_label.setObjectName("previewLabel")
         detail_layout.addWidget(self.preview_label)
 
-        action_row = QHBoxLayout()
         btn_mark_matched = QPushButton("标为已确定")
         btn_mark_matched.clicked.connect(lambda: self._override_selected_tier("MATCHED"))
         btn_mark_unmatched = QPushButton("标为未找到")
@@ -1435,15 +1489,14 @@ class AcgTracerPcWindow(QMainWindow):
         self.btn_open_ascii2d.clicked.connect(self._open_selected_in_ascii2d)
         btn_open_folder = QPushButton("打开所在文件夹")
         btn_open_folder.clicked.connect(self._reveal_selected_file)
-        action_row.addWidget(btn_mark_matched)
-        action_row.addWidget(btn_mark_unmatched)
-        action_row.addWidget(self.btn_download_hd)
-        action_row.addWidget(self.btn_open_ascii2d)
-        action_row.addWidget(btn_open_folder)
-        detail_layout.addLayout(action_row)
+        detail_layout.addWidget(
+            make_flow_row(
+                [btn_mark_matched, btn_mark_unmatched, self.btn_download_hd, self.btn_open_ascii2d, btn_open_folder],
+                h_spacing=6,
+                v_spacing=6,
+            )
+        )
 
-        copy_row = QHBoxLayout()
-        copy_row.setSpacing(6)
         self.btn_copy_pid = QPushButton("📋 复制 PID")
         self.btn_copy_pid.setEnabled(False)
         self.btn_copy_pid.clicked.connect(lambda: self._copy_detail_field("PID", self._sel_pid))
@@ -1456,28 +1509,39 @@ class AcgTracerPcWindow(QMainWindow):
         self.btn_open_origin = QPushButton("🔗 打开原出处")
         self.btn_open_origin.setEnabled(False)
         self.btn_open_origin.clicked.connect(self._open_selected_origin)
-        copy_row.addWidget(self.btn_copy_pid)
-        copy_row.addWidget(self.btn_copy_author_id)
-        copy_row.addWidget(self.btn_copy_username)
-        copy_row.addWidget(self.btn_open_origin)
-        detail_layout.addLayout(copy_row)
+        detail_layout.addWidget(
+            make_flow_row(
+                [self.btn_copy_pid, self.btn_copy_author_id, self.btn_copy_username, self.btn_open_origin],
+                h_spacing=6,
+                v_spacing=6,
+            )
+        )
 
-        social_row = QHBoxLayout()
-        social_row.setSpacing(6)
         self.btn_social_follow = QPushButton("⭐ 关注作者")
         self.btn_social_follow.setEnabled(False)
         self.btn_social_follow.clicked.connect(self._on_social_follow_clicked)
         self.social_follow_label = QLabel("选中识别出 Pixiv / X 作者的条目可查看关注状态")
         self.social_follow_label.setObjectName("mutedLabel")
-        social_row.addWidget(self.btn_social_follow)
-        social_row.addWidget(self.social_follow_label, 1)
-        detail_layout.addLayout(social_row)
+        self.social_follow_label.setWordWrap(True)
+        social_wrap = QVBoxLayout()
+        social_wrap.setSpacing(4)
+        social_wrap.addWidget(make_flow_row([self.btn_social_follow], h_spacing=6, v_spacing=4))
+        social_wrap.addWidget(self.social_follow_label)
+        detail_layout.addLayout(social_wrap)
 
         self.detail_browser = QTextBrowser()
         self.detail_browser.setOpenExternalLinks(True)
+        self.detail_browser.setMinimumHeight(120)
         detail_layout.addWidget(self.detail_browser, 1)
 
-        splitter.addWidget(detail_panel)
+        detail_scroll = QScrollArea()
+        detail_scroll.setWidgetResizable(True)
+        detail_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        detail_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        detail_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        detail_scroll.setWidget(detail_panel)
+
+        splitter.addWidget(detail_scroll)
         splitter.setSizes([720, 480])
         layout.addWidget(splitter, 1)
         return page
@@ -1486,10 +1550,11 @@ class AcgTracerPcWindow(QMainWindow):
         page = QWidget()
         layout = QVBoxLayout(page)
 
-        status_row = QHBoxLayout()
         self.orca_status_label = QLabel("Orca 状态：检测中...")
+        self.orca_status_label.setWordWrap(True)
         btn_refresh_orca = QPushButton("🔄 刷新 Orca 环境与会话列表")
         btn_refresh_orca.clicked.connect(self._refresh_orca_environment)
+        status_row = QHBoxLayout()
         status_row.addWidget(self.orca_status_label, 1)
         status_row.addWidget(btn_refresh_orca)
         layout.addLayout(status_row)
@@ -1497,35 +1562,49 @@ class AcgTracerPcWindow(QMainWindow):
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
         # Left config panel (split into launch vs handoff tabs)
-        cfg_box = QGroupBox("自定义 Orca Agent 启动 / 交接参数")
+        cfg_box = QGroupBox("Orca Agent 启动 / 交接参数")
         cfg_layout = QVBoxLayout(cfg_box)
+        cfg_layout.setContentsMargins(8, 8, 8, 8)
+        cfg_layout.setSpacing(6)
 
         self.orca_mode_tabs = QTabWidget()
         self.orca_mode_tabs.setObjectName("subTabs")
+        self.orca_mode_tabs.setUsesScrollButtons(True)
 
         # Sub-tab 0: New Orca session (agent launch)
+        launch_scroll = QScrollArea()
+        launch_scroll.setWidgetResizable(True)
+        launch_scroll.setFrameShape(QFrame.Shape.NoFrame)
         launch_page = QWidget()
         launch_form = QFormLayout(launch_page)
+        launch_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        launch_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         self.orca_agent_combo = QComboBox()
-        launch_form.addRow("Agent 类型 (--agent):", self.orca_agent_combo)
+        self.orca_agent_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.orca_agent_combo.setMinimumContentsLength(10)
+        launch_form.addRow("Agent 类型:", self.orca_agent_combo)
 
         self.orca_worktree_combo = QComboBox()
         self.orca_worktree_combo.setEditable(True)
-        launch_form.addRow("工作区 (--worktree):", self.orca_worktree_combo)
+        self.orca_worktree_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.orca_worktree_combo.setMinimumContentsLength(10)
+        launch_form.addRow("工作区:", self.orca_worktree_combo)
 
         self.orca_surface_combo = QComboBox()
+        self.orca_surface_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.orca_surface_combo.setMinimumContentsLength(10)
         self.orca_surface_combo.addItem("跟随 Orca 设置 (auto)", "auto")
         self.orca_surface_combo.addItem("对话界面 (chat)", "chat")
         self.orca_surface_combo.addItem("终端界面 (terminal)", "terminal")
         idx_surf = self.orca_surface_combo.findData(self.config.orca_default_surface)
         if idx_surf >= 0:
             self.orca_surface_combo.setCurrentIndex(idx_surf)
-        launch_form.addRow("打开界面 (--surface):", self.orca_surface_combo)
+        launch_form.addRow("打开界面:", self.orca_surface_combo)
 
         self.orca_model_edit = QLineEdit(self.config.orca_default_model)
-        self.orca_model_edit.setPlaceholderText("留空使用 Orca 默认模型（例如 gpt-6-astra / gemini-4-neon）")
-        launch_form.addRow("模型 (--model):", self.orca_model_edit)
+        self.orca_model_edit.setPlaceholderText("留空使用 Orca 默认模型")
+        launch_form.addRow("模型:", self.orca_model_edit)
 
         self.orca_effort_combo = QComboBox()
         for eff in ["", "low", "medium", "high", "xhigh"]:
@@ -1533,42 +1612,56 @@ class AcgTracerPcWindow(QMainWindow):
         idx_eff = self.orca_effort_combo.findData(self.config.orca_default_effort)
         if idx_eff >= 0:
             self.orca_effort_combo.setCurrentIndex(idx_eff)
-        launch_form.addRow("推理强度 (--effort):", self.orca_effort_combo)
+        launch_form.addRow("推理强度:", self.orca_effort_combo)
 
-        self.chk_orca_focus = _ContrastCheckBox("启动后自动前置聚焦到 Orca 标签页 (--focus)")
+        self.chk_orca_focus = _ContrastCheckBox("启动后聚焦 Orca 标签页")
+        self.chk_orca_focus.setToolTip("启动后自动前置聚焦到 Orca 标签页 (--focus)")
         self.chk_orca_focus.setChecked(self.config.orca_focus_on_launch)
         launch_form.addRow("", self.chk_orca_focus)
 
-        self.orca_mode_tabs.addTab(launch_page, "新建会话 (launch)")
+        launch_scroll.setWidget(launch_page)
+        self.orca_mode_tabs.addTab(launch_scroll, "新建会话 (launch)")
 
         # Sub-tab 1: Handoff to an existing Orca session
+        handoff_scroll = QScrollArea()
+        handoff_scroll.setWidgetResizable(True)
+        handoff_scroll.setFrameShape(QFrame.Shape.NoFrame)
         handoff_page = QWidget()
         handoff_form = QFormLayout(handoff_page)
+        handoff_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        handoff_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         self.orca_session_combo = QComboBox()
         self.orca_session_combo.setEditable(True)
-        handoff_form.addRow("目标会话 (--to):", self.orca_session_combo)
+        self.orca_session_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.orca_session_combo.setMinimumContentsLength(10)
+        handoff_form.addRow("目标会话:", self.orca_session_combo)
 
         self.orca_subject_edit = QLineEdit("二次元批量图片溯源与整理任务")
         self.orca_subject_edit.setPlaceholderText("输入交接消息主题 (--subject)")
-        handoff_form.addRow("交接主题 (--subject):", self.orca_subject_edit)
+        handoff_form.addRow("交接主题:", self.orca_subject_edit)
 
         handoff_hint = QLabel("将右侧任务指令作为 handoff 消息直接投递给所选运行中会话，无需新建对话。")
         handoff_hint.setWordWrap(True)
         handoff_hint.setObjectName("mutedLabel")
         handoff_form.addRow("", handoff_hint)
 
-        self.orca_mode_tabs.addTab(handoff_page, "续传已有会话 (handoff)")
+        handoff_scroll.setWidget(handoff_page)
+        self.orca_mode_tabs.addTab(handoff_scroll, "续传已有会话 (handoff)")
         self.orca_mode_tabs.currentChanged.connect(self._on_orca_mode_tab_changed)
         cfg_layout.addWidget(self.orca_mode_tabs, 1)
 
         # Shared task template selector across both dispatch modes
         shared_form = QFormLayout()
-        preset_row = QHBoxLayout()
+        shared_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        shared_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         self.preset_combo = QComboBox()
+        self.preset_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.preset_combo.setMinimumContentsLength(10)
         self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
         btn_save_preset = QPushButton("存为新预设")
         btn_save_preset.clicked.connect(self._save_custom_preset)
+        preset_row = QHBoxLayout()
         preset_row.addWidget(self.preset_combo, 1)
         preset_row.addWidget(btn_save_preset)
         shared_form.addRow("任务模板:", preset_row)
@@ -1577,14 +1670,16 @@ class AcgTracerPcWindow(QMainWindow):
         splitter.addWidget(cfg_box)
 
         # Right prompt editor & execution monitor
-        right_box = QGroupBox("派发指令编辑器（可随时自由修改后发给 Orca Agent）")
+        right_box = QGroupBox("派发指令编辑器")
         right_layout = QVBoxLayout(right_box)
+        right_layout.setContentsMargins(8, 8, 8, 8)
+        right_layout.setSpacing(6)
 
         self.prompt_edit = QPlainTextEdit()
+        self.prompt_edit.setMinimumHeight(80)
         self.prompt_edit.setPlaceholderText("选择或编辑要发送给 Orca Agent 的任务指令...")
         right_layout.addWidget(self.prompt_edit, 2)
 
-        btn_row = QHBoxLayout()
         btn_rerender = QPushButton("刷新模板路径变量")
         btn_rerender.clicked.connect(self._on_preset_changed)
 
@@ -1595,13 +1690,12 @@ class AcgTracerPcWindow(QMainWindow):
         self.btn_read_orca = QPushButton("📥 读取 Agent 最新进展")
         self.btn_read_orca.clicked.connect(self._read_orca_reply)
 
-        btn_row.addWidget(btn_rerender)
-        btn_row.addStretch(1)
-        btn_row.addWidget(self.btn_read_orca)
-        btn_row.addWidget(self.btn_dispatch_orca)
-        right_layout.addLayout(btn_row)
+        right_layout.addWidget(
+            make_flow_row([btn_rerender, self.btn_read_orca, self.btn_dispatch_orca], h_spacing=6, v_spacing=6)
+        )
 
         self.orca_log_edit = QPlainTextEdit()
+        self.orca_log_edit.setMinimumHeight(64)
         self.orca_log_edit.setReadOnly(True)
         self.orca_log_edit.setPlaceholderText("这里会显示 Orca 派发回执、会话 Handle 与 Agent 最新输出...")
         right_layout.addWidget(self.orca_log_edit, 1)
@@ -1612,11 +1706,21 @@ class AcgTracerPcWindow(QMainWindow):
         return page
 
     def _build_settings_tab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+
         page = QWidget()
         layout = QVBoxLayout(page)
+        layout.setContentsMargins(6, 6, 12, 6)
+        layout.setSpacing(10)
 
         net_box = QGroupBox("网络代理、文件名识别与 API 配置")
         net_form = QFormLayout(net_box)
+        net_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        net_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         self.proxy_edit = QLineEdit(self.config.proxy_url)
         self.proxy_edit.setPlaceholderText("如 http://127.0.0.1:7897（国内直连留空即可）")
 
@@ -1631,6 +1735,7 @@ class AcgTracerPcWindow(QMainWindow):
         )
         self.saucenao_key_count_label = QLabel()
         self.saucenao_key_count_label.setObjectName("mutedLabel")
+        self.saucenao_key_count_label.setWordWrap(True)
         self.saucenao_keys_edit.textChanged.connect(self._update_saucenao_key_count)
         self._update_saucenao_key_count()
         keys_layout.addWidget(self.saucenao_keys_edit)
@@ -1652,8 +1757,6 @@ class AcgTracerPcWindow(QMainWindow):
         self.saucenao_key_guide_label.setWordWrap(True)
         guide_layout.addWidget(self.saucenao_key_guide_label)
 
-        guide_btn_row = QHBoxLayout()
-        guide_btn_row.setSpacing(8)
         self.btn_open_saucenao_api_page = QPushButton("🌐 打开 SauceNAO API 页面获取 Key")
         self.btn_open_saucenao_api_page.setToolTip(
             "在系统浏览器打开 https://saucenao.com/user.php?page=search-api 复制 API Key"
@@ -1664,10 +1767,9 @@ class AcgTracerPcWindow(QMainWindow):
             "在系统浏览器打开 https://saucenao.com/user.php 注册或登录 SauceNAO 账号"
         )
         self.btn_open_saucenao_account_page.clicked.connect(self._open_saucenao_account_page)
-        guide_btn_row.addWidget(self.btn_open_saucenao_api_page)
-        guide_btn_row.addWidget(self.btn_open_saucenao_account_page)
-        guide_btn_row.addStretch(1)
-        guide_layout.addLayout(guide_btn_row)
+        guide_layout.addWidget(
+            make_flow_row([self.btn_open_saucenao_api_page, self.btn_open_saucenao_account_page], h_spacing=8, v_spacing=6)
+        )
         keys_layout.addWidget(self.saucenao_key_guide_card)
 
         self.chk_fn_skip = _ContrastCheckBox("文件名含 pid / drawn_by / yande.re 等时直接识别并跳过反向搜图（强烈推荐）")
@@ -1712,7 +1814,7 @@ class AcgTracerPcWindow(QMainWindow):
         layout.addWidget(net_box)
 
         eng_box = QGroupBox("第一阶段：快速 HTTP/API 引擎池")
-        eng_grid = QGridLayout(eng_box)
+        eng_box_layout = QVBoxLayout(eng_box)
         self.fast_engine_checks: dict[str, QCheckBox] = {}
         fast_defs = [
             ("saucenao", "SauceNAO"),
@@ -1725,18 +1827,21 @@ class AcgTracerPcWindow(QMainWindow):
             ("baidu", "百度识图"),
             ("ehentai", "E-Hentai (本子/画集)"),
         ]
-        for idx, (eid, label) in enumerate(fast_defs):
+        fast_widgets: list[QWidget] = []
+        for eid, label in fast_defs:
             cb = _ContrastCheckBox(label)
             cb.setChecked(eid in self.config.enabled_fast_engines)
             self.fast_engine_checks[eid] = cb
-            eng_grid.addWidget(cb, idx // 5, idx % 5)
+            fast_widgets.append(cb)
+        eng_box_layout.addWidget(make_flow_row(fast_widgets, h_spacing=14, v_spacing=8))
         layout.addWidget(eng_box)
 
         br_box = QGroupBox("第二阶段：重度网页引擎补搜（仅针对第一阶段未命中/疑似图片）")
-        br_layout = QHBoxLayout(br_box)
+        br_box_layout = QVBoxLayout(br_box)
         self.chk_browser_fallback = _ContrastCheckBox("启用 Playwright 浏览器补搜")
         self.chk_browser_fallback.setChecked(self.config.enable_browser_fallback)
         self.browser_engine_checks: dict[str, QCheckBox] = {}
+        br_widgets: list[QWidget] = [self.chk_browser_fallback]
         for eid, label in [
             ("google_lens", "Google Lens"),
             ("yandex", "Yandex Images"),
@@ -1745,11 +1850,11 @@ class AcgTracerPcWindow(QMainWindow):
             cb = _ContrastCheckBox(label)
             cb.setChecked(eid in self.config.enabled_browser_engines)
             self.browser_engine_checks[eid] = cb
-            br_layout.addWidget(cb)
+            br_widgets.append(cb)
         self.chk_headless = _ContrastCheckBox("后台无头静默运行")
         self.chk_headless.setChecked(self.config.browser_headless)
-        br_layout.addWidget(self.chk_headless)
-        br_layout.addStretch(1)
+        br_widgets.append(self.chk_headless)
+        br_box_layout.addWidget(make_flow_row(br_widgets, h_spacing=14, v_spacing=8))
         layout.addWidget(br_box)
 
         chrome_box = QGroupBox("Ascii2d 系统浏览器直连（用你自己已登录/已验证的 Chrome，不伪装指纹、不代点验证）")
@@ -1777,32 +1882,34 @@ class AcgTracerPcWindow(QMainWindow):
         btn_browse_profile = QPushButton("选择…")
         btn_browse_profile.clicked.connect(self._pick_chrome_profile_dir)
         chrome_grid.addWidget(btn_browse_profile, 2, 2)
-        chrome_grid.addWidget(
-            QLabel("该目录保存验证 Cookie，删除即可重置（相当于换一个干净的浏览器配置）。"),
-            3,
-            0,
-            1,
-            3,
-        )
+        chrome_note = QLabel("该目录保存验证 Cookie，删除即可重置（相当于换一个干净的浏览器配置）。")
+        chrome_note.setObjectName("mutedLabel")
+        chrome_note.setWordWrap(True)
+        chrome_grid.addWidget(chrome_note, 3, 0, 1, 3)
         layout.addWidget(chrome_box)
 
         sys_box = QGroupBox("Windows 资源管理器右键菜单集成（无需管理员权限）")
-        sys_row = QHBoxLayout(sys_box)
+        sys_layout = QVBoxLayout(sys_box)
         self.ctx_menu_status_label = QLabel()
+        self.ctx_menu_status_label.setWordWrap(True)
         self._refresh_context_menu_status()
         btn_install_ctx = QPushButton("安装到右键菜单")
         btn_install_ctx.clicked.connect(self._on_install_context_menu)
         btn_uninstall_ctx = QPushButton("从右键菜单卸载")
         btn_uninstall_ctx.clicked.connect(self._on_uninstall_context_menu)
-        sys_row.addWidget(self.ctx_menu_status_label, 1)
-        sys_row.addWidget(btn_install_ctx)
-        sys_row.addWidget(btn_uninstall_ctx)
+        sys_layout.addWidget(self.ctx_menu_status_label)
+        sys_layout.addWidget(make_flow_row([btn_install_ctx, btn_uninstall_ctx], h_spacing=8, v_spacing=6))
         layout.addWidget(sys_box)
 
         social_box = QGroupBox("👤 Pixiv / X 账号联动（识别作者后直接检测已关注状态 & 一键关注）")
         social_form = QFormLayout(social_box)
+        social_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        social_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
-        pixiv_row = QHBoxLayout()
+        pixiv_panel = QWidget()
+        pixiv_panel_layout = QVBoxLayout(pixiv_panel)
+        pixiv_panel_layout.setContentsMargins(0, 0, 0, 0)
+        pixiv_panel_layout.setSpacing(6)
         self.pixiv_sess_edit = QLineEdit(self.config.pixiv_phpsessid)
         self.pixiv_sess_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.pixiv_sess_edit.setPlaceholderText("粘贴 PHPSESSID 或点击右侧网页登录自动提取")
@@ -1812,15 +1919,20 @@ class AcgTracerPcWindow(QMainWindow):
         self.btn_pixiv_browser_login.clicked.connect(lambda: self._start_social_browser_login("pixiv"))
         self.btn_pixiv_clear = QPushButton("清除")
         self.btn_pixiv_clear.clicked.connect(self._clear_pixiv_account)
-        pixiv_row.addWidget(self.pixiv_sess_edit, 1)
-        pixiv_row.addWidget(self.btn_pixiv_verify)
-        pixiv_row.addWidget(self.btn_pixiv_browser_login)
-        pixiv_row.addWidget(self.btn_pixiv_clear)
+        pixiv_panel_layout.addWidget(self.pixiv_sess_edit)
+        pixiv_panel_layout.addWidget(
+            make_flow_row([self.btn_pixiv_verify, self.btn_pixiv_browser_login, self.btn_pixiv_clear], h_spacing=6, v_spacing=6)
+        )
 
         self.pixiv_account_status_label = QLabel()
+        self.pixiv_account_status_label.setWordWrap(True)
         self.x_account_status_label = QLabel()
+        self.x_account_status_label.setWordWrap(True)
 
-        x_row = QHBoxLayout()
+        x_panel = QWidget()
+        x_panel_layout = QVBoxLayout(x_panel)
+        x_panel_layout.setContentsMargins(0, 0, 0, 0)
+        x_panel_layout.setSpacing(6)
         self.btn_x_browser_login = QPushButton("🌐 浏览器登录 X")
         self.btn_x_browser_login.clicked.connect(lambda: self._start_social_browser_login("x"))
         self.btn_social_login_confirm = QPushButton("✅ 我已完成浏览器登录，保存")
@@ -1832,18 +1944,21 @@ class AcgTracerPcWindow(QMainWindow):
         self.btn_social_login_cancel.hide()
         self.btn_x_clear = QPushButton("清除 X 登录态")
         self.btn_x_clear.clicked.connect(self._clear_x_account)
-        x_row.addWidget(self.x_account_status_label, 1)
-        x_row.addWidget(self.btn_x_browser_login)
-        x_row.addWidget(self.btn_social_login_confirm)
-        x_row.addWidget(self.btn_social_login_cancel)
-        x_row.addWidget(self.btn_x_clear)
+        x_panel_layout.addWidget(self.x_account_status_label)
+        x_panel_layout.addWidget(
+            make_flow_row(
+                [self.btn_x_browser_login, self.btn_social_login_confirm, self.btn_social_login_cancel, self.btn_x_clear],
+                h_spacing=6,
+                v_spacing=6,
+            )
+        )
 
         self.chk_auto_check_follow = _ContrastCheckBox("选中 Pixiv / X 作者条目时自动检测是否已关注")
         self.chk_auto_check_follow.setChecked(self.config.auto_check_follow_status)
 
-        social_form.addRow("Pixiv 会话:", pixiv_row)
+        social_form.addRow("Pixiv 会话:", pixiv_panel)
         social_form.addRow("Pixiv 状态:", self.pixiv_account_status_label)
-        social_form.addRow("X (Twitter):", x_row)
+        social_form.addRow("X (Twitter):", x_panel)
         social_form.addRow("", self.chk_auto_check_follow)
         self._refresh_social_account_status_labels()
         layout.addWidget(social_box)
@@ -1853,20 +1968,21 @@ class AcgTracerPcWindow(QMainWindow):
         btn_save_cfg.clicked.connect(self._save_settings_from_ui)
         layout.addWidget(btn_save_cfg, alignment=Qt.AlignmentFlag.AlignRight)
         layout.addStretch(1)
-        return page
+        scroll.setWidget(page)
+        return scroll
 
     def _build_history_tab(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setSpacing(8)
 
-        search_row = QHBoxLayout()
-        search_row.setSpacing(8)
         self.history_search_edit = QLineEdit()
         self.history_search_edit.setPlaceholderText("搜索全部历史（文件名 / 画师 / 作品 / PID / 作者ID / 链接）...")
         self.history_search_edit.returnPressed.connect(lambda: self._refresh_history_items(force_global=True))
 
         self.history_tier_combo = QComboBox()
+        self.history_tier_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.history_tier_combo.setMinimumContentsLength(8)
         for label, tier_key in [
             ("全部级别", "ALL"),
             ("🟢 已确定来源", "MATCHED"),
@@ -1885,11 +2001,16 @@ class AcgTracerPcWindow(QMainWindow):
         self.btn_history_refresh = QPushButton("🔄 刷新")
         self.btn_history_refresh.clicked.connect(self._refresh_history_runs)
 
+        search_row = QHBoxLayout()
+        search_row.setSpacing(8)
         search_row.addWidget(self.history_search_edit, 1)
-        search_row.addWidget(self.history_tier_combo)
-        search_row.addWidget(self.chk_history_starred_only)
-        search_row.addWidget(self.btn_history_search)
-        search_row.addWidget(self.btn_history_refresh)
+        search_row.addWidget(
+            make_flow_row(
+                [self.history_tier_combo, self.chk_history_starred_only, self.btn_history_search, self.btn_history_refresh],
+                h_spacing=6,
+                v_spacing=6,
+            )
+        )
         layout.addLayout(search_row)
 
         splitter = QSplitter(Qt.Orientation.Vertical)
@@ -1898,7 +2019,6 @@ class AcgTracerPcWindow(QMainWindow):
         runs_layout = QVBoxLayout(runs_panel)
         runs_layout.setContentsMargins(0, 0, 0, 0)
         runs_layout.setSpacing(6)
-        runs_bar = QHBoxLayout()
         self.btn_history_load_run = QPushButton("📂 加载到审阅页（无需重扫）")
         self.btn_history_load_run.setObjectName("primaryBtn")
         self.btn_history_load_run.clicked.connect(self._load_selected_history_run)
@@ -1912,16 +2032,24 @@ class AcgTracerPcWindow(QMainWindow):
         self.btn_history_delete_run.clicked.connect(self._delete_selected_history_run)
         self.history_runs_count_label = QLabel("共 0 批次 (⭐0) · 0 条记录 · 0 条缓存")
         self.history_runs_count_label.setObjectName("mutedLabel")
-        runs_bar.addWidget(self.btn_history_load_run)
-        runs_bar.addWidget(self.btn_history_resume_run)
-        runs_bar.addWidget(self.btn_history_star_run)
-        runs_bar.addWidget(self.btn_history_rename_run)
-        runs_bar.addWidget(self.btn_history_delete_run)
-        runs_bar.addStretch(1)
-        runs_bar.addWidget(self.history_runs_count_label)
-        runs_layout.addLayout(runs_bar)
+        self.history_runs_count_label.setWordWrap(True)
+        runs_layout.addWidget(
+            make_flow_row(
+                [
+                    self.btn_history_load_run,
+                    self.btn_history_resume_run,
+                    self.btn_history_star_run,
+                    self.btn_history_rename_run,
+                    self.btn_history_delete_run,
+                    self.history_runs_count_label,
+                ],
+                h_spacing=6,
+                v_spacing=6,
+            )
+        )
 
         self.history_runs_table = QTableWidget(0, 9)
+        self.history_runs_table.setMinimumHeight(70)
         self.history_runs_table.setHorizontalHeaderLabels(
             ["⭐", "更新时间", "备注 / 输入路径", "状态", "进度", "已确定", "疑似", "未找到", "批次ID"]
         )
@@ -1946,7 +2074,6 @@ class AcgTracerPcWindow(QMainWindow):
         items_layout = QVBoxLayout(items_panel)
         items_layout.setContentsMargins(0, 0, 0, 0)
         items_layout.setSpacing(6)
-        items_bar = QHBoxLayout()
         self.btn_history_open_item = QPushButton("👁 在审阅页查看此图")
         self.btn_history_open_item.clicked.connect(self._open_selected_history_item)
         self.btn_history_load_items_to_review = QPushButton("📋 载入当前列表到审阅页")
@@ -1959,16 +2086,24 @@ class AcgTracerPcWindow(QMainWindow):
         self.btn_history_export.clicked.connect(self._export_history_items)
         self.history_items_count_label = QLabel("显示 0 条历史图片记录")
         self.history_items_count_label.setObjectName("mutedLabel")
-        items_bar.addWidget(self.btn_history_open_item)
-        items_bar.addWidget(self.btn_history_load_items_to_review)
-        items_bar.addWidget(self.btn_history_star_item)
-        items_bar.addWidget(self.btn_history_delete_items)
-        items_bar.addWidget(self.btn_history_export)
-        items_bar.addStretch(1)
-        items_bar.addWidget(self.history_items_count_label)
-        items_layout.addLayout(items_bar)
+        self.history_items_count_label.setWordWrap(True)
+        items_layout.addWidget(
+            make_flow_row(
+                [
+                    self.btn_history_open_item,
+                    self.btn_history_load_items_to_review,
+                    self.btn_history_star_item,
+                    self.btn_history_delete_items,
+                    self.btn_history_export,
+                    self.history_items_count_label,
+                ],
+                h_spacing=6,
+                v_spacing=6,
+            )
+        )
 
         self.history_items_table = QTableWidget(0, 8)
+        self.history_items_table.setMinimumHeight(70)
         self.history_items_table.setHorizontalHeaderLabels(
             ["⭐", "文件名", "分级", "最佳引擎", "画师", "PID / 作者ID", "原出处", "所属批次"]
         )
@@ -1991,8 +2126,6 @@ class AcgTracerPcWindow(QMainWindow):
         splitter.setSizes([250, 390])
         layout.addWidget(splitter, 1)
 
-        maint_row = QHBoxLayout()
-        maint_row.setSpacing(8)
         maint_lbl = QLabel("历史库维护:")
         maint_lbl.setObjectName("mutedLabel")
         self.btn_history_prune_missing = QPushButton("🧼 清理失效路径")
@@ -2003,13 +2136,19 @@ class AcgTracerPcWindow(QMainWindow):
         self.btn_history_clear_unstarred.clicked.connect(self._clear_unstarred_history_runs)
         self.btn_history_clear_all = QPushButton("🗑 清空全部历史")
         self.btn_history_clear_all.clicked.connect(self._clear_all_history_runs)
-        maint_row.addWidget(maint_lbl)
-        maint_row.addWidget(self.btn_history_prune_missing)
-        maint_row.addWidget(self.btn_history_clear_cache)
-        maint_row.addWidget(self.btn_history_clear_unstarred)
-        maint_row.addWidget(self.btn_history_clear_all)
-        maint_row.addStretch(1)
-        layout.addLayout(maint_row)
+        layout.addWidget(
+            make_flow_row(
+                [
+                    maint_lbl,
+                    self.btn_history_prune_missing,
+                    self.btn_history_clear_cache,
+                    self.btn_history_clear_unstarred,
+                    self.btn_history_clear_all,
+                ],
+                h_spacing=8,
+                v_spacing=6,
+            )
+        )
         return page
 
     def _on_main_tab_changed(self, idx: int) -> None:
@@ -3565,30 +3704,57 @@ class AcgTracerPcWindow(QMainWindow):
         self._sync_settings_to_config(include_orca=False)
         self.btn_open_ascii2d.setEnabled(False)
         self.btn_open_ascii2d.setText("⏳ Ascii2d 搜图中...")
+        self._single_ascii2d_pending_path = it.file_path
         self._show_notice(
             f"🌐 正在打开 Ascii2d 自动上传「{it.file_name}」（如弹出人机验证勾选一次即可）...",
             "info",
         )
-        self._single_ascii2d_worker = SingleAscii2dThread(
-            file_path=it.file_path,
-            dhash_hex=it.dhash_hex,
-            proxy_url=self.proxy_edit.text().strip(),
-            enrich_metadata=self.chk_enrich_filename.isChecked(),
-            pixiv_phpsessid=normalize_pixiv_phpsessid(self.pixiv_sess_edit.text()),
-            max_hamming=self.config.thumbnail_max_hamming,
-            use_system_chrome=self.config.use_system_chrome,
-            browser_executable=self.config.browser_executable,
-            profile_dir=self.config.resolved_chrome_profile_dir(),
-        )
-        self._single_ascii2d_worker.human_verify_signal.connect(self._on_human_verify_requested)
-        self._single_ascii2d_worker.human_verify_resolved_signal.connect(self._on_human_verify_resolved)
-        self._single_ascii2d_worker.done_signal.connect(self._on_single_ascii2d_done)
-        self._single_ascii2d_worker.start()
+        try:
+            worker = SingleAscii2dThread(
+                file_path=it.file_path,
+                dhash_hex=it.dhash_hex,
+                proxy_url=self.proxy_edit.text().strip(),
+                enrich_metadata=self.chk_fn_enrich.isChecked(),
+                pixiv_phpsessid=normalize_pixiv_phpsessid(self.pixiv_sess_edit.text()),
+                max_hamming=self.config.thumbnail_max_hamming,
+                use_system_chrome=self.config.use_system_chrome,
+                browser_executable=self.config.browser_executable,
+                profile_dir=self.config.resolved_chrome_profile_dir(),
+            )
+            self._single_ascii2d_worker = worker
+            self._active_ascii2d_threads.add(worker)
+            worker.human_verify_signal.connect(self._on_human_verify_requested)
+            worker.human_verify_resolved_signal.connect(self._on_human_verify_resolved)
+            worker.done_signal.connect(self._on_single_ascii2d_done)
+            worker.finished.connect(lambda w=worker: self._on_single_ascii2d_thread_finished(w))
+            worker.start()
+        except Exception as exc:
+            self._restore_ascii2d_button()
+            self._single_ascii2d_worker = None
+            self._single_ascii2d_pending_path = ""
+            self._show_notice(f"⚠️ 启动 Ascii2d 搜图失败：{exc}", "error")
 
-    def _on_single_ascii2d_done(self, file_path: str, hits_dicts: list[dict[str, Any]], error_msg: str) -> None:
+    def _restore_ascii2d_button(self) -> None:
         self.btn_open_ascii2d.setEnabled(True)
         self.btn_open_ascii2d.setText("🌐 Ascii2d 搜此图")
-        self.human_verify_banner.hide()
+
+    def _on_single_ascii2d_thread_finished(self, worker: SingleAscii2dThread) -> None:
+        self._active_ascii2d_threads.discard(worker)
+        if self._single_ascii2d_worker is worker:
+            self._single_ascii2d_worker = None
+            self._single_ascii2d_pending_path = ""
+            self._restore_ascii2d_button()
+            if self._batch_worker is None or not self._batch_worker.isRunning():
+                self.human_verify_banner.hide()
+
+    def _on_single_ascii2d_done(self, file_path: str, hits_dicts: list[dict[str, Any]], error_msg: str) -> None:
+        self._single_ascii2d_pending_path = ""
+        self._restore_ascii2d_button()
+        if self._batch_worker is None or not self._batch_worker.isRunning():
+            self.human_verify_banner.hide()
+
+        prev_selected = self._selected_item()
+        prev_selected_path = prev_selected.file_path if prev_selected is not None else None
 
         if error_msg:
             if "未能启动" in error_msg:
@@ -3651,8 +3817,13 @@ class AcgTracerPcWindow(QMainWindow):
                 self.current_bundle.output_dir,
             )
         self._reload_table()
-        self._on_table_selection_changed()
-        self._show_notice(f"✅ Ascii2d 搜图完成：{len(hits_dicts)} 条候选，当前判定：{scored.tier}", "success")
+        # Preserve the user's current selection if they switched to another image mid-search.
+        if prev_selected_path is None or prev_selected_path == file_path:
+            self._on_table_selection_changed()
+        self._show_notice(
+            f"✅ 「{it.file_name}」Ascii2d 搜图完成：{len(hits_dicts)} 条候选，当前判定：{scored.tier}",
+            "success",
+        )
 
     def _reveal_selected_file(self) -> None:
         it = self._selected_item()

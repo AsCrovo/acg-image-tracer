@@ -2641,3 +2641,391 @@ def test_batch_engine_enriches_gelbooru_and_moebooru_hits(tmp_path):
             store_off.close()
     finally:
         store.close()
+
+
+def test_wait_human_verify_event_signals_cancels_and_times_out():
+    import threading
+
+    from core.engines.browser_engines import wait_human_verify_event
+
+    # 1. Signalled asynchronously -> returns True quickly
+    ev1 = threading.Event()
+
+    async def case_signal():
+        timer = threading.Timer(0.05, ev1.set)
+        timer.start()
+        try:
+            return await wait_human_verify_event(ev1, timeout_sec=2.0, poll_interval=0.02)
+        finally:
+            timer.cancel()
+
+    assert asyncio.run(case_signal()) is True
+
+    # 2. Cancelled -> returns False without waiting for the event
+    ev2 = threading.Event()
+    cancelled = False
+
+    def trigger_cancel():
+        nonlocal cancelled
+        cancelled = True
+
+    async def case_cancel():
+        timer = threading.Timer(0.05, trigger_cancel)
+        timer.start()
+        try:
+            return await wait_human_verify_event(
+                ev2,
+                is_cancelled=lambda: cancelled,
+                timeout_sec=5.0,
+                poll_interval=0.02,
+            )
+        finally:
+            timer.cancel()
+
+    t0 = time.monotonic()
+    assert asyncio.run(case_cancel()) is False
+    assert (time.monotonic() - t0) < 1.0
+
+    # 3. Timeout -> returns False promptly
+    ev3 = threading.Event()
+    t1 = time.monotonic()
+    assert asyncio.run(wait_human_verify_event(ev3, timeout_sec=0.1, poll_interval=0.02)) is False
+    assert (time.monotonic() - t1) < 1.0
+
+
+def test_playwright_human_verify_poller_win_and_timeout():
+    import threading
+
+    from core.engines.browser_engines import wait_human_verify_event
+
+    class FakePage:
+        def __init__(self, resolved_after: int):
+            self.url = "https://ascii2d.net/"
+            self._calls = 0
+            self._resolved_after = resolved_after
+
+        def is_closed(self) -> bool:
+            return False
+
+        async def bring_to_front(self) -> None:
+            return None
+
+        async def wait_for_load_state(self, state: str, timeout: int = 10_000) -> None:
+            return None
+
+        async def title(self) -> str:
+            self._calls += 1
+            if self._calls > self._resolved_after:
+                return "ascii2d.net"
+            return "Just a moment..."
+
+        async def content(self) -> str:
+            if self._calls > self._resolved_after:
+                return "<html><body><div class='item-box'>ok</div></body></html>"
+            return "<html><body>cf-turnstile</body></html>"
+
+    # Case 1: Page poller resolves while verify callback waits on unset Event -> no deadlock!
+    ev_never = threading.Event()
+
+    async def waiting_cb(_site: str, _msg: str) -> bool:
+        return await wait_human_verify_event(ev_never, timeout_sec=10.0, poll_interval=0.02)
+
+    searcher = PlaywrightFallbackSearcher(
+        on_human_verify=waiting_cb,
+        human_verify_timeout_sec=5.0,
+    )
+    t0 = time.monotonic()
+    asyncio.run(searcher._ensure_human_verified(FakePage(resolved_after=1), "Ascii2d"))
+    assert (time.monotonic() - t0) < 3.0
+
+    # Case 2: Challenge never resolves -> raises EngineRateLimitedError after timeout
+    searcher_timeout = PlaywrightFallbackSearcher(
+        on_human_verify=waiting_cb,
+        human_verify_timeout_sec=0.35,
+    )
+    raised = None
+    try:
+        asyncio.run(searcher_timeout._ensure_human_verified(FakePage(resolved_after=999), "Ascii2d"))
+    except EngineRateLimitedError as exc:
+        raised = exc
+    assert raised is not None
+    assert "超时" in str(raised)
+
+
+def test_single_ascii2d_state_machine_and_image_switch(tmp_path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from ui.main_window import AcgTracerPcWindow, SingleAscii2dThread
+
+    app = QApplication.instance() or QApplication([])
+    img_a = _make_png(tmp_path / "img_a.png", size=(120, 120))
+    img_b = _make_png(tmp_path / "img_b.png", size=(120, 120))
+
+    cfg = PcTracerConfig(db_path=str(tmp_path / "ascii2d_sm.db"), enrich_filename_metadata=False)
+    win = AcgTracerPcWindow(config=cfg, auto_refresh_orca=False, auto_load_latest_history=False)
+
+    item_a = StoredBatchItem(
+        run_id="r1",
+        file_path=str(img_a),
+        file_name=img_a.name,
+        file_size=img_a.stat().st_size,
+        sha256="aaa",
+        dhash_hex="",
+        width=120,
+        height=120,
+        duplicate_of=None,
+        ai_local_note="",
+        filename_clue={},
+        status="done",
+        engine_hits=[],
+        scored={"tier": "UNMATCHED", "reason": "none"},
+    )
+    item_b = StoredBatchItem(
+        run_id="r1",
+        file_path=str(img_b),
+        file_name=img_b.name,
+        file_size=img_b.stat().st_size,
+        sha256="bbb",
+        dhash_hex="",
+        width=120,
+        height=120,
+        duplicate_of=None,
+        ai_local_note="",
+        filename_clue={},
+        status="done",
+        engine_hits=[],
+        scored={"tier": "UNMATCHED", "reason": "none"},
+    )
+    win.current_run_id = "r1"
+    win.current_items = [item_a, item_b]
+    win._items_by_path = {item_a.file_path: item_a, item_b.file_path: item_b}
+    win._reload_table()
+    win.table.selectRow(0)
+    win._on_table_selection_changed()
+
+    def _wait_thread_done(worker: SingleAscii2dThread | None, max_sec: float = 3.0) -> None:
+        deadline = time.monotonic() + max_sec
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if worker is None or not worker.isRunning():
+                break
+            time.sleep(0.02)
+        app.processEvents()
+
+    # 1. Success flow + verifies chk_fn_enrich (no AttributeError) + restores button
+    class FakeOkSearcher:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def search_ascii2d(self, image_path, orig_dhash=0, max_hamming=12):
+            await asyncio.sleep(0.05)
+            return [
+                EngineHit(
+                    engine="Ascii2d",
+                    artist="ok_artist",
+                    similarity=90.0,
+                    source_url="https://www.pixiv.net/artworks/424242",
+                )
+            ]
+
+    with patch("ui.main_window.PlaywrightFallbackSearcher", FakeOkSearcher):
+        win._open_selected_in_ascii2d()
+        assert not win.btn_open_ascii2d.isEnabled()
+        assert "搜图中" in win.btn_open_ascii2d.text()
+        w1 = win._single_ascii2d_worker
+        assert w1 is not None
+        _wait_thread_done(w1)
+
+    assert win.btn_open_ascii2d.isEnabled()
+    assert win.btn_open_ascii2d.text() == "🌐 Ascii2d 搜此图"
+    assert win._items_by_path[item_a.file_path].scored["tier"] == "MATCHED"
+    assert win._items_by_path[item_a.file_path].scored["best_artist"] == "ok_artist"
+
+    # 2. Failure flow -> button restored and warning notice displayed
+    class FakeFailSearcher:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def search_ascii2d(self, image_path, orig_dhash=0, max_hamming=12):
+            raise RuntimeError("boom network")
+
+    with patch("ui.main_window.PlaywrightFallbackSearcher", FakeFailSearcher):
+        win._open_selected_in_ascii2d()
+        _wait_thread_done(win._single_ascii2d_worker)
+    assert win.btn_open_ascii2d.isEnabled()
+    assert "boom network" in win.notice_label.text()
+
+    # 3. Human verify timeout inside SingleAscii2dThread -> exits promptly and emits error
+    done_events: list[tuple[str, list, str]] = []
+
+    class FakeTimeoutSearcher:
+        def __init__(self, **kwargs):
+            self.on_human_verify = kwargs.get("on_human_verify")
+            self.timeout = kwargs.get("human_verify_timeout_sec", 0.2)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def search_ascii2d(self, image_path, orig_dhash=0, max_hamming=12):
+            ok = await self.on_human_verify("Ascii2d", "请完成验证")
+            if not ok:
+                raise EngineRateLimitedError("Ascii2d 人机验证等待超时，已跳过", is_daily_limit=True)
+            return []
+
+    t_timeout = SingleAscii2dThread(
+        file_path=item_a.file_path,
+        dhash_hex="",
+        proxy_url="",
+        enrich_metadata=False,
+        pixiv_phpsessid="",
+        max_hamming=12,
+        human_verify_timeout_sec=0.15,
+    )
+    t_timeout.done_signal.connect(lambda fp, hits, err: done_events.append((fp, hits, err)))
+    with patch("ui.main_window.PlaywrightFallbackSearcher", FakeTimeoutSearcher):
+        t_timeout.start()
+        _wait_thread_done(t_timeout, max_sec=2.0)
+    assert len(done_events) == 1
+    assert "超时" in done_events[0][2]
+
+    # 4. Human verify exit via cancel -> exits immediately without deadlock
+    done_cancel: list[tuple[str, list, str]] = []
+
+    class FakeWaitSearcher:
+        def __init__(self, **kwargs):
+            self.on_human_verify = kwargs.get("on_human_verify")
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def search_ascii2d(self, image_path, orig_dhash=0, max_hamming=12):
+            await self.on_human_verify("Ascii2d", "等待取消")
+            return []
+
+    t_cancel = SingleAscii2dThread(
+        file_path=item_a.file_path,
+        dhash_hex="",
+        proxy_url="",
+        enrich_metadata=False,
+        pixiv_phpsessid="",
+        max_hamming=12,
+        human_verify_timeout_sec=30.0,
+    )
+    t_cancel.done_signal.connect(lambda fp, hits, err: done_cancel.append((fp, hits, err)))
+    t_cancel.human_verify_signal.connect(lambda _s, _m: t_cancel.request_cancel())
+    with patch("ui.main_window.PlaywrightFallbackSearcher", FakeWaitSearcher):
+        t_cancel.start()
+        _wait_thread_done(t_cancel, max_sec=2.0)
+    assert len(done_cancel) == 1
+    assert "取消" in done_cancel[0][2]
+
+    # 5. Image switch mid-search keeps user's newly selected row (img_b) while saving img_a results
+    item_a.engine_hits = []
+    item_a.scored = {"tier": "UNMATCHED", "reason": "none"}
+    win.table.selectRow(0)
+    win._on_table_selection_changed()
+
+    class FakeSlowSearcher:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def search_ascii2d(self, image_path, orig_dhash=0, max_hamming=12):
+            await asyncio.sleep(0.2)
+            return [
+                EngineHit(
+                    engine="Ascii2d",
+                    artist="artist_for_a",
+                    similarity=88.0,
+                    source_url="https://www.pixiv.net/artworks/888888",
+                )
+            ]
+
+    with patch("ui.main_window.PlaywrightFallbackSearcher", FakeSlowSearcher):
+        win._open_selected_in_ascii2d()
+        # Re-entry guard: second click while running opens external browser instead of replacing worker
+        w_running = win._single_ascii2d_worker
+        with patch("ui.main_window.QDesktopServices.openUrl", return_value=True) as mock_open:
+            win._open_selected_in_ascii2d()
+            assert mock_open.call_count == 1
+            assert win._single_ascii2d_worker is w_running
+
+        # Switch selection to img_b before img_a's search finishes
+        win.table.selectRow(1)
+        win._on_table_selection_changed()
+        _wait_thread_done(w_running, max_sec=3.0)
+
+    assert win.btn_open_ascii2d.isEnabled()
+    assert win._selected_item() is not None
+    assert win._selected_item().file_path == item_b.file_path
+    assert win._items_by_path[item_a.file_path].scored["best_artist"] == "artist_for_a"
+    assert "img_a.png" in win.notice_label.text()
+
+    # 6. Unexpected synchronous launch exception still restores the button
+    with patch("ui.main_window.SingleAscii2dThread", side_effect=RuntimeError("launch boom")):
+        win._open_selected_in_ascii2d()
+    assert win.btn_open_ascii2d.isEnabled()
+    assert win.btn_open_ascii2d.text() == "🌐 Ascii2d 搜此图"
+    assert "launch boom" in win.notice_label.text()
+
+    win.close()
+    app.processEvents()
+
+
+def test_main_window_minimum_size_and_compact_resize(tmp_path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from ui.main_window import AcgTracerPcWindow
+
+    app = QApplication.instance() or QApplication([])
+    cfg = PcTracerConfig(db_path=str(tmp_path / "min_size.db"))
+    win = AcgTracerPcWindow(config=cfg, auto_refresh_orca=False, auto_load_latest_history=False)
+    win.show()
+    app.processEvents()
+
+    hint = win.minimumSizeHint()
+    assert hint.width() <= 860, f"minimumSizeHint width too large: {hint.width()}"
+    assert hint.height() <= 560, f"minimumSizeHint height too large: {hint.height()}"
+
+    min_sz = win.minimumSize()
+    assert min_sz.width() <= 860, f"minimumSize width too large: {min_sz.width()}"
+    assert min_sz.height() <= 560, f"minimumSize height too large: {min_sz.height()}"
+
+    # Resizing to 860x560 must stick across every tab without snapping larger
+    win.resize(860, 560)
+    for idx in range(win.tabs.count()):
+        win.tabs.setCurrentIndex(idx)
+        app.processEvents()
+        assert win.width() <= 860
+        assert win.height() <= 560
+
+    # Default launch size remains comfortable
+    win.resize(1240, 820)
+    app.processEvents()
+    assert win.width() == 1240 and win.height() == 820
+
+    win.close()
+    app.processEvents()
