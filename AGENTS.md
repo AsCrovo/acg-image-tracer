@@ -43,7 +43,7 @@
 |---|---|
 | `main.py` | PySide6 GUI 入口（支持 `--smoke-test`、`--auto-start` 与无控制台 `stdout/stderr` 兜底） |
 | `pc_cli.py` | CLI 入口：`scan` / `batch` / `apply-plan` / `orca-dispatch` |
-| `core/config.py` | `APP_VERSION`（当前 `"1.2.1"`）、`resolve_runtime_paths()`（兼容源码与 PyInstaller frozen）、`PcTracerConfig` 持久化（`pc_config.json`） |
+| `core/config.py` | `APP_VERSION`（当前 `"1.2.1"`）、`resolve_runtime_paths()`（源码 / 仓内 frozen / 便携 frozen / 安装版自动切至 `%LOCALAPPDATA%\AcgImageTracerPC`）、`migrate_legacy_user_data()`、`PcTracerConfig` 持久化（`pc_config.json`） |
 | `core/scanner.py`、`core/filename_parser.py` | SHA-256 / dHash 感知哈希去重、PNG/WebP AI 参数检测、文件名与 Booru（Danbooru/Safebooru/Gelbooru/Yande.re/Konachan）出处解析 |
 | `core/batch_engine.py`、`core/scorer.py`、`core/verifier.py` | 两阶段批搜调度、SauceNAO 限流暂歇与重跑未命中、共识评分分级、缩略图 dHash 二次视觉复核 |
 | `core/engines/fast_engines.py`、`picimagesearch_adapter.py` | 9 路快速 HTTP/API 引擎、SauceNAO 多 Key 轮换池与额度解析、PicImageSearch 适配器 |
@@ -55,7 +55,8 @@
 | `ui/flow_layout.py` | 可换行、子项垂直居中的 `FlowLayout` 与 `make_flow_row()` 工具函数 |
 | `presets/agent_presets.py` | 内置 Orca Agent 任务提示词模板与变量渲染 |
 | `build_exe.py` | 生成 `assets/app_icon.ico` 并调用 PyInstaller `--onedir --windowed` 打包 `AcgImageTracerPC.exe` |
-| `tests/test_pc_app.py` | PC 端全部单元与 PySide6 offscreen GUI 测试（43 项） |
+| `build_installer.ps1`、`installer/acg_image_tracer.iss`、`installer/ChineseSimplified.isl`、`installer/installed.marker` | 一键构建 Inno Setup Windows 安装包（`AcgImageTracerPC-v<ver>-win64-setup.exe`），含隐私审计、`--smoke-test`、固定 `AppId` 覆盖升级与仅保留最新一版至 `dist/` |
+| `tests/test_pc_app.py` | PC 端全部单元与 PySide6 offscreen GUI 测试（44 项） |
 
 ### 2.3 `server/`
 
@@ -84,7 +85,7 @@
 Windows PowerShell 下执行：
 
 ```powershell
-# 1) PC 端测试（43 passed）
+# 1) PC 端测试（44 passed）
 cd D:\orca\acg-image-tracer\pc-app
 python -m pytest -v
 
@@ -99,7 +100,14 @@ cd D:\orca\acg-image-tracer\android-app
 # apksigner.bat verify --print-certs app\build\outputs\apk\release\app-release.apk
 # aapt2.exe dump badging app\build\outputs\apk\release\app-release.apk | Select-Object -First 4
 
-# 4) PC 便携版打包（输出到仓库外避免污染工作树）
+# 4) PC Windows 安装包（Inno Setup，推荐日常分发与覆盖升级）
+# 若未安装 Inno Setup：winget install --id JRSoftware.InnoSetup -e --scope user
+cd D:\orca\acg-image-tracer\pc-app
+.\build_installer.ps1
+# 固定输出至 D:\orca\acg-image-tracer\dist\AcgImageTracerPC-v<ver>-win64-setup.exe（自动清理旧版 *-setup.exe，仅留最新一版）
+# 默认安装目录：%LOCALAPPDATA%\Programs\AcgImageTracerPC（免 UAC）；用户数据固定保存在 %LOCALAPPDATA%\AcgImageTracerPC
+
+# 5) PC 便携版打包（输出到仓库外避免污染工作树）
 cd D:\orca\acg-image-tracer\pc-app
 python build_exe.py --distpath "$env:TEMP\acg-pc-build\dist"
 # 冒烟测试打包产物
@@ -108,13 +116,14 @@ python build_exe.py --distpath "$env:TEMP\acg-pc-build\dist"
 Compress-Archive -Path "$env:TEMP\acg-pc-build\dist\AcgImageTracerPC" -DestinationPath "$env:TEMP\acg-pc-build\AcgImageTracerPC-v1.2.1-win64.zip" -Force
 Get-FileHash "$env:TEMP\acg-pc-build\AcgImageTracerPC-v1.2.1-win64.zip" -Algorithm SHA256
 
-# 5) 发布到 GitHub Release（独立仓库 AsCrovo/acg-image-tracer）
+# 6) 发布到 GitHub Release（独立仓库 AsCrovo/acg-image-tracer）
 # 同步 acg-image-tracer/ 目录至独立克隆的 main 分支、提交并推送附注 tag v<ver>，然后：
-gh release create v1.2.1 --repo AsCrovo/acg-image-tracer --title "ACG Image Tracer v1.2.1" --notes-file <notes.md> <zip> SHA256SUMS.txt
+gh release create v1.2.1 --repo AsCrovo/acg-image-tracer --title "ACG Image Tracer v1.2.1" --notes-file <notes.md> <setup.exe> <zip> SHA256SUMS.txt
 ```
 
-- **PC `build_exe.py` 产物路径**：默认 `pc-app/dist/AcgImageTracerPC/AcgImageTracerPC.exe`（已 gitignore）；发版推荐使用 `--distpath` 指向 `%TEMP%`，打包完成及时清理临时目录，保持工作区干净。
-- **打包清单审计**：压缩前确认目录内不含 `pc_config.json`、`*.db`、`*.sqlite`、`*_profile`、`clipboard_cache` 或个人日志。
+- **PC `build_exe.py` 与 `build_installer.ps1` 产物路径**：`build_exe.py` 默认输出 `pc-app/dist/AcgImageTracerPC/AcgImageTracerPC.exe`（已 gitignore）；`build_installer.ps1` 固定将最新安装包输出至 `D:\orca\acg-image-tracer\dist\AcgImageTracerPC-v<ver>-win64-setup.exe`（`dist/` 已 gitignore），写入前自动清理旧版 `AcgImageTracerPC-*-setup.exe` 并清理 `%TEMP%` 临时构建目录。
+- **安装版数据持久化与覆盖升级**：`installer/acg_image_tracer.iss` 使用固定 `AppId`（`{94B4DCB9-C486-4E41-A993-0978526DEF7D}`），`PrivilegesRequired=lowest`，默认安装至 `%LOCALAPPDATA%\Programs\AcgImageTracerPC`；安装版通过 `installed.marker` / `unins000.exe` / 安装目录识别，用户配置（`pc_config.json`）、历史库（`pc_tracer.db`）与浏览器 profile 固定存放在 `%LOCALAPPDATA%\AcgImageTracerPC`，覆盖安装或卸载重装均不删除用户数据。
+- **打包清单审计**：打包与压缩前均确认目录内不含 `pc_config.json`、`*.db`、`*.sqlite`、`*_profile`、`clipboard_cache` 或个人日志。
 - **发布校验清单（Release Gate）**：
   1. `pc-app` 与 `server` 的 `pytest` 全绿；若改动 Android 须跑 `:app:testDebugUnitTest :app:assembleRelease` 并核验 APK manifest 与 debug 签名指纹；
   2. 独立克隆同步时排除 `.gitignore` 列表中的所有缓存/配置/构建目录，推送 `main` 与附注 tag `v<ver>`；

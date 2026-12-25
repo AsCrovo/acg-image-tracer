@@ -1,0 +1,4 @@
+ACG Image Tracer PC installed-mode marker.
+When present alongside AcgImageTracerPC.exe, user configuration, history DB, and
+browser profiles are stored persistently under %LOCALAPPDATA%\AcgImageTracerPC
+so upgrades and uninstalls never erase user data.

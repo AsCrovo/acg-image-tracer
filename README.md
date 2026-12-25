@@ -18,7 +18,8 @@
 
 | 文件 | 适用平台 | 说明 |
 |:--|:--|:--|
-| `AcgImageTracerPC-v1.2.1-win64.zip` | Windows 10 / 11 (x64) | 最新 PC 便携版，解压后双击 `AcgImageTracerPC\AcgImageTracerPC.exe`（无控制台黑框）。 |
+| `AcgImageTracerPC-v1.2.1-win64-setup.exe` | Windows 10 / 11 (x64) | **推荐**：标准 Windows 安装包（简体中文向导，免 UAC 管理员弹窗），默认安装至 `%LOCALAPPDATA%\Programs\AcgImageTracerPC`，支持自定义路径、开始菜单/桌面快捷方式、覆盖升级与标准卸载。 |
+| `AcgImageTracerPC-v1.2.1-win64.zip` | Windows 10 / 11 (x64) | PC 便携版，解压后双击 `AcgImageTracerPC\AcgImageTracerPC.exe`（无控制台黑框）。 |
 | `SHA256SUMS.txt` | 通用 | `v1.2.1` 发布产物的 SHA-256 校验值。 |
 | `AcgImageTracer-v1.2.0-android.apk`（见 `v1.2.0` Release） | Android 8.0+（`minSdk 26`） | 无代码变更，直接安装即可。**沿用 debug 签名**，可原地覆盖安装，本地历史与设置保留。 |
 
@@ -26,6 +27,7 @@
 
 ```powershell
 # Windows PowerShell
+Get-FileHash .\AcgImageTracerPC-v1.2.1-win64-setup.exe -Algorithm SHA256
 Get-FileHash .\AcgImageTracerPC-v1.2.1-win64.zip -Algorithm SHA256
 ```
 
@@ -145,7 +147,7 @@ cd android-app
 生成的 Debug 安装包位于：`android-app/app/build/outputs/apk/debug/app-debug.apk`。
 安装到手机后即可直接使用本地并行搜图与文件名识别；如需连接自建 AI 服务端，在右上角 **「设置」** 填入服务器 IP / 域名、SSH 凭据（推荐默认按需 SSH 隧道）与 `TRACER_API_TOKEN` 即可。
 
-### 二、PC 端运行与打包 `.exe`
+### 二、PC 端运行、构建安装包与打包 `.exe`
 
 ```bash
 cd pc-app
@@ -160,7 +162,25 @@ cd pc-app
 python -m pytest -v
 ```
 
-打包为无控制台窗口的独立 Windows `.exe`（默认 `dist/AcgImageTracerPC/AcgImageTracerPC.exe`）：
+一键构建标准 Windows 安装包（Inno Setup，推荐）：
+
+```powershell
+# 若尚未安装 Inno Setup 6：
+winget install --id JRSoftware.InnoSetup -e --scope user
+
+cd pc-app
+.\build_installer.ps1
+```
+
+脚本会自动执行：PyInstaller 打包 → 隐私清单审计 → `--smoke-test` 校验 → Inno Setup 编译，并将最新安装包固定输出到：
+
+`D:\orca\acg-image-tracer\dist\AcgImageTracerPC-v<version>-win64-setup.exe`
+
+写入新包前会自动清理该目录下旧版本的 `AcgImageTracerPC-*-setup.exe`（`dist/` 已在 `.gitignore` 中排除），确保本地只保留最新一版方便直接双击安装。
+
+> **覆盖安装与数据持久化**：安装包固定 `AppId`，后续版本直接双击新 `Setup.exe` 即可识别并覆盖替换旧程序（无重复卸载项/快捷方式）；默认免管理员安装到 `%LOCALAPPDATA%\Programs\AcgImageTracerPC`。**用户配置（`pc_config.json`、SauceNAO Key）、SQLite 历史库（`pc_tracer.db`）与浏览器会话目录均安全存放在 `%LOCALAPPDATA%\AcgImageTracerPC`**，覆盖升级或卸载重装均不会被清空或覆盖（若检测到旧安装目录内有遗留数据，首次启动会自动安全迁移且不覆盖现有数据）。
+
+打包为无控制台窗口的便携版 `.exe`（默认 `pc-app/dist/AcgImageTracerPC/AcgImageTracerPC.exe`）：
 
 ```bash
 cd pc-app

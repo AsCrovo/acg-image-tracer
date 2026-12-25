@@ -17,7 +17,7 @@ from PIL.PngImagePlugin import PngInfo
 
 from core.batch_engine import BatchProgress, BatchSearchRunner
 from core.bundle import generate_handoff_bundle
-from core.config import PcTracerConfig, parse_api_keys, resolve_runtime_paths
+from core.config import PcTracerConfig, migrate_legacy_user_data, parse_api_keys, resolve_runtime_paths
 from core.engines.browser_engines import PlaywrightFallbackSearcher, is_human_challenge_html
 from core.engines.fast_engines import (
     EngineHit,
@@ -510,6 +510,70 @@ def test_resolve_runtime_paths_frozen_and_source(tmp_path):
     assert s_data == s_res
     assert s_pc_cli.name == "pc_cli.py"
     assert s_srv_cli.name == "tracer_cli.py"
+
+
+def test_resolve_runtime_paths_installed_and_migrate(tmp_path):
+    fake_lad = tmp_path / "LocalAppData"
+
+    # Case 1: Installed under a custom directory with installed.marker
+    custom_install = tmp_path / "CustomApps" / "AcgImageTracerPC"
+    custom_install.mkdir(parents=True)
+    (custom_install / "installed.marker").write_text("installed", encoding="utf-8")
+    i_data, i_res, _, _ = resolve_runtime_paths(
+        frozen=True,
+        executable=custom_install / "AcgImageTracerPC.exe",
+        meipass=custom_install / "_internal",
+        local_app_data=fake_lad,
+    )
+    assert i_data == (fake_lad / "AcgImageTracerPC").resolve()
+    assert i_res == (custom_install / "_internal").resolve()
+
+    # Case 2: Installed with Inno Setup unins000.exe marker
+    unins_install = tmp_path / "UninsApps" / "AcgImageTracerPC"
+    unins_install.mkdir(parents=True)
+    (unins_install / "unins000.exe").write_text("", encoding="utf-8")
+    u_data, _, _, _ = resolve_runtime_paths(
+        frozen=True,
+        executable=unins_install / "AcgImageTracerPC.exe",
+        meipass=unins_install / "_internal",
+        local_app_data=fake_lad,
+    )
+    assert u_data == (fake_lad / "AcgImageTracerPC").resolve()
+
+    # Case 3: Installed under %LOCALAPPDATA%\Programs\AcgImageTracerPC even without marker
+    default_install = fake_lad / "Programs" / "AcgImageTracerPC"
+    default_install.mkdir(parents=True)
+    d_data, _, _, _ = resolve_runtime_paths(
+        frozen=True,
+        executable=default_install / "AcgImageTracerPC.exe",
+        meipass=default_install / "_internal",
+        local_app_data=fake_lad,
+    )
+    assert d_data == (fake_lad / "AcgImageTracerPC").resolve()
+
+    # Migration copies missing files, rewrites legacy default db_path, and never overwrites target
+    legacy_dir = tmp_path / "legacy_app"
+    target_dir = tmp_path / "persistent_data"
+    legacy_dir.mkdir()
+    target_dir.mkdir()
+    (legacy_dir / "pc_config.json").write_text(
+        f'{{"db_path": "{str(legacy_dir / "pc_tracer.db").replace(chr(92), chr(92)*2)}", "proxy_url": "http://127.0.0.1:7897"}}',
+        encoding="utf-8",
+    )
+    (legacy_dir / "pc_tracer.db").write_bytes(b"legacy-db")
+    (legacy_dir / "social_browser_profile").mkdir()
+    (legacy_dir / "social_browser_profile" / "cookie.txt").write_text("ok", encoding="utf-8")
+    (target_dir / "pc_tracer.db").write_bytes(b"existing-db")
+
+    migrated = migrate_legacy_user_data(legacy_dir, target_dir)
+    assert "pc_config.json" in migrated
+    assert "social_browser_profile" in migrated
+    assert "pc_tracer.db" not in migrated
+    assert (target_dir / "pc_tracer.db").read_bytes() == b"existing-db"
+    assert (legacy_dir / "pc_config.json").is_file()
+    import json as _json
+    cfg_data = _json.loads((target_dir / "pc_config.json").read_text(encoding="utf-8"))
+    assert cfg_data["db_path"] == str(target_dir.resolve() / "pc_tracer.db")
 
 
 def _make_gradient_image(size: tuple[int, int] = (128, 128), reverse: bool = False) -> Image.Image:

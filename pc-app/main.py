@@ -18,7 +18,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from core.config import APP_DIR, RESOURCE_DIR
+from core.config import APP_DIR, RESOURCE_DIR, migrate_legacy_user_data
 from ui.main_window import AcgTracerPcWindow
 
 
@@ -61,6 +61,11 @@ def main() -> int:
         if "--smoke-test" in args:
             return _run_smoke_test(app)
 
+        if getattr(sys, "frozen", False):
+            exe_dir = Path(sys.executable).resolve().parent
+            if APP_DIR.resolve() != exe_dir and not (exe_dir.parent.parent / "pc_cli.py").is_file():
+                migrate_legacy_user_data(exe_dir, APP_DIR)
+
         cli_paths = [Path(arg) for arg in args if not arg.startswith("-") and Path(arg).exists()]
         win = AcgTracerPcWindow(auto_load_latest_history=not bool(cli_paths))
         if cli_paths:
@@ -72,6 +77,7 @@ def main() -> int:
     except Exception:
         err_text = traceback.format_exc()
         try:
+            APP_DIR.mkdir(parents=True, exist_ok=True)
             (APP_DIR / "pc_app_error.log").write_text(err_text, encoding="utf-8")
         except Exception:
             pass

@@ -30,4 +30,5 @@ pc-app/build/
 pc-app/dist/
 pc-app/dist_staging/
 pc-app/*.spec
+dist/
 
