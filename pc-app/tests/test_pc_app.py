@@ -1854,7 +1854,8 @@ def test_gui_notice_bar_preserves_progress_and_ascii2d_path_fallback(tmp_path):
 def test_chrome_bridge_executable_and_port_helpers(tmp_path):
     from core.engines import chrome_bridge
 
-    assert chrome_bridge.DEFAULT_CHROME_PROFILE_DIR.name == "ascii2d_chrome_profile"
+    assert chrome_bridge.DEFAULT_CHROME_PROFILE_DIR.name == "browser_profile"
+    assert chrome_bridge.DEFAULT_BROWSER_PROFILE_DIR.name == "browser_profile"
 
     # 显式路径优先，且必须真实存在
     fake = tmp_path / "chrome.exe"
@@ -1980,7 +1981,9 @@ def test_config_system_chrome_fields_roundtrip(tmp_path):
     assert cfg.use_system_chrome is True
     assert cfg.browser_executable == ""
     assert cfg.chrome_profile_dir == ""
-    assert cfg.resolved_chrome_profile_dir().name == "ascii2d_chrome_profile"
+    assert cfg.resolved_chrome_profile_dir().name == "browser_profile"
+    assert cfg.prefer_existing_cdp is True
+    assert cfg.cdp_endpoint_url == ""
 
     cfg.use_system_chrome = False
     cfg.browser_executable = str(tmp_path / "chrome.exe")
@@ -3090,6 +3093,420 @@ def test_main_window_minimum_size_and_compact_resize(tmp_path):
     win.resize(1240, 820)
     app.processEvents()
     assert win.width() == 1240 and win.height() == 820
+
+    win.close()
+    app.processEvents()
+
+
+def test_devtools_active_port_and_cdp_discovery(tmp_path):
+    from core.engines import chrome_bridge
+
+    # 1. Chrome 159 style: port + WebSocket path
+    chrome_dir = tmp_path / "chrome"
+    chrome_dir.mkdir()
+    chrome_file = chrome_dir / "DevToolsActivePort"
+    chrome_file.write_text("2529\n/devtools/browser/5bac9ec7-test\n", encoding="utf-8")
+    assert chrome_bridge.parse_devtools_active_port_file(chrome_file) == (
+        2529,
+        "/devtools/browser/5bac9ec7-test",
+    )
+
+    ep = chrome_bridge.discover_existing_cdp_endpoint(
+        active_port_files=[("Chrome", chrome_file)],
+        check_alive=False,
+    )
+    assert ep is not None
+    assert ep.endpoint_url == "ws://127.0.0.1:2529/devtools/browser/5bac9ec7-test"
+    assert ep.port == 2529
+    assert ep.browser_name == "Chrome"
+
+    # 2. Port-only DevToolsActivePort -> http:// endpoint
+    edge_dir = tmp_path / "edge"
+    edge_dir.mkdir()
+    edge_file = edge_dir / "DevToolsActivePort"
+    edge_file.write_text("9222\n", encoding="utf-8")
+    ep_edge = chrome_bridge.discover_existing_cdp_endpoint(
+        active_port_files=[("Edge", edge_file)],
+        check_alive=False,
+    )
+    assert ep_edge is not None
+    assert ep_edge.endpoint_url == "http://127.0.0.1:9222"
+    assert ep_edge.browser_name == "Edge"
+
+    # 3. Fallback when missing, malformed, or dead port
+    bad_file = tmp_path / "bad_port"
+    bad_file.write_text("abc\n", encoding="utf-8")
+    assert (
+        chrome_bridge.discover_existing_cdp_endpoint(
+            active_port_files=[("Missing", tmp_path / "missing"), ("Bad", bad_file)],
+            check_alive=False,
+        )
+        is None
+    )
+    dead_port = chrome_bridge._find_free_port()
+    dead_file = tmp_path / "dead_port"
+    dead_file.write_text(f"{dead_port}\n/devtools/browser/stale\n", encoding="utf-8")
+    assert (
+        chrome_bridge.discover_existing_cdp_endpoint(
+            active_port_files=[("Stale", dead_file)],
+            check_alive=True,
+            tcp_timeout=0.2,
+        )
+        is None
+    )
+
+    # 4. Manual endpoint normalization
+    assert chrome_bridge.normalize_cdp_endpoint("2529") == ("http://127.0.0.1:2529", "127.0.0.1", 2529)
+    assert chrome_bridge.normalize_cdp_endpoint("127.0.0.1:9333") == (
+        "http://127.0.0.1:9333",
+        "127.0.0.1",
+        9333,
+    )
+    assert chrome_bridge.normalize_cdp_endpoint("ws://127.0.0.1:2529/devtools/browser/x") == (
+        "ws://127.0.0.1:2529/devtools/browser/x",
+        "127.0.0.1",
+        2529,
+    )
+    assert chrome_bridge.normalize_cdp_endpoint("not://valid:port") == ("", "", 0)
+
+    # 5. Default candidate list includes Chrome and Edge on all OSes
+    labels = {lbl for lbl, _p in chrome_bridge.default_devtools_active_port_candidates()}
+    assert "Chrome" in labels and "Edge" in labels
+
+
+def test_external_cdp_close_guardrail_and_tab_isolation(tmp_path):
+    from core.engines import chrome_bridge
+    from core.engines.chrome_bridge import DevToolsEndpoint
+
+    events: list[str] = []
+
+    class FakePage:
+        def __init__(self, name: str):
+            self.name = name
+            self.closed = False
+            self.url = "about:blank"
+
+        def is_closed(self) -> bool:
+            return self.closed
+
+        async def goto(self, url: str, **_kwargs):
+            self.url = url
+            events.append(f"goto:{self.name}:{url}")
+
+        async def close(self):
+            self.closed = True
+            events.append(f"close_page:{self.name}")
+
+    user_tab = FakePage("user_existing_tab")
+    created_tabs: list[FakePage] = []
+
+    class FakeContext:
+        pages = [user_tab]
+
+        async def new_page(self):
+            p = FakePage(f"owned_{len(created_tabs)}")
+            created_tabs.append(p)
+            events.append(f"new_page:{p.name}")
+            return p
+
+        async def close(self):
+            events.append("CLOSE_CONTEXT_FORBIDDEN")
+
+    class FakeBrowser:
+        contexts = [FakeContext()]
+
+        async def close(self):
+            events.append("CLOSE_BROWSER_FORBIDDEN")
+
+    class FakeChromium:
+        async def connect_over_cdp(self, url: str, timeout: int = 12000):
+            events.append(f"connect:{url}")
+            return FakeBrowser()
+
+    fake_pw = SimpleNamespace(chromium=FakeChromium())
+    fake_ep = DevToolsEndpoint(
+        endpoint_url="ws://127.0.0.1:2529/devtools/browser/test",
+        port=2529,
+        ws_path="/devtools/browser/test",
+        source="Chrome (DevToolsActivePort)",
+        browser_name="Chrome",
+        reachable=True,
+    )
+
+    async def _run():
+        with patch.object(chrome_bridge, "discover_existing_cdp_endpoint", return_value=fake_ep):
+            bridge = await chrome_bridge.attach_existing_cdp_browser(
+                fake_pw,
+                create_new_tab=True,
+                start_url="https://ascii2d.net/",
+            )
+            assert bridge is not None
+            assert bridge.attached_external is True
+            assert bridge.owned_page is True
+            assert bridge.page is created_tabs[0]
+            # stop() must be a no-op for external browsers
+            bridge.stop()
+            await bridge.close_session()
+
+    asyncio.run(_run())
+    assert user_tab.closed is False
+    assert created_tabs[0].closed is True
+    assert "CLOSE_BROWSER_FORBIDDEN" not in events
+    assert "CLOSE_CONTEXT_FORBIDDEN" not in events
+    assert "close_page:owned_0" in events
+
+    # Also verify PlaywrightFallbackSearcher reuses external CDP tab without closing browser
+    search_events: list[str] = []
+
+    class SearchPage:
+        def __init__(self, name: str):
+            self.name = name
+            self.url = "https://lens.google.com/"
+            self.closed = False
+
+        def is_closed(self) -> bool:
+            return self.closed
+
+        async def route(self, *_args, **_kwargs):
+            return None
+
+        async def goto(self, url: str, **_kwargs):
+            self.url = url
+
+        async def set_input_files(self, *_args, **_kwargs):
+            return None
+
+        def expect_navigation(self, **_kwargs):
+            class _Ctx:
+                async def __aenter__(self_inner):
+                    return None
+
+                async def __aexit__(self_inner, *_exc):
+                    return None
+
+            return _Ctx()
+
+        async def evaluate(self, script: str):
+            if "document.querySelectorAll" in script:
+                return [{"title": "Hit", "url": "https://www.pixiv.net/artworks/123"}]
+            return None
+
+        async def wait_for_load_state(self, *_args, **_kwargs):
+            return None
+
+        async def wait_for_timeout(self, *_args, **_kwargs):
+            return None
+
+        async def close(self):
+            self.closed = True
+            search_events.append(f"close_page:{self.name}")
+
+    owned_search_pages: list[SearchPage] = []
+
+    class SearchContext:
+        pages = [user_tab]
+
+        async def new_page(self):
+            p = SearchPage(f"search_{len(owned_search_pages)}")
+            owned_search_pages.append(p)
+            return p
+
+        async def close(self):
+            search_events.append("CLOSE_CONTEXT_FORBIDDEN")
+
+    class SearchBrowser:
+        contexts = [SearchContext()]
+
+        async def close(self):
+            search_events.append("CLOSE_BROWSER_FORBIDDEN")
+
+    class FakePwInstance:
+        async def stop(self):
+            search_events.append("pw_stop")
+
+    class FakeAsyncPw:
+        async def start(self):
+            return FakePwInstance()
+
+    fake_ext_bridge = chrome_bridge.ChromeDevToolsBridge(
+        browser=SearchBrowser(),
+        context=SearchContext(),
+        page=None,
+        port=2529,
+        executable="",
+        profile_dir=tmp_path,
+        attached_external=True,
+        owned_page=False,
+        source="Chrome (DevToolsActivePort)",
+    )
+
+    img = _make_png(tmp_path / "lens.png", size=(100, 100))
+
+    async def _run_search():
+        with (
+            patch("core.engines.browser_engines.async_playwright", return_value=FakeAsyncPw()),
+            patch("core.engines.browser_engines.attach_existing_cdp_browser", return_value=fake_ext_bridge),
+        ):
+            async with PlaywrightFallbackSearcher(prefer_existing_cdp=True) as searcher:
+                hits = await searcher.search_google_lens(img)
+                assert len(hits) == 1
+                assert hits[0].engine == "GoogleLens"
+
+    asyncio.run(_run_search())
+    assert owned_search_pages[0].closed is True
+    assert user_tab.closed is False
+    assert "CLOSE_BROWSER_FORBIDDEN" not in search_events
+    assert "CLOSE_CONTEXT_FORBIDDEN" not in search_events
+
+
+def test_login_via_browser_reuses_existing_cdp_cookies():
+    import threading
+    from core import social_accounts
+    from core.engines.chrome_bridge import ChromeDevToolsBridge
+
+    opened_tabs = 0
+    closed_browser = False
+
+    class CookieContext:
+        pages = []
+
+        async def cookies(self, _urls):
+            return [
+                {"name": "PHPSESSID", "value": "12345_existing_token", "domain": ".pixiv.net"},
+                {"name": "auth_token", "value": "x_auth", "domain": ".x.com"},
+                {"name": "ct0", "value": "x_ct0", "domain": ".x.com"},
+            ]
+
+        async def new_page(self):
+            nonlocal opened_tabs
+            opened_tabs += 1
+            raise AssertionError("Should not open a login tab when valid cookies already exist")
+
+    class CookieBrowser:
+        async def close(self):
+            nonlocal closed_browser
+            closed_browser = True
+
+    class FakePwCtx:
+        async def __aenter__(self):
+            return SimpleNamespace()
+
+        async def __aexit__(self, *_exc):
+            return None
+
+    fake_bridge = ChromeDevToolsBridge(
+        browser=CookieBrowser(),
+        context=CookieContext(),
+        page=None,
+        port=2529,
+        executable="",
+        profile_dir=Path("."),
+        attached_external=True,
+        owned_page=False,
+        source="Chrome (DevToolsActivePort)",
+    )
+
+    async def _fake_verify(sess: str, proxy_url: str = ""):
+        return {"user_id": "12345", "user_name": "DemoUser", "phpsessid": sess}
+
+    async def _run():
+        with (
+            patch("playwright.async_api.async_playwright", return_value=FakePwCtx()),
+            patch.object(social_accounts, "open_unified_browser_session", return_value=fake_bridge),
+            patch.object(social_accounts, "verify_pixiv_login", side_effect=_fake_verify),
+        ):
+            r_pixiv = await social_accounts.login_via_browser(
+                "pixiv", "", threading.Event(), threading.Event()
+            )
+            r_x = await social_accounts.login_via_browser(
+                "x", "", threading.Event(), threading.Event()
+            )
+            return r_pixiv, r_x
+
+    res_pixiv, res_x = asyncio.run(_run())
+    assert res_pixiv["ok"] is True and res_pixiv["reused_existing"] is True
+    assert res_pixiv["user_name"] == "DemoUser"
+    assert res_x["ok"] is True and res_x["reused_existing"] is True
+    assert opened_tabs == 0
+    assert closed_browser is False
+
+
+def test_social_ui_groupbox_label_clipping_and_button_split(tmp_path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QGroupBox
+    from ui.main_window import AcgTracerPcWindow
+
+    app = QApplication.instance() or QApplication([])
+    cfg = PcTracerConfig(db_path=str(tmp_path / "social_ui.db"))
+    win = AcgTracerPcWindow(config=cfg, auto_refresh_orca=False, auto_load_latest_history=False)
+    win.pixiv_account_status_label.setText("⚪ 未登录（仅用于检测关注状态与一键关注）")
+    win.x_account_status_label.setText("⚪ 未登录（点右侧在本地浏览器登录）")
+    win.resize(1240, 820)
+    win.show()
+    win.tabs.setCurrentIndex(2)
+    app.processEvents()
+
+    # 1. No QGroupBox title contains unescaped '&' (which Qt swallows as mnemonic)
+    for gb in win.findChildren(QGroupBox):
+        title = gb.title()
+        stripped = title.replace("&&", "")
+        assert "&" not in stripped, f"QGroupBox title has unescaped &: {title!r}"
+
+    # 2. Pixiv status label expands with panel and is never vertically clipped (normal & long wrapped text)
+    for txt in (
+        "⚪ 未登录（仅用于检测关注状态与一键关注）",
+        "⚪ 未登录（仅用于检测关注状态与一键关注，登录态仅保存于本机浏览器配置目录中，绝不上传至任何第三方服务器或远端存储）",
+    ):
+        win.pixiv_account_status_label.setText(txt)
+        for w, h in ((1240, 820), (860, 560)):
+            win.resize(w, h)
+            app.processEvents()
+            lbl = win.pixiv_account_status_label
+            needed = lbl.heightForWidth(max(1, lbl.width()))
+            assert lbl.width() >= 400, f"Pixiv status label unexpectedly narrow at {w}x{h}: {lbl.width()}"
+            assert lbl.height() >= needed, (
+                f"Pixiv status label clipped at {w}x{h}: height={lbl.height()} < hfw={needed} (width={lbl.width()})"
+            )
+
+    # 3. Settings browser-reuse controls exist and sync
+    assert hasattr(win, "chk_prefer_existing_cdp")
+    assert hasattr(win, "cdp_endpoint_edit")
+    assert hasattr(win, "btn_detect_cdp")
+    assert win.chk_prefer_existing_cdp.isChecked() is True
+    win.cdp_endpoint_edit.setText("127.0.0.1:2529")
+    win._sync_settings_to_config(include_orca=False)
+    assert win.config.cdp_endpoint_url == "127.0.0.1:2529"
+
+    # 4. Split Pixiv vs X login confirm/cancel buttons appear ONLY under the active platform
+    class DummyLoginWorker:
+        def __init__(self, **_kwargs):
+            self.done_signal = SimpleNamespace(connect=lambda _cb: None)
+
+        def isRunning(self) -> bool:
+            return False
+
+        def start(self) -> None:
+            return None
+
+    with patch("ui.main_window.SocialBrowserLoginThread", DummyLoginWorker):
+        win._start_social_browser_login("pixiv")
+        app.processEvents()
+        assert not win.btn_pixiv_login_confirm.isHidden()
+        assert not win.btn_pixiv_login_cancel.isHidden()
+        assert win.btn_x_login_confirm.isHidden()
+        assert win.btn_x_login_cancel.isHidden()
+
+        win._on_social_browser_login_done({"ok": False, "cancelled": True})
+        app.processEvents()
+        assert win.btn_pixiv_login_confirm.isHidden()
+        assert win.btn_x_login_confirm.isHidden()
+
+        win._start_social_browser_login("x")
+        app.processEvents()
+        assert win.btn_pixiv_login_confirm.isHidden()
+        assert win.btn_pixiv_login_cancel.isHidden()
+        assert not win.btn_x_login_confirm.isHidden()
+        assert not win.btn_x_login_cancel.isHidden()
 
     win.close()
     app.processEvents()

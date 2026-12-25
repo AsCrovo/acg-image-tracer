@@ -14,11 +14,17 @@ from typing import Any
 import httpx
 
 from .config import APP_DIR
+from .engines.chrome_bridge import (
+    DEFAULT_BROWSER_PROFILE_DIR,
+    attach_existing_cdp_browser,
+    open_unified_browser_session,
+)
 from .engines.fast_engines import USER_AGENT
 
 logger = logging.getLogger(__name__)
 
-SOCIAL_PROFILE_DIR = APP_DIR / "social_browser_profile"
+SOCIAL_PROFILE_DIR = DEFAULT_BROWSER_PROFILE_DIR
+_LEGACY_SOCIAL_PROFILE_DIR = APP_DIR / "social_browser_profile"
 
 _PHPSESSID_PAIR_RE = re.compile(r"(?:^|[;\s])PHPSESSID=([^;\s]+)", re.IGNORECASE)
 _UID_PREFIX_RE = re.compile(r"^(\d+)_")
@@ -537,18 +543,27 @@ async def set_pixiv_follow(user_id: str, follow: bool, phpsessid: str, proxy_url
 
 
 def has_saved_x_profile_session() -> bool:
-    """Return True when the local persistent social browser directory exists."""
-    return SOCIAL_PROFILE_DIR.exists() and any(SOCIAL_PROFILE_DIR.iterdir())
+    """Return True when a local persistent browser profile directory (unified or legacy) exists."""
+    for d in (SOCIAL_PROFILE_DIR, _LEGACY_SOCIAL_PROFILE_DIR):
+        if d.exists() and any(d.iterdir()):
+            return True
+    return False
 
 
 def clear_x_profile_session() -> None:
-    """Clear the local persistent Playwright social browser profile."""
-    if SOCIAL_PROFILE_DIR.exists():
-        shutil.rmtree(SOCIAL_PROFILE_DIR, ignore_errors=True)
+    """Clear only legacy isolated social profile; preserve unified browser_profile for Pixiv/Ascii2d."""
+    if _LEGACY_SOCIAL_PROFILE_DIR.exists():
+        shutil.rmtree(_LEGACY_SOCIAL_PROFILE_DIR, ignore_errors=True)
 
 
-async def _launch_persistent_social_context(pw: Any, proxy_url: str, headless: bool) -> Any:
-    SOCIAL_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+async def _launch_persistent_social_context(
+    pw: Any,
+    proxy_url: str,
+    headless: bool,
+    profile_dir: Path | str | None = None,
+) -> Any:
+    target_dir = Path(profile_dir).expanduser() if profile_dir else SOCIAL_PROFILE_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
     proxy_cfg = {"server": proxy_url.strip()} if proxy_url.strip() else None
     attempts = [
         ("chromium", {"channel": "chrome", "headless": headless, "proxy": proxy_cfg}),
@@ -560,10 +575,39 @@ async def _launch_persistent_social_context(pw: Any, proxy_url: str, headless: b
         clean_opts = {k: v for k, v in opts.items() if v is not None}
         try:
             launcher = getattr(pw, eng)
-            return await launcher.launch_persistent_context(str(SOCIAL_PROFILE_DIR), **clean_opts)
+            return await launcher.launch_persistent_context(str(target_dir), **clean_opts)
         except Exception as exc:
             errors.append(f"{eng}: {exc}")
     raise RuntimeError("未能启动本地浏览器: " + " | ".join(errors))
+
+
+_SOCIAL_COOKIE_URLS = [
+    "https://www.pixiv.net",
+    "https://accounts.pixiv.net",
+    "https://x.com",
+    "https://twitter.com",
+]
+
+
+async def _try_extract_social_login_from_cookies(
+    platform: str,
+    cookies: list[dict[str, Any]],
+    proxy_url: str,
+) -> dict[str, Any] | None:
+    """Check whether cookies already contain valid login credentials for the platform."""
+    if platform == "pixiv":
+        sess = select_best_pixiv_phpsessid(cookies)
+        if not sess:
+            return None
+        try:
+            verified = await verify_pixiv_login(sess, proxy_url=proxy_url)
+            return {"ok": True, "platform": "pixiv", **verified}
+        except Exception:
+            return None
+    names = {c.get("name"): c.get("value") for c in cookies if c.get("value")}
+    if names.get("auth_token") and names.get("ct0"):
+        return {"ok": True, "platform": "x", "x_logged_in": True}
+    return None
 
 
 async def login_via_browser(
@@ -571,31 +615,105 @@ async def login_via_browser(
     proxy_url: str,
     wait_event: threading.Event,
     cancel_event: threading.Event,
+    *,
+    prefer_existing_cdp: bool = True,
+    cdp_endpoint_url: str = "",
+    browser_executable: str = "",
+    profile_dir: Path | str | None = None,
+    use_system_chrome: bool = True,
 ) -> dict[str, Any]:
-    """Open a visible browser for genuine user login to Pixiv or X and capture session status."""
+    """Reuse existing Chrome/Edge CDP (or unified profile) to capture Pixiv or X login session.
+
+    When attached to an existing browser:
+    - Inspects ``context.cookies()`` first; if valid login cookies already exist, returns immediately
+      without even opening a tab.
+    - Otherwise opens a single tab we own, and closes ONLY that tab when done (never closing the
+      user's browser or affecting existing tabs).
+    """
     from playwright.async_api import async_playwright
 
     target_url = "https://accounts.pixiv.net/login" if platform == "pixiv" else "https://x.com/i/flow/login"
+    resolved_profile = Path(profile_dir).expanduser() if profile_dir else SOCIAL_PROFILE_DIR
+
     async with async_playwright() as pw:
-        ctx = await _launch_persistent_social_context(pw, proxy_url=proxy_url, headless=False)
+        bridge = None
+        fallback_ctx = None
         try:
-            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            if prefer_existing_cdp or use_system_chrome:
+                try:
+                    bridge = await open_unified_browser_session(
+                        pw,
+                        profile_dir=resolved_profile,
+                        proxy_url=proxy_url,
+                        executable=browser_executable,
+                        start_url="",
+                        prefer_existing_cdp=prefer_existing_cdp,
+                        cdp_endpoint_url=cdp_endpoint_url,
+                        create_new_tab=False,
+                        allow_managed_fallback=use_system_chrome,
+                    )
+                except Exception as exc:
+                    logger.debug("统一浏览器会话启动失败，回退至 Playwright persistent context: %s", exc)
+                    bridge = None
+
+            if bridge is not None:
+                # 1) Fast path: check existing cookies before even opening a login tab
+                existing_cookies = await bridge.context.cookies(_SOCIAL_COOKIE_URLS)
+                reused = await _try_extract_social_login_from_cookies(platform, existing_cookies, proxy_url)
+                if reused is not None:
+                    reused["reused_existing"] = True
+                    reused["source"] = bridge.source
+                    return reused
+
+                # 2) Need interactive login: open our own tab (never hijack user's active tab)
+                if bridge.page is None or bridge.attached_external:
+                    page = await bridge.context.new_page()
+                    bridge.page = page
+                    bridge.owned_page = True
+                else:
+                    page = bridge.page
+                await page.goto(target_url, wait_until="domcontentloaded", timeout=30_000)
+                try:
+                    await page.bring_to_front()
+                except Exception:
+                    pass
+
+                while not cancel_event.is_set():
+                    if wait_event.is_set():
+                        cookies = await bridge.context.cookies(_SOCIAL_COOKIE_URLS)
+                        if platform == "pixiv":
+                            sess = select_best_pixiv_phpsessid(cookies)
+                            if not sess:
+                                wait_event.clear()
+                                raise RuntimeError(
+                                    "未检测到已登录的 Pixiv PHPSESSID，请确认浏览器已完成登录并进入 pixiv.net 后再点击保存"
+                                )
+                            verified = await verify_pixiv_login(sess, proxy_url=proxy_url)
+                            return {"ok": True, "platform": "pixiv", "source": bridge.source, **verified}
+                        names = {c.get("name"): c.get("value") for c in cookies if c.get("value")}
+                        if not (names.get("auth_token") and names.get("ct0")):
+                            wait_event.clear()
+                            raise RuntimeError("未检测到 X 登录 Cookie，请确认已完成登录")
+                        return {"ok": True, "platform": "x", "x_logged_in": True, "source": bridge.source}
+                    await asyncio.sleep(0.35)
+                return {"ok": False, "cancelled": True}
+
+            # Fallback when no Chrome/Edge CDP or executable is available (e.g. Playwright Firefox only)
+            fallback_ctx = await _launch_persistent_social_context(
+                pw, proxy_url=proxy_url, headless=False, profile_dir=resolved_profile
+            )
+            page = fallback_ctx.pages[0] if fallback_ctx.pages else await fallback_ctx.new_page()
             await page.goto(target_url, wait_until="domcontentloaded", timeout=30_000)
             while not cancel_event.is_set():
                 if wait_event.is_set():
-                    cookies = await ctx.cookies(
-                        [
-                            "https://www.pixiv.net",
-                            "https://accounts.pixiv.net",
-                            "https://x.com",
-                            "https://twitter.com",
-                        ]
-                    )
+                    cookies = await fallback_ctx.cookies(_SOCIAL_COOKIE_URLS)
                     if platform == "pixiv":
                         sess = select_best_pixiv_phpsessid(cookies)
                         if not sess:
                             wait_event.clear()
-                            raise RuntimeError("未检测到已登录的 Pixiv PHPSESSID，请确认浏览器已完成登录并进入 pixiv.net 后再点击保存")
+                            raise RuntimeError(
+                                "未检测到已登录的 Pixiv PHPSESSID，请确认浏览器已完成登录并进入 pixiv.net 后再点击保存"
+                            )
                         verified = await verify_pixiv_login(sess, proxy_url=proxy_url)
                         return {"ok": True, "platform": "pixiv", **verified}
                     names = {c.get("name"): c.get("value") for c in cookies if c.get("value")}
@@ -606,7 +724,10 @@ async def login_via_browser(
                 await asyncio.sleep(0.35)
             return {"ok": False, "cancelled": True}
         finally:
-            await ctx.close()
+            if bridge is not None:
+                await bridge.close_session()
+            if fallback_ctx is not None:
+                await fallback_ctx.close()
 
 
 _X_PROBE_JS = """
@@ -630,19 +751,42 @@ async def x_check_or_toggle_follow(
     action: str = "check",
     proxy_url: str = "",
     headless: bool = True,
+    *,
+    prefer_existing_cdp: bool = True,
+    cdp_endpoint_url: str = "",
+    browser_executable: str = "",
+    profile_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Use the saved persistent Playwright X browser profile to check or click Follow/Unfollow."""
+    """Check or toggle X Follow/Unfollow via existing CDP browser (own tab only) or unified profile."""
     from playwright.async_api import async_playwright
 
     clean = (handle or "").strip().lstrip("@")
     if not clean:
         return {"state": "error", "detail": "缺少 X 账号 Handle"}
 
+    resolved_profile = Path(profile_dir).expanduser() if profile_dir else SOCIAL_PROFILE_DIR
+
     async with async_playwright() as pw:
-        ctx = await _launch_persistent_social_context(pw, proxy_url=proxy_url, headless=headless)
+        bridge = None
+        fallback_ctx = None
         try:
-            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-            await page.goto(f"https://x.com/{clean}", wait_until="domcontentloaded", timeout=25_000)
+            if prefer_existing_cdp:
+                bridge = await attach_existing_cdp_browser(
+                    pw,
+                    explicit_endpoint=cdp_endpoint_url,
+                    create_new_tab=True,
+                    start_url=f"https://x.com/{clean}",
+                    profile_dir=resolved_profile,
+                )
+            if bridge is not None:
+                page = bridge.page
+            else:
+                fallback_ctx = await _launch_persistent_social_context(
+                    pw, proxy_url=proxy_url, headless=headless, profile_dir=resolved_profile
+                )
+                page = fallback_ctx.pages[0] if fallback_ctx.pages else await fallback_ctx.new_page()
+                await page.goto(f"https://x.com/{clean}", wait_until="domcontentloaded", timeout=25_000)
+
             probe: dict[str, Any] = {"status": "loading"}
             for _ in range(18):
                 await asyncio.sleep(0.65)
@@ -682,4 +826,7 @@ async def x_check_or_toggle_follow(
                     return {"state": expected, "detail": clean}
             return {"state": "need_interaction", "detail": "未确认 X 状态更新"}
         finally:
-            await ctx.close()
+            if bridge is not None:
+                await bridge.close_session()
+            if fallback_ctx is not None:
+                await fallback_ctx.close()

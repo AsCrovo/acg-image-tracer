@@ -16,7 +16,12 @@ from playwright.async_api import Browser, Playwright, async_playwright
 
 from ..config import APP_DIR
 from ..verifier import classify_thumbnail_match
-from .chrome_bridge import open_system_chrome
+from .chrome_bridge import (
+    DEFAULT_BROWSER_PROFILE_DIR,
+    attach_existing_cdp_browser,
+    open_system_chrome,
+    open_unified_browser_session,
+)
 from .fast_engines import (
     EngineHit,
     EngineRateLimitedError,
@@ -27,7 +32,7 @@ from .fast_engines import (
 logger = logging.getLogger(__name__)
 
 HumanVerifyCallback = Callable[[str, str], Awaitable[bool]]
-ASCII2D_PROFILE_DIR = APP_DIR / "ascii2d_browser_profile"
+ASCII2D_PROFILE_DIR = DEFAULT_BROWSER_PROFILE_DIR
 HUMAN_VERIFY_TIMEOUT_SEC = 300.0
 
 
@@ -113,6 +118,8 @@ class PlaywrightFallbackSearcher:
         browser_executable: str = "",
         profile_dir: Path | str | None = None,
         human_verify_timeout_sec: float = HUMAN_VERIFY_TIMEOUT_SEC,
+        prefer_existing_cdp: bool = True,
+        cdp_endpoint_url: str = "",
     ) -> None:
         self.proxy_url = proxy_url.strip()
         self.headless = headless
@@ -123,14 +130,29 @@ class PlaywrightFallbackSearcher:
         self.browser_executable = (browser_executable or "").strip()
         self.profile_dir = Path(profile_dir) if profile_dir else ASCII2D_PROFILE_DIR
         self.human_verify_timeout_sec = float(human_verify_timeout_sec)
+        self.prefer_existing_cdp = prefer_existing_cdp
+        self.cdp_endpoint_url = (cdp_endpoint_url or "").strip()
         self._pw: Playwright | None = None
         self._browser: Browser | None = None
+        self._external_bridge: Any = None
         self._ascii2d_ctx: Any = None
         self._ascii2d_page: Any = None
         self._ascii2d_bridge: Any = None
 
     async def __aenter__(self) -> PlaywrightFallbackSearcher:
         self._pw = await async_playwright().start()
+        if self.prefer_existing_cdp:
+            ext = await attach_existing_cdp_browser(
+                self._pw,
+                explicit_endpoint=self.cdp_endpoint_url,
+                create_new_tab=False,
+                profile_dir=self.profile_dir,
+            )
+            if ext is not None:
+                self._external_bridge = ext
+                logger.debug("已复用已有浏览器 CDP (%s)", ext.source)
+                return self
+
         if not self.launch_main_browser:
             return self
         launch_errors: list[str] = []
@@ -156,13 +178,23 @@ class PlaywrightFallbackSearcher:
 
     async def __aexit__(self, *_args: Any) -> None:
         if self._ascii2d_bridge is not None:
-            # Only closes the browser when we launched it; a pre-existing user
-            # window is merely detached from.
+            # Closes ONLY our owned tab when attached to an external user browser;
+            # terminates the browser only when we spawned it ourselves.
             with suppress(Exception):
-                self._ascii2d_bridge.stop()
+                await self._ascii2d_bridge.close_session()
             self._ascii2d_bridge = None
             self._ascii2d_ctx = None
             self._ascii2d_page = None
+        if self._ascii2d_page is not None and self._external_bridge is not None:
+            with suppress(Exception):
+                if not self._ascii2d_page.is_closed():
+                    await self._ascii2d_page.close()
+            self._ascii2d_page = None
+        if self._external_bridge is not None:
+            # NEVER close user's external browser or default context!
+            with suppress(Exception):
+                await self._external_bridge.close_session()
+            self._external_bridge = None
         if self._ascii2d_ctx is not None:
             with suppress(Exception):
                 await asyncio.wait_for(self._ascii2d_ctx.close(), timeout=10.0)
@@ -188,7 +220,19 @@ class PlaywrightFallbackSearcher:
         if self._pw is None:
             raise RuntimeError("Playwright 尚未初始化")
 
-        if self.use_system_chrome:
+        if self._external_bridge is not None:
+            page = await self._external_bridge.context.new_page()
+            self._ascii2d_page = page
+            try:
+                await page.goto("https://ascii2d.net/", wait_until="domcontentloaded", timeout=30_000)
+            except Exception as exc:
+                logger.debug("已有浏览器新标签打开 ascii2d 失败: %s", exc)
+            if self.on_human_verify is not None:
+                with suppress(Exception):
+                    await page.bring_to_front()
+            return self._ascii2d_page
+
+        if self.use_system_chrome or self.prefer_existing_cdp:
             bridge, bridge_error = await self._open_system_chrome_bridge()
             if bridge is not None:
                 self._ascii2d_bridge = bridge
@@ -196,7 +240,7 @@ class PlaywrightFallbackSearcher:
                 return self._ascii2d_page
             logger.debug("系统 Chrome 桥接不可用，回退到 Playwright 内置浏览器: %s", bridge_error)
 
-        ASCII2D_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+        self.profile_dir.mkdir(parents=True, exist_ok=True)
         proxy_cfg = {"server": self.proxy_url} if self.proxy_url else None
         attempts = [
             ("chromium", {"channel": "chrome", "headless": False, "proxy": proxy_cfg, "locale": "ja-JP"}),
@@ -208,7 +252,7 @@ class PlaywrightFallbackSearcher:
             clean_opts = {k: v for k, v in opts.items() if v is not None}
             try:
                 launcher = getattr(self._pw, eng)
-                self._ascii2d_ctx = await launcher.launch_persistent_context(str(ASCII2D_PROFILE_DIR), **clean_opts)
+                self._ascii2d_ctx = await launcher.launch_persistent_context(str(self.profile_dir), **clean_opts)
                 self._ascii2d_page = self._ascii2d_ctx.pages[0] if self._ascii2d_ctx.pages else await self._ascii2d_ctx.new_page()
                 return self._ascii2d_page
             except Exception as exc:
@@ -216,22 +260,24 @@ class PlaywrightFallbackSearcher:
         raise RuntimeError("未能启动 Ascii2d 浏览器窗口: " + " | ".join(errors))
 
     async def _open_system_chrome_bridge(self) -> tuple[Any | None, str]:
-        """Attach to the user's real Chrome/Edge through CDP (no headless flag, no sandbox bypass)."""
+        """Attach to existing remote-debugging Chrome/Edge or launch our unified real Chrome profile."""
         if self._pw is None:
             return None, "Playwright 尚未初始化"
         try:
-            bridge = await open_system_chrome(
+            bridge = await open_unified_browser_session(
                 self._pw,
                 profile_dir=self.profile_dir,
                 proxy_url=self.proxy_url,
                 executable=self.browser_executable,
                 start_url="https://ascii2d.net/",
+                prefer_existing_cdp=self.prefer_existing_cdp,
+                cdp_endpoint_url=self.cdp_endpoint_url,
+                create_new_tab=True,
+                allow_managed_fallback=self.use_system_chrome,
             )
         except Exception as exc:
             return None, str(exc)
         if self.on_human_verify is not None:
-            # Fresh windows are focused once so the user sees where to verify;
-            # this is a visibility nicety, not an automation of the challenge.
             with suppress(Exception):
                 await bridge.page.bring_to_front()
         return bridge, ""
@@ -491,12 +537,22 @@ class PlaywrightFallbackSearcher:
             logger.debug("Playwright Ascii2d search failed for %s: %s", image_path.name, exc)
             return []
 
-    async def search_google_lens(self, image_path: Path, limit: int = 5) -> list[EngineHit]:
+    async def _open_search_tab(self, locale: str) -> tuple[Any, Any, bool]:
+        """Open an isolated tab (reusing user's CDP browser if attached) and return ``(ctx, page, close_ctx)``."""
+        if self._external_bridge is not None:
+            page = await self._external_bridge.context.new_page()
+            return self._external_bridge.context, page, False
         if self._browser is None:
+            raise RuntimeError("无可用浏览器实例")
+        ctx = await self._browser.new_context(locale=locale)
+        page = await ctx.new_page()
+        return ctx, page, True
+
+    async def search_google_lens(self, image_path: Path, limit: int = 5) -> list[EngineHit]:
+        if self._browser is None and self._external_bridge is None:
             return []
         img_bytes = prepare_upload_jpeg(image_path, max_side=1280, quality=86)
-        ctx = await self._browser.new_context(locale="zh-CN")
-        page = await ctx.new_page()
+        ctx, page, close_ctx = await self._open_search_tab("zh-CN")
         try:
             async def _serve_bootstrap(route):
                 await route.fulfill(
@@ -559,14 +615,17 @@ class PlaywrightFallbackSearcher:
             logger.debug("Playwright Google Lens search failed for %s: %s", image_path.name, exc)
             return []
         finally:
-            await ctx.close()
+            if close_ctx:
+                await ctx.close()
+            else:
+                with suppress(Exception):
+                    await page.close()
 
     async def search_yandex(self, image_path: Path, limit: int = 5) -> list[EngineHit]:
-        if self._browser is None:
+        if self._browser is None and self._external_bridge is None:
             return []
         img_bytes = prepare_upload_jpeg(image_path, max_side=1280, quality=86)
-        ctx = await self._browser.new_context(locale="en-US")
-        page = await ctx.new_page()
+        ctx, page, close_ctx = await self._open_search_tab("en-US")
         try:
             async def _serve_bootstrap(route):
                 await route.fulfill(
@@ -632,4 +691,8 @@ class PlaywrightFallbackSearcher:
             logger.debug("Playwright Yandex search failed for %s: %s", image_path.name, exc)
             return []
         finally:
-            await ctx.close()
+            if close_ctx:
+                await ctx.close()
+            else:
+                with suppress(Exception):
+                    await page.close()

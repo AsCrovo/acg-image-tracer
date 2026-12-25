@@ -77,6 +77,7 @@ from core.engines.browser_engines import (
     PlaywrightFallbackSearcher,
     wait_human_verify_event,
 )
+from core.engines.chrome_bridge import format_cdp_probe_summary
 from core.engines.fast_engines import EngineHit, EngineRateLimitedError
 from core.filename_parser import enrich_booru_post_url
 from core.hd_fetcher import HdDownloadResult, download_hd_image, resolve_hd_image_info
@@ -704,6 +705,8 @@ class SingleAscii2dThread(QThread):
         use_system_chrome: bool = True,
         browser_executable: str = "",
         profile_dir: Path | str | None = None,
+        prefer_existing_cdp: bool = True,
+        cdp_endpoint_url: str = "",
         human_verify_timeout_sec: float = HUMAN_VERIFY_TIMEOUT_SEC,
     ) -> None:
         super().__init__()
@@ -716,6 +719,8 @@ class SingleAscii2dThread(QThread):
         self._use_system_chrome = use_system_chrome
         self._browser_executable = browser_executable
         self._profile_dir = profile_dir
+        self._prefer_existing_cdp = prefer_existing_cdp
+        self._cdp_endpoint_url = cdp_endpoint_url
         self._human_verify_timeout_sec = float(human_verify_timeout_sec)
         self._verify_event = threading.Event()
         self._verify_continue = False
@@ -764,6 +769,8 @@ class SingleAscii2dThread(QThread):
                 use_system_chrome=self._use_system_chrome,
                 browser_executable=self._browser_executable,
                 profile_dir=self._profile_dir,
+                prefer_existing_cdp=self._prefer_existing_cdp,
+                cdp_endpoint_url=self._cdp_endpoint_url,
                 human_verify_timeout_sec=self._human_verify_timeout_sec,
             ) as searcher:
                 hits = await searcher.search_ascii2d(
@@ -960,12 +967,20 @@ class SocialActionThread(QThread):
         target: dict[str, str],
         pixiv_phpsessid: str,
         proxy_url: str,
+        prefer_existing_cdp: bool = True,
+        cdp_endpoint_url: str = "",
+        browser_executable: str = "",
+        profile_dir: Path | str | None = None,
     ) -> None:
         super().__init__()
         self._action = action
         self._target = dict(target)
         self._phpsessid = pixiv_phpsessid
         self._proxy_url = proxy_url
+        self._prefer_existing_cdp = prefer_existing_cdp
+        self._cdp_endpoint_url = cdp_endpoint_url
+        self._browser_executable = browser_executable
+        self._profile_dir = profile_dir
 
     def run(self) -> None:
         cache_key = str(self._target.get("cache_key") or "")
@@ -1008,6 +1023,10 @@ class SocialActionThread(QThread):
                 action=self._action,
                 proxy_url=self._proxy_url,
                 headless=True,
+                prefer_existing_cdp=self._prefer_existing_cdp,
+                cdp_endpoint_url=self._cdp_endpoint_url,
+                browser_executable=self._browser_executable,
+                profile_dir=self._profile_dir,
             )
             return {**res, "account_id": handle}
 
@@ -1028,12 +1047,22 @@ class SocialBrowserLoginThread(QThread):
         proxy_url: str,
         wait_event: threading.Event,
         cancel_event: threading.Event,
+        prefer_existing_cdp: bool = True,
+        cdp_endpoint_url: str = "",
+        browser_executable: str = "",
+        profile_dir: Path | str | None = None,
+        use_system_chrome: bool = True,
     ) -> None:
         super().__init__()
         self._platform = platform
         self._proxy_url = proxy_url
         self._wait_event = wait_event
         self._cancel_event = cancel_event
+        self._prefer_existing_cdp = prefer_existing_cdp
+        self._cdp_endpoint_url = cdp_endpoint_url
+        self._browser_executable = browser_executable
+        self._profile_dir = profile_dir
+        self._use_system_chrome = use_system_chrome
 
     def run(self) -> None:
         try:
@@ -1043,6 +1072,11 @@ class SocialBrowserLoginThread(QThread):
                     self._proxy_url,
                     self._wait_event,
                     self._cancel_event,
+                    prefer_existing_cdp=self._prefer_existing_cdp,
+                    cdp_endpoint_url=self._cdp_endpoint_url,
+                    browser_executable=self._browser_executable,
+                    profile_dir=self._profile_dir,
+                    use_system_chrome=self._use_system_chrome,
                 )
             )
             self.done_signal.emit(res)
@@ -1098,6 +1132,7 @@ class AcgTracerPcWindow(QMainWindow):
         self._social_login_worker: SocialBrowserLoginThread | None = None
         self._social_login_wait_event: threading.Event | None = None
         self._social_login_cancel_event: threading.Event | None = None
+        self._social_login_platform: str = ""
         self._social_follow_cache: dict[str, dict[str, Any]] = {}
         self._sel_follow_target: dict[str, str] | None = None
         self._sel_pid: str = ""
@@ -1641,10 +1676,14 @@ class AcgTracerPcWindow(QMainWindow):
         self.orca_subject_edit.setPlaceholderText("输入交接消息主题 (--subject)")
         handoff_form.addRow("交接主题:", self.orca_subject_edit)
 
+        handoff_hint_wrap = QWidget()
+        handoff_hint_layout = QVBoxLayout(handoff_hint_wrap)
+        handoff_hint_layout.setContentsMargins(0, 0, 0, 0)
         handoff_hint = QLabel("将右侧任务指令作为 handoff 消息直接投递给所选运行中会话，无需新建对话。")
         handoff_hint.setWordWrap(True)
         handoff_hint.setObjectName("mutedLabel")
-        handoff_form.addRow("", handoff_hint)
+        handoff_hint_layout.addWidget(handoff_hint)
+        handoff_form.addRow(handoff_hint_wrap)
 
         handoff_scroll.setWidget(handoff_page)
         self.orca_mode_tabs.addTab(handoff_scroll, "续传已有会话 (handoff)")
@@ -1857,35 +1896,62 @@ class AcgTracerPcWindow(QMainWindow):
         br_box_layout.addWidget(make_flow_row(br_widgets, h_spacing=14, v_spacing=8))
         layout.addWidget(br_box)
 
-        chrome_box = QGroupBox("Ascii2d 系统浏览器直连（用你自己已登录/已验证的 Chrome，不伪装指纹、不代点验证）")
+        chrome_box = QGroupBox("浏览器复用与 Ascii2d 直连（优先接管已开启远程调试的 Chrome / Edge）")
         chrome_grid = QGridLayout(chrome_box)
-        self.chk_use_system_chrome = _ContrastCheckBox("使用本机 Chrome / Edge 真实浏览器窗口")
+        self.chk_prefer_existing_cdp = _ContrastCheckBox(
+            "优先复用已开启远程调试的 Chrome / Edge（自动读取 DevToolsActivePort）"
+        )
+        self.chk_prefer_existing_cdp.setChecked(self.config.prefer_existing_cdp)
+        self.chk_prefer_existing_cdp.setToolTip(
+            "在 Chrome 打开 chrome://inspect/#remote-debugging 并勾选 Allow remote debugging。\n"
+            "接管已有浏览器时仅新开并关闭程序自己的标签页，绝不关闭你的浏览器或影响已有标签页。"
+        )
+        chrome_grid.addWidget(self.chk_prefer_existing_cdp, 0, 0, 1, 3)
+
+        chrome_grid.addWidget(QLabel("CDP 地址:"), 1, 0)
+        self.cdp_endpoint_edit = QLineEdit(self.config.cdp_endpoint_url)
+        self.cdp_endpoint_edit.setPlaceholderText("留空自动发现；也可填 ws://... 或 127.0.0.1:2529")
+        chrome_grid.addWidget(self.cdp_endpoint_edit, 1, 1)
+        self.btn_detect_cdp = QPushButton("检测调试端口")
+        self.btn_detect_cdp.clicked.connect(self._refresh_cdp_probe_status)
+        chrome_grid.addWidget(self.btn_detect_cdp, 1, 2)
+
+        self.cdp_status_label = QLabel()
+        self.cdp_status_label.setObjectName("mutedLabel")
+        self.cdp_status_label.setWordWrap(True)
+        chrome_grid.addWidget(self.cdp_status_label, 2, 0, 1, 3)
+        self._refresh_cdp_probe_status()
+
+        self.chk_use_system_chrome = _ContrastCheckBox("未检测到远程调试时，启动统一专属 Chrome / Edge 窗口")
         self.chk_use_system_chrome.setChecked(self.config.use_system_chrome)
         self.chk_use_system_chrome.setToolTip(
-            "开启后用本机已安装的 Chrome 以独立配置目录启动，程序只负责上传图片与读取结果；\n"
-            "若遇到人机验证，请在弹出的窗口里自己点一次，程序不会替你点击或破解。"
+            "若未开启远程调试或连接失败，自动以统一配置目录启动本机 Chrome/Edge。\n"
+            "登录一次 Pixiv / X / 通过一次验证后所有功能共享该会话，绝不伪装指纹或代点验证。"
         )
-        chrome_grid.addWidget(self.chk_use_system_chrome, 0, 0, 1, 3)
+        chrome_grid.addWidget(self.chk_use_system_chrome, 3, 0, 1, 3)
 
-        chrome_grid.addWidget(QLabel("浏览器路径:"), 1, 0)
+        chrome_grid.addWidget(QLabel("浏览器路径:"), 4, 0)
         self.browser_exe_edit = QLineEdit(self.config.browser_executable)
         self.browser_exe_edit.setPlaceholderText("留空自动查找 Chrome / Edge")
-        chrome_grid.addWidget(self.browser_exe_edit, 1, 1)
+        chrome_grid.addWidget(self.browser_exe_edit, 4, 1)
         btn_browse_browser = QPushButton("浏览…")
         btn_browse_browser.clicked.connect(self._pick_browser_executable)
-        chrome_grid.addWidget(btn_browse_browser, 1, 2)
+        chrome_grid.addWidget(btn_browse_browser, 4, 2)
 
-        chrome_grid.addWidget(QLabel("配置目录:"), 2, 0)
+        chrome_grid.addWidget(QLabel("统一配置目录:"), 5, 0)
         self.chrome_profile_edit = QLineEdit(self.config.chrome_profile_dir)
-        self.chrome_profile_edit.setPlaceholderText(str(APP_DIR / "ascii2d_chrome_profile"))
-        chrome_grid.addWidget(self.chrome_profile_edit, 2, 1)
+        self.chrome_profile_edit.setPlaceholderText(str(APP_DIR / "browser_profile"))
+        chrome_grid.addWidget(self.chrome_profile_edit, 5, 1)
         btn_browse_profile = QPushButton("选择…")
         btn_browse_profile.clicked.connect(self._pick_chrome_profile_dir)
-        chrome_grid.addWidget(btn_browse_profile, 2, 2)
-        chrome_note = QLabel("该目录保存验证 Cookie，删除即可重置（相当于换一个干净的浏览器配置）。")
+        chrome_grid.addWidget(btn_browse_profile, 5, 2)
+        chrome_note = QLabel(
+            "提示：Chrome 136+ 开启方法为打开 chrome://inspect/#remote-debugging 勾选 Allow remote debugging。"
+            "接管已有浏览器时仅操作本程序新开的标签页；回退目录保存统一会话 Cookie，删除即可重置。"
+        )
         chrome_note.setObjectName("mutedLabel")
         chrome_note.setWordWrap(True)
-        chrome_grid.addWidget(chrome_note, 3, 0, 1, 3)
+        chrome_grid.addWidget(chrome_note, 6, 0, 1, 3)
         layout.addWidget(chrome_box)
 
         sys_box = QGroupBox("Windows 资源管理器右键菜单集成（无需管理员权限）")
@@ -1901,7 +1967,7 @@ class AcgTracerPcWindow(QMainWindow):
         sys_layout.addWidget(make_flow_row([btn_install_ctx, btn_uninstall_ctx], h_spacing=8, v_spacing=6))
         layout.addWidget(sys_box)
 
-        social_box = QGroupBox("👤 Pixiv / X 账号联动（识别作者后直接检测已关注状态 & 一键关注）")
+        social_box = QGroupBox("👤 Pixiv / X 账号联动（识别作者后直接检测已关注状态 与 一键关注）")
         social_form = QFormLayout(social_box)
         social_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         social_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
@@ -1912,20 +1978,38 @@ class AcgTracerPcWindow(QMainWindow):
         pixiv_panel_layout.setSpacing(6)
         self.pixiv_sess_edit = QLineEdit(self.config.pixiv_phpsessid)
         self.pixiv_sess_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.pixiv_sess_edit.setPlaceholderText("粘贴 PHPSESSID 或点击右侧网页登录自动提取")
+        self.pixiv_sess_edit.setPlaceholderText("粘贴 PHPSESSID 或点击下方网页登录自动提取")
+        self.pixiv_account_status_label = QLabel()
+        self.pixiv_account_status_label.setWordWrap(True)
         self.btn_pixiv_verify = QPushButton("验证 Pixiv")
         self.btn_pixiv_verify.clicked.connect(self._on_verify_pixiv_cookie)
         self.btn_pixiv_browser_login = QPushButton("🌐 浏览器登录 Pixiv")
         self.btn_pixiv_browser_login.clicked.connect(lambda: self._start_social_browser_login("pixiv"))
+        self.btn_pixiv_login_confirm = QPushButton("✅ 我已完成浏览器登录，保存")
+        self.btn_pixiv_login_confirm.setObjectName("primaryBtn")
+        self.btn_pixiv_login_confirm.clicked.connect(self._confirm_social_browser_login)
+        self.btn_pixiv_login_confirm.hide()
+        self.btn_pixiv_login_cancel = QPushButton("取消登录")
+        self.btn_pixiv_login_cancel.clicked.connect(self._cancel_social_browser_login)
+        self.btn_pixiv_login_cancel.hide()
         self.btn_pixiv_clear = QPushButton("清除")
         self.btn_pixiv_clear.clicked.connect(self._clear_pixiv_account)
         pixiv_panel_layout.addWidget(self.pixiv_sess_edit)
+        pixiv_panel_layout.addWidget(self.pixiv_account_status_label)
         pixiv_panel_layout.addWidget(
-            make_flow_row([self.btn_pixiv_verify, self.btn_pixiv_browser_login, self.btn_pixiv_clear], h_spacing=6, v_spacing=6)
+            make_flow_row(
+                [
+                    self.btn_pixiv_verify,
+                    self.btn_pixiv_browser_login,
+                    self.btn_pixiv_login_confirm,
+                    self.btn_pixiv_login_cancel,
+                    self.btn_pixiv_clear,
+                ],
+                h_spacing=6,
+                v_spacing=6,
+            )
         )
 
-        self.pixiv_account_status_label = QLabel()
-        self.pixiv_account_status_label.setWordWrap(True)
         self.x_account_status_label = QLabel()
         self.x_account_status_label.setWordWrap(True)
 
@@ -1935,19 +2019,22 @@ class AcgTracerPcWindow(QMainWindow):
         x_panel_layout.setSpacing(6)
         self.btn_x_browser_login = QPushButton("🌐 浏览器登录 X")
         self.btn_x_browser_login.clicked.connect(lambda: self._start_social_browser_login("x"))
-        self.btn_social_login_confirm = QPushButton("✅ 我已完成浏览器登录，保存")
-        self.btn_social_login_confirm.setObjectName("primaryBtn")
-        self.btn_social_login_confirm.clicked.connect(self._confirm_social_browser_login)
-        self.btn_social_login_confirm.hide()
-        self.btn_social_login_cancel = QPushButton("取消登录")
-        self.btn_social_login_cancel.clicked.connect(self._cancel_social_browser_login)
-        self.btn_social_login_cancel.hide()
+        self.btn_x_login_confirm = QPushButton("✅ 我已完成浏览器登录，保存")
+        self.btn_x_login_confirm.setObjectName("primaryBtn")
+        self.btn_x_login_confirm.clicked.connect(self._confirm_social_browser_login)
+        self.btn_x_login_confirm.hide()
+        self.btn_x_login_cancel = QPushButton("取消登录")
+        self.btn_x_login_cancel.clicked.connect(self._cancel_social_browser_login)
+        self.btn_x_login_cancel.hide()
+        # Backwards-compatible aliases pointing to the active/primary buttons
+        self.btn_social_login_confirm = self.btn_pixiv_login_confirm
+        self.btn_social_login_cancel = self.btn_pixiv_login_cancel
         self.btn_x_clear = QPushButton("清除 X 登录态")
         self.btn_x_clear.clicked.connect(self._clear_x_account)
         x_panel_layout.addWidget(self.x_account_status_label)
         x_panel_layout.addWidget(
             make_flow_row(
-                [self.btn_x_browser_login, self.btn_social_login_confirm, self.btn_social_login_cancel, self.btn_x_clear],
+                [self.btn_x_browser_login, self.btn_x_login_confirm, self.btn_x_login_cancel, self.btn_x_clear],
                 h_spacing=6,
                 v_spacing=6,
             )
@@ -1957,7 +2044,6 @@ class AcgTracerPcWindow(QMainWindow):
         self.chk_auto_check_follow.setChecked(self.config.auto_check_follow_status)
 
         social_form.addRow("Pixiv 会话:", pixiv_panel)
-        social_form.addRow("Pixiv 状态:", self.pixiv_account_status_label)
         social_form.addRow("X (Twitter):", x_panel)
         social_form.addRow("", self.chk_auto_check_follow)
         self._refresh_social_account_status_labels()
@@ -2755,6 +2841,8 @@ class AcgTracerPcWindow(QMainWindow):
         self.config.enable_browser_fallback = self.chk_browser_fallback.isChecked()
         self.config.enabled_browser_engines = [k for k, cb in self.browser_engine_checks.items() if cb.isChecked()]
         self.config.browser_headless = self.chk_headless.isChecked()
+        self.config.prefer_existing_cdp = self.chk_prefer_existing_cdp.isChecked()
+        self.config.cdp_endpoint_url = self.cdp_endpoint_edit.text().strip()
         self.config.use_system_chrome = self.chk_use_system_chrome.isChecked()
         self.config.browser_executable = self.browser_exe_edit.text().strip()
         self.config.chrome_profile_dir = self.chrome_profile_edit.text().strip()
@@ -3346,6 +3434,11 @@ class AcgTracerPcWindow(QMainWindow):
             else "状态：⚪ 未注册（点击右侧按钮可添加到系统右键菜单）"
         )
 
+    def _refresh_cdp_probe_status(self) -> None:
+        if hasattr(self, "cdp_status_label"):
+            explicit = self.cdp_endpoint_edit.text().strip() if hasattr(self, "cdp_endpoint_edit") else ""
+            self.cdp_status_label.setText(format_cdp_probe_summary(explicit))
+
     def _pick_browser_executable(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
@@ -3490,19 +3583,43 @@ class AcgTracerPcWindow(QMainWindow):
     def _start_social_browser_login(self, platform: str) -> None:
         if self._social_login_worker is not None and self._social_login_worker.isRunning():
             return
+        self._social_login_platform = platform
         self._social_login_wait_event = threading.Event()
         self._social_login_cancel_event = threading.Event()
         self.btn_pixiv_browser_login.setEnabled(False)
         self.btn_x_browser_login.setEnabled(False)
-        self.btn_social_login_confirm.show()
-        self.btn_social_login_cancel.show()
+        # Hide both first, then show ONLY the active platform's confirm/cancel buttons
+        self.btn_pixiv_login_confirm.hide()
+        self.btn_pixiv_login_cancel.hide()
+        self.btn_x_login_confirm.hide()
+        self.btn_x_login_cancel.hide()
+        if platform == "pixiv":
+            self.btn_pixiv_login_confirm.setEnabled(True)
+            self.btn_pixiv_login_confirm.show()
+            self.btn_pixiv_login_cancel.show()
+            self.btn_social_login_confirm = self.btn_pixiv_login_confirm
+            self.btn_social_login_cancel = self.btn_pixiv_login_cancel
+        else:
+            self.btn_x_login_confirm.setEnabled(True)
+            self.btn_x_login_confirm.show()
+            self.btn_x_login_cancel.show()
+            self.btn_social_login_confirm = self.btn_x_login_confirm
+            self.btn_social_login_cancel = self.btn_x_login_cancel
         label = "Pixiv" if platform == "pixiv" else "X"
-        self._show_notice(f"🌐 已弹出 {label} 登录窗口，完成后请点击设置页「✅ 我已完成浏览器登录，保存」", "info")
+        self._show_notice(
+            f"🌐 正在复用/打开 {label} 登录页（若已登录将自动提取，否则完成后点击「✅ 我已完成浏览器登录，保存」）",
+            "info",
+        )
         self._social_login_worker = SocialBrowserLoginThread(
             platform=platform,
             proxy_url=self.proxy_edit.text().strip(),
             wait_event=self._social_login_wait_event,
             cancel_event=self._social_login_cancel_event,
+            prefer_existing_cdp=self.chk_prefer_existing_cdp.isChecked(),
+            cdp_endpoint_url=self.cdp_endpoint_edit.text().strip(),
+            browser_executable=self.browser_exe_edit.text().strip(),
+            profile_dir=self.config.resolved_chrome_profile_dir(),
+            use_system_chrome=self.chk_use_system_chrome.isChecked(),
         )
         self._social_login_worker.done_signal.connect(self._on_social_browser_login_done)
         self._social_login_worker.start()
@@ -3510,18 +3627,25 @@ class AcgTracerPcWindow(QMainWindow):
     def _confirm_social_browser_login(self) -> None:
         if self._social_login_wait_event is not None:
             self._social_login_wait_event.set()
-            self.btn_social_login_confirm.setEnabled(False)
+            self.btn_pixiv_login_confirm.setEnabled(False)
+            self.btn_x_login_confirm.setEnabled(False)
 
     def _cancel_social_browser_login(self) -> None:
         if self._social_login_cancel_event is not None:
             self._social_login_cancel_event.set()
 
     def _on_social_browser_login_done(self, res: dict[str, Any]) -> None:
+        self._social_login_platform = ""
         self.btn_pixiv_browser_login.setEnabled(True)
         self.btn_x_browser_login.setEnabled(True)
-        self.btn_social_login_confirm.setEnabled(True)
-        self.btn_social_login_confirm.hide()
-        self.btn_social_login_cancel.hide()
+        for btn in (
+            self.btn_pixiv_login_confirm,
+            self.btn_pixiv_login_cancel,
+            self.btn_x_login_confirm,
+            self.btn_x_login_cancel,
+        ):
+            btn.setEnabled(True)
+            btn.hide()
 
         if res.get("cancelled"):
             self._show_notice("已取消浏览器登录", "info")
@@ -3530,6 +3654,7 @@ class AcgTracerPcWindow(QMainWindow):
             QMessageBox.warning(self, "登录同步未完成", str(res.get("error") or "未能检测到登录 Cookie"))
             return
 
+        reused = bool(res.get("reused_existing"))
         if res.get("platform") == "pixiv":
             sess = str(res.get("phpsessid") or "")
             name = str(res.get("user_name") or res.get("user_id") or "已登录")
@@ -3540,14 +3665,20 @@ class AcgTracerPcWindow(QMainWindow):
             self.config.save(DEFAULT_CONFIG_PATH)
             self._refresh_social_account_status_labels()
             self._refresh_social_follow_ui()
-            QMessageBox.information(self, "Pixiv 已联动", f"已连接 Pixiv 账号：{name}")
+            prefix = "已从现有浏览器会话自动提取并连接" if reused else "已连接"
+            QMessageBox.information(self, "Pixiv 已联动", f"{prefix} Pixiv 账号：{name}")
         else:
             self.config.x_account_linked = True
             self._social_follow_cache = {k: v for k, v in self._social_follow_cache.items() if not k.startswith("x:")}
             self.config.save(DEFAULT_CONFIG_PATH)
             self._refresh_social_account_status_labels()
             self._refresh_social_follow_ui()
-            QMessageBox.information(self, "X 已联动", "已保存 X 浏览器会话，现在可检测并直接关注作者。")
+            msg = (
+                "已从现有浏览器会话直接检测到 X 登录态，现在可检测并直接关注作者。"
+                if reused
+                else "已保存 X 浏览器会话，现在可检测并直接关注作者。"
+            )
+            QMessageBox.information(self, "X 已联动", msg)
 
     def _refresh_social_follow_ui(self) -> None:
         target = self._sel_follow_target
@@ -3616,6 +3747,10 @@ class AcgTracerPcWindow(QMainWindow):
             target=target,
             pixiv_phpsessid=sess,
             proxy_url=self.proxy_edit.text().strip(),
+            prefer_existing_cdp=self.chk_prefer_existing_cdp.isChecked(),
+            cdp_endpoint_url=self.cdp_endpoint_edit.text().strip(),
+            browser_executable=self.browser_exe_edit.text().strip(),
+            profile_dir=self.config.resolved_chrome_profile_dir(),
         )
         self._social_action_worker.done_signal.connect(self._on_social_action_done)
         self._social_action_worker.start()
@@ -3720,6 +3855,8 @@ class AcgTracerPcWindow(QMainWindow):
                 use_system_chrome=self.config.use_system_chrome,
                 browser_executable=self.config.browser_executable,
                 profile_dir=self.config.resolved_chrome_profile_dir(),
+                prefer_existing_cdp=self.config.prefer_existing_cdp,
+                cdp_endpoint_url=self.config.cdp_endpoint_url,
             )
             self._single_ascii2d_worker = worker
             self._active_ascii2d_threads.add(worker)

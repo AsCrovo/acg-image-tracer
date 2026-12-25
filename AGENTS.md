@@ -1,7 +1,7 @@
 # AGENTS.md · ACG Image Tracer 架构速查卡
 
 > 面向 AI / 开发者的开局速查。用户向说明与版本历史见 `README.md`；本文件只列「改代码与发版前必须知道的事实」。
-> 当前版本：PC `v1.2.1`（`APP_VERSION`）· Android `v1.2.0`（`versionCode 3`）· Server `1.0.0`。
+> 当前版本：PC `v1.2.2`（`APP_VERSION`）· Android `v1.2.0`（`versionCode 3`）· Server `1.0.0`。
 
 ## 1. 仓库定位与拓扑
 
@@ -43,11 +43,11 @@
 |---|---|
 | `main.py` | PySide6 GUI 入口（支持 `--smoke-test`、`--auto-start` 与无控制台 `stdout/stderr` 兜底） |
 | `pc_cli.py` | CLI 入口：`scan` / `batch` / `apply-plan` / `orca-dispatch` |
-| `core/config.py` | `APP_VERSION`（当前 `"1.2.1"`）、`resolve_runtime_paths()`（源码 / 仓内 frozen / 便携 frozen / 安装版自动切至 `%LOCALAPPDATA%\AcgImageTracerPC`）、`migrate_legacy_user_data()`、`PcTracerConfig` 持久化（`pc_config.json`） |
+| `core/config.py` | `APP_VERSION`（当前 `"1.2.2"`）、`resolve_runtime_paths()`（源码 / 仓内 frozen / 便携 frozen / 安装版自动切至 `%LOCALAPPDATA%\AcgImageTracerPC`）、`migrate_legacy_user_data()`、`PcTracerConfig` 持久化（`pc_config.json`，含 `prefer_existing_cdp` / `cdp_endpoint_url`） |
 | `core/scanner.py`、`core/filename_parser.py` | SHA-256 / dHash 感知哈希去重、PNG/WebP AI 参数检测、文件名与 Booru（Danbooru/Safebooru/Gelbooru/Yande.re/Konachan）出处解析 |
 | `core/batch_engine.py`、`core/scorer.py`、`core/verifier.py` | 两阶段批搜调度、SauceNAO 限流暂歇与重跑未命中、共识评分分级、缩略图 dHash 二次视觉复核 |
 | `core/engines/fast_engines.py`、`picimagesearch_adapter.py` | 9 路快速 HTTP/API 引擎、SauceNAO 多 Key 轮换池与额度解析、PicImageSearch 适配器 |
-| `core/engines/browser_engines.py`、`chrome_bridge.py` | Playwright 补搜（Google Lens / Yandex / Ascii2d `color+bovw`）、系统真实 Chrome/Edge CDP 接管、`wait_human_verify_event` 可取消等待 |
+| `core/engines/browser_engines.py`、`chrome_bridge.py` | 统一浏览器会话管理器（自动发现 Chrome 136+/159 `DevToolsActivePort` `ws://` 与手动 CDP 接管，安全护栏仅开/关自有 tab；失败回退单一 `browser_profile`）、Playwright 补搜（Google Lens / Yandex / Ascii2d `color+bovw`）、`wait_human_verify_event` 可取消等待 |
 | `core/hd_fetcher.py`、`core/metadata_writer.py`、`core/organizer.py`、`core/bundle.py` | 原图解析与备份替换、无损 PNG iTXt/XMP & JPEG/WebP EXIF+XMP 写回、确定性复制/移动归档与 `undo_organize.ps1`、离线 HTML/MD/CSV 报告生成 |
 | `core/store.py` | SQLite 持久化（`pc_tracer.db`）：批次/条目、跨批 `image_cache`、星标/备注/失效清理/导出 |
 | `core/social_accounts.py`、`core/orca_bridge.py`、`core/win_integration.py` | Pixiv/X 账号联动与关注、Orca CLI `launch`/`handoff`/状态查询、HKCU 右键菜单集成 |
@@ -72,7 +72,7 @@
 
 1. **Android 签名约定**：`release` 构建固定复用 `signingConfigs.getByName("debug")`（本机默认 debug keystore），使 release 与 debug 身份一致、支持原地覆盖升级不丢数据。证书 SHA-256 固定为：
    `62346eb743643b20fc5b6ea3a715eb1c8ec0dbd56d66ce5fa0eb86e692d16db8`。发版核验 APK 时须确认指纹一致，且绝不提交任何 keystore / 凭据。
-2. **隐私与 gitignore 红线**：仓库与发布 ZIP 严禁包含 `pc_config.json`、`*.db`、`*.sqlite`、`clipboard_cache/`、`ascii2d_*_profile/`、`social_browser_profile/`、`pc_app_error.log`、`build/`、`dist/`、`dist_staging/`。打包发布前须逐项审计 ZIP 文件清单。
+2. **隐私与 gitignore 红线**：仓库与发布 ZIP 严禁包含 `pc_config.json`、`*.db`、`*.sqlite`、`clipboard_cache/`、`browser_profile/`、`ascii2d_*_profile/`、`social_browser_profile/`、`pc_app_error.log`、`build/`、`dist/`、`dist_staging/`。打包发布前须逐项审计 ZIP 文件清单。
 3. **禁止在协程中无超时阻塞等待 `threading.Event`**：后台 `QThread` 人机验证等待必须走 `core.engines.browser_engines.wait_human_verify_event(...)`（轮询小步 `asyncio.sleep`，响应取消与超时）。禁止用 `await asyncio.to_thread(event.wait)`，否则 `poll_task` 胜出或取消时 `asyncio.run` 会永久死锁在 `shutdown_default_executor`。
 4. **Ascii2d 浏览器原则**：系统 Chrome CDP 直连仅负责上传与读取结果，不注入反检测脚本、不伪装指纹、不自动点击或破解人机验证、不复用验证 Cookie。
 5. **PC 端 UI 最小尺寸约束**：新增工具栏/按钮排优先使用 `ui.flow_layout.make_flow_row(...)` 而非长 `QHBoxLayout`；表单与长面板放在 `QScrollArea` 中，下拉框设置 `AdjustToMinimumContentsLengthWithIcon`。主窗口 `minimumSizeHint()` 与 `minimumSize()` 须保持 `<= 860×560`（当前 `617×518`），默认启动尺寸 `1240×820`。

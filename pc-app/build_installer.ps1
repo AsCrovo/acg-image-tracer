@@ -113,6 +113,7 @@ try {
     )
     $ForbiddenDirNames = @(
         "clipboard_cache",
+        "browser_profile",
         "social_browser_profile",
         "ascii2d_browser_profile",
         "ascii2d_chrome_profile"

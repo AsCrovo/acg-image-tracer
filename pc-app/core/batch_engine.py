@@ -485,6 +485,8 @@ class BatchSearchRunner:
                                 use_system_chrome=self.config.use_system_chrome,
                                 browser_executable=self.config.browser_executable,
                                 profile_dir=self.config.resolved_chrome_profile_dir(),
+                                prefer_existing_cdp=self.config.prefer_existing_cdp,
+                                cdp_endpoint_url=self.config.cdp_endpoint_url,
                             )
                             await ascii2d_browser.__aenter__()
 
@@ -604,6 +606,8 @@ class BatchSearchRunner:
                         use_system_chrome=self.config.use_system_chrome,
                         browser_executable=self.config.browser_executable,
                         profile_dir=self.config.resolved_chrome_profile_dir(),
+                        prefer_existing_cdp=self.config.prefer_existing_cdp,
+                        cdp_endpoint_url=self.config.cdp_endpoint_url,
                     ) as browser:
                         for it in fallback_targets:
                             if self._pause_requested or self._cancel_requested:

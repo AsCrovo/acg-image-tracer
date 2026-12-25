@@ -2,7 +2,7 @@
 ; User data (%LOCALAPPDATA%\AcgImageTracerPC) is strictly preserved across upgrades and uninstalls.
 
 #ifndef AppVersion
-  #define AppVersion "1.2.1"
+  #define AppVersion "1.2.2"
 #endif
 
 #ifndef SourceDir
@@ -92,7 +92,7 @@ Name: "startmenuicon"; Description: "{cm:CreateStartMenuIcon}"; GroupDescription
 
 [Files]
 ; Defense-in-depth exclusions (in addition to build_installer.ps1 privacy audit).
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "pc_config.json,*.db,*.db-wal,*.db-shm,*.sqlite,*.sqlite3,pc_app_error.log,clipboard_cache\*,social_browser_profile\*,ascii2d_browser_profile\*,ascii2d_chrome_profile\*,*.env"
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "pc_config.json,*.db,*.db-wal,*.db-shm,*.sqlite,*.sqlite3,pc_app_error.log,clipboard_cache\*,browser_profile\*,social_browser_profile\*,ascii2d_browser_profile\*,ascii2d_chrome_profile\*,*.env"
 ; Marker file enables persistent %LOCALAPPDATA%\AcgImageTracerPC storage even for custom install paths.
 Source: "installed.marker"; DestDir: "{app}"; Flags: ignoreversion
 

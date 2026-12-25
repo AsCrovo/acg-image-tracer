@@ -16,6 +16,7 @@ LEGACY_USER_DATA_ENTRIES = (
     "pc_tracer.db",
     "pc_tracer.db-wal",
     "pc_tracer.db-shm",
+    "browser_profile",
     "ascii2d_chrome_profile",
     "ascii2d_browser_profile",
     "social_browser_profile",
@@ -141,7 +142,7 @@ def resolve_runtime_paths(
     )
 
 
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 APP_DIR, RESOURCE_DIR, PC_CLI_PATH, SERVER_CLI_PATH = resolve_runtime_paths()
 DEFAULT_CONFIG_PATH = APP_DIR / "pc_config.json"
 
@@ -189,6 +190,8 @@ class PcTracerConfig:
         default_factory=lambda: ["google_lens", "yandex", "ascii2d"]
     )
     browser_headless: bool = True
+    prefer_existing_cdp: bool = True
+    cdp_endpoint_url: str = ""
     use_system_chrome: bool = True
     browser_executable: str = ""
     chrome_profile_dir: str = ""
@@ -232,7 +235,7 @@ class PcTracerConfig:
 
     def resolved_chrome_profile_dir(self) -> Path:
         raw = (self.chrome_profile_dir or "").strip()
-        return Path(raw).expanduser() if raw else APP_DIR / "ascii2d_chrome_profile"
+        return Path(raw).expanduser() if raw else APP_DIR / "browser_profile"
 
     def save(self, path: Path = DEFAULT_CONFIG_PATH) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)

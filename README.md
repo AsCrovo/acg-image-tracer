@@ -2,7 +2,7 @@
 
 跨平台（**Android + Windows PC + 可选 AI 服务端**）二次元插画 / 番剧截图 / 漫图溯源与自动归档套件，聚焦低流量、高速直出、多引擎协同与 AI 深度考据。
 
-**当前版本：`v1.2.1`**（PC 端修复版；Android APK 与服务端沿用 `v1.2.0`） · [下载最新版本](https://github.com/AsCrovo/acg-image-tracer/releases/latest)
+**当前版本：`v1.2.2`**（PC 端浏览器复用与 UI 修复版；Android APK 与服务端沿用 `v1.2.0`） · [下载最新版本](https://github.com/AsCrovo/acg-image-tracer/releases/latest)
 
 ## 模块结构
 
@@ -14,21 +14,19 @@
 
 ## 下载安装
 
-前往 [Releases](https://github.com/AsCrovo/acg-image-tracer/releases) 页面下载。本次 `v1.2.1` 仅更新 Windows PC 端，提供便携版 ZIP 与校验文件；Android APK 沿用 `v1.2.0` Release：
+前往 [Releases](https://github.com/AsCrovo/acg-image-tracer/releases) 页面下载。本次 `v1.2.2` 仅更新 Windows PC 端；Android APK 沿用 `v1.2.0` Release：
 
 | 文件 | 适用平台 | 说明 |
 |:--|:--|:--|
-| `AcgImageTracerPC-v1.2.1-win64-setup.exe` | Windows 10 / 11 (x64) | **推荐**：标准 Windows 安装包（简体中文向导，免 UAC 管理员弹窗），默认安装至 `%LOCALAPPDATA%\Programs\AcgImageTracerPC`，支持自定义路径、开始菜单/桌面快捷方式、覆盖升级与标准卸载。 |
-| `AcgImageTracerPC-v1.2.1-win64.zip` | Windows 10 / 11 (x64) | PC 便携版，解压后双击 `AcgImageTracerPC\AcgImageTracerPC.exe`（无控制台黑框）。 |
-| `SHA256SUMS.txt` | 通用 | `v1.2.1` 发布产物的 SHA-256 校验值。 |
+| `AcgImageTracerPC-v1.2.2-win64-setup.exe` | Windows 10 / 11 (x64) | **推荐**：标准 Windows 安装包（简体中文向导，免 UAC 管理员弹窗），默认安装至 `%LOCALAPPDATA%\Programs\AcgImageTracerPC`，支持自定义路径、开始菜单/桌面快捷方式、覆盖升级与标准卸载。 |
+| `SHA256SUMS.txt` | 通用 | `v1.2.2` 发布产物的 SHA-256 校验值。 |
 | `AcgImageTracer-v1.2.0-android.apk`（见 `v1.2.0` Release） | Android 8.0+（`minSdk 26`） | 无代码变更，直接安装即可。**沿用 debug 签名**，可原地覆盖安装，本地历史与设置保留。 |
 
 校验完整性：
 
 ```powershell
 # Windows PowerShell
-Get-FileHash .\AcgImageTracerPC-v1.2.1-win64-setup.exe -Algorithm SHA256
-Get-FileHash .\AcgImageTracerPC-v1.2.1-win64.zip -Algorithm SHA256
+Get-FileHash .\AcgImageTracerPC-v1.2.2-win64-setup.exe -Algorithm SHA256
 ```
 
 ```bash
@@ -62,6 +60,21 @@ sha256sum -c SHA256SUMS.txt
 - FastAPI + SQLite dHash 相似缓存 + Flash 结构化快筛（OCR/角色）+ Danbooru/Trace.moe 确定性反查 + Pro Search-Grounding 深搜 + 多 Key SauceNAO 应急中转。
 
 ---
+
+## v1.2.2 新特性
+
+### Windows PC 端
+
+- **统一浏览器复用架构（优先接管已有 Chrome / Edge 远程调试）**：
+  - 自动读取 Chrome / Edge 用户目录下的 `DevToolsActivePort`（兼容 Chrome 136+ / 159 内置 `chrome://inspect/#remote-debugging`：`/json/version` 返回 404 时改用 TCP 存活探测并直连 `ws://127.0.0.1:<port><ws_path>`），也支持手动填写自定义 CDP 地址。
+  - **严格安全护栏**：接管已有浏览器时**绝不关闭外部浏览器、默认上下文或已有标签页**，每次操作仅新开自有标签页并在完成后关闭该标签页；设置页被动检测不触发 Playwright 弹窗授权。
+  - **全量统一接入**：Pixiv / X 浏览器登录（已有浏览器含有效 Cookie 时直接秒提取并验证，无需新开登录页）、X 关注检测/关注/取关、Ascii2d 批搜与单图搜图、Google Lens / Yandex 补搜全部接入同一管理器；未开启远程调试或连接失败时自动优雅回退到**单一统一专属配置目录 `browser_profile`**（合并原 3 个割裂目录）。
+  - 设置页新增「优先复用已开启远程调试的 Chrome / Edge」「CDP 地址」与「检测调试端口」按钮及说明。
+- **修复账号联动 UI 显示与按钮错位**：
+  - 修复 `Pixiv / X 账号联动` GroupBox 标题未转义 `&` 被 Qt 当作助记符吞字的问题（改为「与」）。
+  - 修复 `Pixiv 状态:` 折行文字上下裁切（移入 `pixiv_panel` 的 `QVBoxLayout`，与 X 面板一致），并顺手修复 Orca 页 `handoff_hint` 在 `QFormLayout` 中宽度被压窄的隐患。
+  - 拆分 Pixiv 与 X 各自独立的「✅ 我已完成浏览器登录，保存」和「取消登录」按钮，点击哪个平台登录仅在该平台行下方显示。
+- **版本常量**：`pc-app/core/config.py` `APP_VERSION` 递增为 `"1.2.2"`。
 
 ## v1.2.1 新特性
 
