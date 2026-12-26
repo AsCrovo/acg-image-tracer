@@ -12,9 +12,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
+import httpx
+
 from .config import PcTracerConfig
 from .engines.browser_engines import HumanVerifyCallback, PlaywrightFallbackSearcher
+from .engines.chrome_bridge import set_cdp_batch_active
 from .engines.fast_engines import (
+    USER_AGENT,
     EngineHit,
     EngineRateLimitedError,
     SauceNaoKeyPool,
@@ -81,6 +85,9 @@ class BatchSearchRunner:
         self._danbooru_lock = asyncio.Lock()
         self._pixiv_cache: dict[str, tuple[str, str]] = {}
         self._pixiv_lock = asyncio.Lock()
+        self._http_client: httpx.AsyncClient | None = None
+        self._consecutive_proxy_errors = 0
+        self._network_diag_notice = ""
 
     async def _enrich_pixiv_hits(self, hits: list[EngineHit]) -> list[EngineHit]:
         """Resolve Pixiv artwork hits lacking artist or author_id via /ajax/illust/{pid}."""
@@ -239,6 +246,8 @@ class BatchSearchRunner:
         self._cancel_requested = False
         self._suspended_engines.clear()
         self._engine_notices.clear()
+        self._consecutive_proxy_errors = 0
+        self._network_diag_notice = ""
         self._saucenao_pool = SauceNaoKeyPool(
             self.config.resolved_saucenao_api_keys(),
             auto_pause_on_rate_limit=self.config.saucenao_auto_pause_on_rate_limit,
@@ -281,7 +290,7 @@ class BatchSearchRunner:
             elif self._saucenao_pool is not None:
                 sn_alert = self._saucenao_pool.last_event
 
-            extra_notice = next(iter(self._engine_notices.values()), "")
+            extra_notice = self._network_diag_notice or next(iter(self._engine_notices.values()), "")
             if notice:
                 resolved_notice = notice
             elif sn_exhausted or sn_paused:
@@ -540,115 +549,132 @@ class BatchSearchRunner:
                 if ascii2d_browser is not None:
                     await ascii2d_browser.__aexit__(None, None, None)
 
-        live_ascii2d_task = asyncio.create_task(_ascii2d_live_worker()) if want_live_ascii2d else None
+        client_kwargs: dict[str, Any] = {
+            "timeout": 22.0,
+            "follow_redirects": True,
+            "headers": {"User-Agent": USER_AGENT},
+            "limits": httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        }
+        if self.config.proxy_url.strip():
+            client_kwargs["proxy"] = self.config.proxy_url.strip()
+
+        set_cdp_batch_active(True)
         try:
-            if rep_pending:
-                queue: asyncio.Queue[StoredBatchItem] = asyncio.Queue()
-                for it in rep_pending:
-                    queue.put_nowait(it)
-                worker_count = min(max(1, self.config.max_concurrency), len(rep_pending))
-
-                async def _worker() -> None:
-                    while not self._pause_requested and not self._cancel_requested:
-                        try:
-                            it = queue.get_nowait()
-                        except asyncio.QueueEmpty:
-                            return
-                        try:
-                            newly_updated = await _process_rep(it)
-                            if newly_updated:
-                                _enqueue_for_ascii2d(newly_updated[0])
-                                emit(
-                                    "快速引擎批搜中",
-                                    list(items_by_path.values()),
-                                    current=it.file_name,
-                                    updated_items=newly_updated,
-                                )
-                        finally:
-                            queue.task_done()
-
-                await asyncio.gather(*[_worker() for _ in range(worker_count)])
-        finally:
-            if live_ascii2d_task is not None:
-                await ascii2d_queue.put(None)
-                await live_ascii2d_task
-
-        # Tier 2: Playwright fallback ONLY for remaining unmatched / ambiguous representatives (Google Lens / Yandex)
-        other_br = [e for e in self.config.enabled_browser_engines if e != "ascii2d"]
-        if (
-            not self._pause_requested
-            and not self._cancel_requested
-            and self.config.enable_browser_fallback
-            and other_br
-        ):
-            items = self.store.list_run_items(run_id)
-            fallback_targets = [
-                it
-                for it in items
-                if it.duplicate_of is None
-                and it.status == "done"
-                and (it.scored or {}).get("tier") in ("UNMATCHED", "AMBIGUOUS")
-            ]
-            if fallback_targets:
-                enabled_br = set(other_br)
-                br_names = [
-                    lbl
-                    for key, lbl in [("google_lens", "Google"), ("yandex", "Yandex")]
-                    if key in enabled_br
-                ]
-                br_stage = f"浏览器补充搜图中 ({'/'.join(br_names)})" if br_names else "浏览器补充搜图中"
-                emit(br_stage, items, notice=f"仅补搜未锁定项 {len(fallback_targets)} 张")
+            async with httpx.AsyncClient(**client_kwargs) as shared_client:
+                self._http_client = shared_client
+                live_ascii2d_task = asyncio.create_task(_ascii2d_live_worker()) if want_live_ascii2d else None
                 try:
-                    async with PlaywrightFallbackSearcher(
-                        proxy_url=self.config.proxy_url,
-                        headless=self.config.browser_headless,
-                        on_human_verify=on_human_verify,
-                        use_system_chrome=self.config.use_system_chrome,
-                        browser_executable=self.config.browser_executable,
-                        profile_dir=self.config.resolved_chrome_profile_dir(),
-                        prefer_existing_cdp=self.config.prefer_existing_cdp,
-                        cdp_endpoint_url=self.config.cdp_endpoint_url,
-                    ) as browser:
-                        for it in fallback_targets:
-                            if self._pause_requested or self._cancel_requested:
-                                break
-                            existing_hits = [EngineHit.from_dict(d) for d in it.engine_hits]
-                            extra_hits: list[EngineHit] = []
-                            p = Path(it.file_path)
-                            if "google_lens" in enabled_br:
-                                await self._rate_limiters["google_lens"].acquire()
-                                extra_hits.extend(await browser.search_google_lens(p))
-                            if "yandex" in enabled_br:
-                                await self._rate_limiters["yandex"].acquire()
-                                extra_hits.extend(await browser.search_yandex(p))
+                    if rep_pending:
+                        queue: asyncio.Queue[StoredBatchItem] = asyncio.Queue()
+                        for it in rep_pending:
+                            queue.put_nowait(it)
+                        worker_count = min(max(1, self.config.max_concurrency), len(rep_pending))
 
-                            if extra_hits:
-                                combined = existing_hits + extra_hits
-                                dhash_int = int(it.dhash_hex, 16) if it.dhash_hex else 0
-                                if self.config.enable_thumbnail_dhash_verify and dhash_int != 0:
-                                    combined = await verify_ambiguous_hits(
-                                        dhash_int,
-                                        combined,
-                                        proxy_url=self.config.proxy_url,
-                                        max_hamming=self.config.thumbnail_max_hamming,
+                        async def _worker() -> None:
+                            while not self._pause_requested and not self._cancel_requested:
+                                try:
+                                    it = queue.get_nowait()
+                                except asyncio.QueueEmpty:
+                                    return
+                                try:
+                                    newly_updated = await _process_rep(it)
+                                    if newly_updated:
+                                        _enqueue_for_ascii2d(newly_updated[0])
+                                        emit(
+                                            "快速引擎批搜中",
+                                            list(items_by_path.values()),
+                                            current=it.file_name,
+                                            updated_items=newly_updated,
+                                        )
+                                finally:
+                                    queue.task_done()
+
+                        await asyncio.gather(*[_worker() for _ in range(worker_count)])
+                finally:
+                    if live_ascii2d_task is not None:
+                        await ascii2d_queue.put(None)
+                        await live_ascii2d_task
+                    self._http_client = None
+
+            # Tier 2: Playwright fallback ONLY for remaining unmatched / ambiguous representatives (Google Lens / Yandex)
+            other_br = [e for e in self.config.enabled_browser_engines if e != "ascii2d"]
+            if (
+                not self._pause_requested
+                and not self._cancel_requested
+                and self.config.enable_browser_fallback
+                and other_br
+            ):
+                items = self.store.list_run_items(run_id)
+                fallback_targets = [
+                    it
+                    for it in items
+                    if it.duplicate_of is None
+                    and it.status == "done"
+                    and (it.scored or {}).get("tier") in ("UNMATCHED", "AMBIGUOUS")
+                ]
+                if fallback_targets:
+                    enabled_br = set(other_br)
+                    br_names = [
+                        lbl
+                        for key, lbl in [("google_lens", "Google"), ("yandex", "Yandex")]
+                        if key in enabled_br
+                    ]
+                    br_stage = f"浏览器补充搜图中 ({'/'.join(br_names)})" if br_names else "浏览器补充搜图中"
+                    emit(br_stage, items, notice=f"仅补搜未锁定项 {len(fallback_targets)} 张")
+                    try:
+                        async with PlaywrightFallbackSearcher(
+                            proxy_url=self.config.proxy_url,
+                            headless=self.config.browser_headless,
+                            on_human_verify=on_human_verify,
+                            use_system_chrome=self.config.use_system_chrome,
+                            browser_executable=self.config.browser_executable,
+                            profile_dir=self.config.resolved_chrome_profile_dir(),
+                            prefer_existing_cdp=self.config.prefer_existing_cdp,
+                            cdp_endpoint_url=self.config.cdp_endpoint_url,
+                        ) as browser:
+                            for it in fallback_targets:
+                                if self._pause_requested or self._cancel_requested:
+                                    break
+                                existing_hits = [EngineHit.from_dict(d) for d in it.engine_hits]
+                                extra_hits: list[EngineHit] = []
+                                p = Path(it.file_path)
+                                if "google_lens" in enabled_br:
+                                    await self._rate_limiters["google_lens"].acquire()
+                                    extra_hits.extend(await browser.search_google_lens(p))
+                                if "yandex" in enabled_br:
+                                    await self._rate_limiters["yandex"].acquire()
+                                    extra_hits.extend(await browser.search_yandex(p))
+
+                                if extra_hits:
+                                    combined = existing_hits + extra_hits
+                                    dhash_int = int(it.dhash_hex, 16) if it.dhash_hex else 0
+                                    if self.config.enable_thumbnail_dhash_verify and dhash_int != 0:
+                                        combined = await verify_ambiguous_hits(
+                                            dhash_int,
+                                            combined,
+                                            proxy_url=self.config.proxy_url,
+                                            max_hamming=self.config.thumbnail_max_hamming,
+                                        )
+                                    clue = FilenameClue.from_dict(it.filename_clue)
+                                    combined = await self._enrich_danbooru_hits(combined)
+                                    combined = await self._enrich_pixiv_hits(combined)
+                                    scored = score_image(combined, it.ai_local_note, clue)
+                                    hits_dicts = [h.to_dict() for h in combined]
+                                    scored_dict = scored.to_dict()
+                                    self.store.save_cache(it.sha256, dhash_int, hits_dicts, scored_dict)
+                                    newly_updated = _commit_rep_and_dups(it, hits_dicts, scored_dict)
+                                    emit(
+                                        br_stage,
+                                        list(items_by_path.values()),
+                                        current=it.file_name,
+                                        updated_items=newly_updated,
                                     )
-                                clue = FilenameClue.from_dict(it.filename_clue)
-                                combined = await self._enrich_danbooru_hits(combined)
-                                combined = await self._enrich_pixiv_hits(combined)
-                                scored = score_image(combined, it.ai_local_note, clue)
-                                hits_dicts = [h.to_dict() for h in combined]
-                                scored_dict = scored.to_dict()
-                                self.store.save_cache(it.sha256, dhash_int, hits_dicts, scored_dict)
-                                newly_updated = _commit_rep_and_dups(it, hits_dicts, scored_dict)
-                                emit(
-                                    br_stage,
-                                    list(items_by_path.values()),
-                                    current=it.file_name,
-                                    updated_items=newly_updated,
-                                )
-                except Exception as exc:
-                    logger.warning("Browser fallback unavailable: %s", exc)
-                    emit("浏览器补搜跳过", items, notice=f"浏览器启动失败: {exc}")
+                    except Exception as exc:
+                        logger.warning("Browser fallback unavailable: %s", exc)
+                        emit("浏览器补搜跳过", items, notice=f"浏览器启动失败: {exc}")
+        finally:
+            self._http_client = None
+            set_cdp_batch_active(False)
 
         # Propagate representative results to duplicate group members
         items = self.store.list_run_items(run_id)
@@ -677,25 +703,47 @@ class BatchSearchRunner:
         if clue.matched and (clue.high_confidence or clue.artist or clue.source_url):
             hits.append(filename_clue_to_hit(clue))
 
+        shared_client = self._http_client
+        had_success = False
+        proxy_failures = 0
+        net_failures = 0
+        attempted = 0
+
         async def _call_engine(
             name: str,
             coro_factory: Callable[[], Any],
             skip_limiter: bool = False,
         ) -> list[EngineHit]:
+            nonlocal had_success, proxy_failures, net_failures, attempted
             if name in self._suspended_engines or name in self._manual_suspended_engines:
                 return []
+            attempted += 1
             try:
                 if not skip_limiter:
                     limiter = self._rate_limiters.get(name)
                     if limiter is not None:
                         await limiter.acquire()
-                return await coro_factory()
+                res = await coro_factory()
+                had_success = True
+                return res
             except EngineRateLimitedError as exc:
+                had_success = True
                 logger.warning("Engine %s rate-limited: %s", name, exc)
                 if getattr(exc, "is_daily_limit", True):
                     self._suspended_engines.add(name)
                     if name != "saucenao":
                         self._engine_notices[name] = str(exc)
+                return []
+            except (httpx.ProxyError, httpx.ConnectError) as exc:
+                if self.config.proxy_url.strip():
+                    proxy_failures += 1
+                else:
+                    net_failures += 1
+                logger.debug("Engine %s network/proxy error for %s: %s", name, image_path.name, exc)
+                return []
+            except httpx.TimeoutException as exc:
+                net_failures += 1
+                logger.debug("Engine %s timeout for %s: %s", name, image_path.name, exc)
                 return []
             except Exception as exc:
                 logger.debug("Engine %s failed for %s: %s", name, image_path.name, exc)
@@ -708,20 +756,20 @@ class BatchSearchRunner:
             tasks.append(
                 _call_engine(
                     "saucenao",
-                    lambda: pool.search(img_bytes, self.config.proxy_url),
+                    lambda: pool.search(img_bytes, self.config.proxy_url, client=shared_client),
                     skip_limiter=True,
                 )
             )
         if "tracemoe" in enabled:
-            tasks.append(_call_engine("tracemoe", lambda: search_tracemoe(img_bytes, self.config.proxy_url)))
+            tasks.append(_call_engine("tracemoe", lambda: search_tracemoe(img_bytes, self.config.proxy_url, client=shared_client)))
         if "ascii2d" in enabled:
-            tasks.append(_call_engine("ascii2d", lambda: search_ascii2d(img_bytes, self.config.proxy_url)))
+            tasks.append(_call_engine("ascii2d", lambda: search_ascii2d(img_bytes, self.config.proxy_url, client=shared_client)))
         if "iqdb" in enabled:
-            tasks.append(_call_engine("iqdb", lambda: search_iqdb(img_bytes, self.config.proxy_url)))
+            tasks.append(_call_engine("iqdb", lambda: search_iqdb(img_bytes, self.config.proxy_url, client=shared_client)))
         if "animetrace" in enabled:
-            tasks.append(_call_engine("animetrace", lambda: search_animetrace(img_bytes, self.config.proxy_url)))
+            tasks.append(_call_engine("animetrace", lambda: search_animetrace(img_bytes, self.config.proxy_url, client=shared_client)))
         if "soutubot" in enabled:
-            tasks.append(_call_engine("soutubot", lambda: search_soutubot(img_bytes, self.config.proxy_url)))
+            tasks.append(_call_engine("soutubot", lambda: search_soutubot(img_bytes, self.config.proxy_url, client=shared_client)))
         if "ehentai" in enabled:
             tasks.append(
                 _call_engine(
@@ -739,4 +787,18 @@ class BatchSearchRunner:
             for res in gathered:
                 if isinstance(res, list):
                     hits.extend(res)
+
+        if had_success:
+            self._consecutive_proxy_errors = 0
+            self._network_diag_notice = ""
+        elif attempted >= 2 and proxy_failures >= 2 and self.config.proxy_url.strip():
+            self._consecutive_proxy_errors += 1
+            self._network_diag_notice = (
+                f"⚠️ 无法连接代理 {self.config.proxy_url.strip()}（已连续失败 {proxy_failures} 个引擎），"
+                "请检查代理软件是否启动或在设置页留空直连"
+            )
+        elif attempted >= 2 and net_failures >= attempted:
+            self._network_diag_notice = (
+                "⚠️ 当前全部快速引擎均连接失败或超时，请检查网络连接或设置页代理配置"
+            )
         return hits

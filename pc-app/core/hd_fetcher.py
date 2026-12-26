@@ -14,6 +14,8 @@ import httpx
 from PIL import Image
 
 from .engines.fast_engines import USER_AGENT
+from .organizer import ps_quote
+from .social_accounts import normalize_pixiv_phpsessid
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +93,7 @@ async def resolve_hd_image_info(
     pid: str = "",
     page_index: int | None = None,
     proxy_url: str = "",
+    pixiv_phpsessid: str = "",
 ) -> HdImageCandidate | None:
     """Resolve direct highest-resolution file_url for Danbooru/Yande.re/Konachan/Gelbooru/Pixiv."""
     site_kind, ident, host = parse_hd_target(source_url=source_url, post_url=post_url, md5=md5, pid=pid)
@@ -174,9 +177,13 @@ async def resolve_hd_image_info(
                         )
 
             elif site_kind == "pixiv":
+                pix_headers = {"Referer": f"https://www.pixiv.net/artworks/{ident}"}
+                sess = normalize_pixiv_phpsessid(pixiv_phpsessid)
+                if sess:
+                    pix_headers["Cookie"] = f"PHPSESSID={sess}"
                 resp = await client.get(
                     f"https://www.pixiv.net/ajax/illust/{ident}/pages",
-                    headers={"Referer": f"https://www.pixiv.net/artworks/{ident}"},
+                    headers=pix_headers,
                 )
                 if resp.status_code == 200:
                     payload = resp.json()
@@ -265,9 +272,9 @@ async def download_hd_image(
         undo_script = backup_dir / "undo_replace.ps1"
         header = "# PowerShell 一键恢复原图脚本\n$ErrorActionPreference = 'Stop'\n"
         cmd = (
-            f'if (Test-Path "{backup_path}") {{ '
-            f'Remove-Item -Force -ErrorAction SilentlyContinue "{target_path}"; '
-            f'Move-Item -Force "{backup_path}" "{local_path}" }}\n'
+            f"if (Test-Path -LiteralPath {ps_quote(backup_path)}) {{ "
+            f"Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath {ps_quote(target_path)}; "
+            f"Move-Item -Force -LiteralPath {ps_quote(backup_path)} -Destination {ps_quote(local_path)} }}\n"
         )
         prev = undo_script.read_text(encoding="utf-8-sig") if undo_script.is_file() else header
         undo_script.write_text(prev + cmd, encoding="utf-8-sig")

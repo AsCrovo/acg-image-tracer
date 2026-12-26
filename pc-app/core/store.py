@@ -56,6 +56,10 @@ class PcTracerStore:
 
     def _init_schema(self) -> None:
         with self._lock:
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            if self.db_path != ":memory:":
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS image_cache (
@@ -94,6 +98,7 @@ class PcTracerStore:
                     updated_at INTEGER NOT NULL,
                     PRIMARY KEY (run_id, file_path)
                 );
+                CREATE INDEX IF NOT EXISTS idx_batch_items_updated ON batch_items(updated_at DESC);
                 """
             )
             cols = {
@@ -144,9 +149,9 @@ class PcTracerStore:
                 return None
 
             rows = self._conn.execute(
-                "SELECT sha256, dhash_hex, engine_hits_json, scored_json FROM image_cache ORDER BY updated_at DESC LIMIT 8000"
+                "SELECT sha256, dhash_hex FROM image_cache ORDER BY updated_at DESC LIMIT 8000"
             ).fetchall()
-            best_row = None
+            best_sha = ""
             best_dist = max_hamming + 1
             for cand in rows:
                 cand_dhash = int(cand["dhash_hex"], 16)
@@ -155,17 +160,22 @@ class PcTracerStore:
                 dist = hamming_distance(dhash, cand_dhash)
                 if dist <= max_hamming and dist < best_dist:
                     best_dist = dist
-                    best_row = cand
+                    best_sha = cand["sha256"]
                     if dist == 0:
                         break
-            if best_row is not None:
-                return CachedImageSearch(
-                    sha256=best_row["sha256"],
-                    dhash=int(best_row["dhash_hex"], 16),
-                    engine_hits=json.loads(best_row["engine_hits_json"]),
-                    scored=json.loads(best_row["scored_json"]),
-                    matched_by=f"dhash(dist={best_dist})",
-                )
+            if best_sha:
+                best_row = self._conn.execute(
+                    "SELECT sha256, dhash_hex, engine_hits_json, scored_json FROM image_cache WHERE sha256 = ?",
+                    (best_sha,),
+                ).fetchone()
+                if best_row is not None:
+                    return CachedImageSearch(
+                        sha256=best_row["sha256"],
+                        dhash=int(best_row["dhash_hex"], 16),
+                        engine_hits=json.loads(best_row["engine_hits_json"]),
+                        scored=json.loads(best_row["scored_json"]),
+                        matched_by=f"dhash(dist={best_dist})",
+                    )
             return None
 
     def save_cache(
@@ -402,6 +412,9 @@ class PcTracerStore:
         limit: int = 300,
     ) -> list[StoredBatchItem]:
         """Search completed historical batch items across all runs or within one run."""
+        q = (query or "").strip().lower()
+        target_tier = (tier or "ALL").strip().upper()
+        max_rows = max(1, limit)
         sql = "SELECT * FROM batch_items WHERE status = 'done'"
         params: list[Any] = []
         if run_id:
@@ -409,13 +422,24 @@ class PcTracerStore:
             params.append(run_id)
         if starred_only:
             sql += " AND starred = 1"
+        if q:
+            like = f"%{q}%"
+            sql += (
+                " AND (LOWER(file_name) LIKE ? OR LOWER(file_path) LIKE ?"
+                " OR LOWER(scored_json) LIKE ? OR LOWER(filename_clue_json) LIKE ?)"
+            )
+            params.extend([like, like, like, like])
         sql += " ORDER BY updated_at DESC, rowid DESC"
+        if target_tier == "ALL" and run_id:
+            sql += " LIMIT ?"
+            params.append(max_rows)
+        elif target_tier == "ALL" and not q:
+            sql += " LIMIT ?"
+            params.append(max_rows * 3)
 
         with self._lock:
             rows = self._conn.execute(sql, tuple(params)).fetchall()
 
-        q = (query or "").strip().lower()
-        target_tier = (tier or "ALL").strip().upper()
         seen_paths: set[str] = set()
         out: list[StoredBatchItem] = []
 
@@ -539,14 +563,12 @@ class PcTracerStore:
         clean_pairs = list(dict.fromkeys((r, p) for r, p in pairs if r and p))
         if not clean_pairs:
             return 0
-        deleted = 0
         with self._lock:
-            for rid, fp in clean_pairs:
-                cur = self._conn.execute(
-                    "DELETE FROM batch_items WHERE run_id = ? AND file_path = ?",
-                    (rid, fp),
-                )
-                deleted += max(0, cur.rowcount or 0)
+            cur = self._conn.executemany(
+                "DELETE FROM batch_items WHERE run_id = ? AND file_path = ?",
+                clean_pairs,
+            )
+            deleted = max(0, cur.rowcount or 0)
             self._conn.commit()
         return deleted
 

@@ -25,6 +25,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -42,6 +43,24 @@ DEFAULT_BROWSER_PROFILE_DIR = APP_DIR / "browser_profile"
 DEFAULT_CHROME_PROFILE_DIR = DEFAULT_BROWSER_PROFILE_DIR  # backwards-compatible alias
 _PORT_FILENAME = "devtools_port.txt"
 _STARTUP_TIMEOUT_SEC = 30.0
+_CDP_ACTIVE_BATCH_LOCK = threading.Lock()
+_CDP_ACTIVE_BATCH_COUNT = 0
+
+
+def set_cdp_batch_active(active: bool) -> None:
+    """Track whether a batch browser task is currently occupying CDP tabs."""
+    global _CDP_ACTIVE_BATCH_COUNT
+    with _CDP_ACTIVE_BATCH_LOCK:
+        if active:
+            _CDP_ACTIVE_BATCH_COUNT += 1
+        else:
+            _CDP_ACTIVE_BATCH_COUNT = max(0, _CDP_ACTIVE_BATCH_COUNT - 1)
+
+
+def is_cdp_batch_active() -> bool:
+    """Return True while a batch search holds CDP tabs (used to defer background X checks)."""
+    with _CDP_ACTIVE_BATCH_LOCK:
+        return _CDP_ACTIVE_BATCH_COUNT > 0
 
 _WINDOWS_BROWSER_CANDIDATES: tuple[tuple[str, str], ...] = (
     ("chrome", r"Google\Chrome\Application\chrome.exe"),
@@ -397,7 +416,6 @@ def _spawn_browser(
         executable,
         f"--user-data-dir={profile_dir}",
         f"--remote-debugging-port={port}",
-        "--remote-allow-origins=*",
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-features=Translate,MediaRouter",

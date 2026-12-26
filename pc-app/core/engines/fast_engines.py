@@ -234,17 +234,26 @@ async def search_saucenao_with_quota(
     proxy_url: str = "",
     api_key: str = "",
     limit: int = 5,
+    client: httpx.AsyncClient | None = None,
 ) -> tuple[list[EngineHit], SauceNaoQuotaInfo]:
     params: dict[str, Any] = {"output_type": 2, "numres": limit}
     if api_key.strip():
         params["api_key"] = api_key.strip()
 
-    async with _make_client(proxy_url, timeout=20.0) as client:
+    if client is not None:
         resp = await client.post(
             "https://saucenao.com/search.php",
             params=params,
             files={"file": ("query.jpg", image_bytes, "image/jpeg")},
+            timeout=20.0,
         )
+    else:
+        async with _make_client(proxy_url, timeout=20.0) as local_client:
+            resp = await local_client.post(
+                "https://saucenao.com/search.php",
+                params=params,
+                files={"file": ("query.jpg", image_bytes, "image/jpeg")},
+            )
 
     data: dict[str, Any] = {}
     try:
@@ -462,7 +471,13 @@ class SauceNaoKeyPool:
                     slot.cooldown_until = max(slot.cooldown_until, time.monotonic() + wait_for)
         return None, best_short_wait
 
-    async def search(self, image_bytes: bytes, proxy_url: str = "", limit: int = 5) -> list[EngineHit]:
+    async def search(
+        self,
+        image_bytes: bytes,
+        proxy_url: str = "",
+        limit: int = 5,
+        client: httpx.AsyncClient | None = None,
+    ) -> list[EngineHit]:
         short_waits = 0
         tried_this_call: set[int] = set()
         while True:
@@ -494,12 +509,15 @@ class SauceNaoKeyPool:
                 await slot.limiter.acquire()
 
             try:
-                hits, quota = await search_saucenao_with_quota(
-                    image_bytes=image_bytes,
-                    proxy_url=proxy_url,
-                    api_key=slot.api_key,
-                    limit=limit,
-                )
+                sn_kwargs: dict[str, Any] = {
+                    "image_bytes": image_bytes,
+                    "proxy_url": proxy_url,
+                    "api_key": slot.api_key,
+                    "limit": limit,
+                }
+                if client is not None:
+                    sn_kwargs["client"] = client
+                hits, quota = await search_saucenao_with_quota(**sn_kwargs)
                 async with self._lock:
                     if quota.long_limit is not None:
                         slot.long_limit = quota.long_limit
@@ -587,12 +605,20 @@ async def search_tracemoe(
     image_bytes: bytes,
     proxy_url: str = "",
     limit: int = 4,
+    client: httpx.AsyncClient | None = None,
 ) -> list[EngineHit]:
-    async with _make_client(proxy_url, timeout=18.0) as client:
+    if client is not None:
         resp = await client.post(
             "https://api.trace.moe/search?anilistInfo",
             files={"image": ("query.jpg", image_bytes, "image/jpeg")},
+            timeout=18.0,
         )
+    else:
+        async with _make_client(proxy_url, timeout=18.0) as local_client:
+            resp = await local_client.post(
+                "https://api.trace.moe/search?anilistInfo",
+                files={"image": ("query.jpg", image_bytes, "image/jpeg")},
+            )
     if resp.status_code == 429:
         raise EngineRateLimitedError("Trace.moe 达到请求限流")
     if resp.status_code >= 400:
@@ -754,65 +780,85 @@ def _parse_ascii2d_html(
     return hits
 
 
+async def _run_ascii2d_on_client(
+    client: httpx.AsyncClient,
+    image_bytes: bytes,
+    limit: int = 5,
+    pass_timeout: bool = False,
+) -> list[EngineHit]:
+    post_kwargs: dict[str, Any] = {"files": {"file": ("query.jpg", image_bytes, "image/jpeg")}}
+    if pass_timeout:
+        post_kwargs["timeout"] = 22.0
+    resp = await client.post("https://ascii2d.net/search/file", **post_kwargs)
+    if _is_cloudflare_challenge(resp) or resp.status_code in (403, 503):
+        raise EngineRateLimitedError(
+            "Ascii2d 直连触发 Cloudflare 验证，遇到疑似/未找到项将自动弹出浏览器窗口供您验证并补搜",
+            is_daily_limit=True,
+        )
+    if resp.status_code == 429:
+        raise EngineRateLimitedError("Ascii2d 返回 HTTP 429 频次限制", is_daily_limit=False, retry_after_sec=20.0)
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Ascii2d HTTP {resp.status_code}")
+
+    color_url = str(resp.url)
+    color_limit = max(2, limit // 2) if "/color/" in color_url else limit
+    color_hits = _parse_ascii2d_html(resp.text, color_url, limit=color_limit, mode="color")
+    merged: list[EngineHit] = []
+    seen_urls: set[str] = set()
+    for hit in color_hits:
+        key = hit.source_url or hit.title
+        if key and key not in seen_urls:
+            seen_urls.add(key)
+            merged.append(hit)
+
+    if "/color/" in color_url:
+        bovw_url = color_url.replace("/color/", "/bovw/")
+        try:
+            get_kwargs: dict[str, Any] = {"timeout": 22.0} if pass_timeout else {}
+            bovw_resp = await client.get(bovw_url, **get_kwargs)
+            if bovw_resp.status_code == 200 and not _is_cloudflare_challenge(bovw_resp):
+                for hit in _parse_ascii2d_html(bovw_resp.text, str(bovw_resp.url), limit=limit, mode="bovw"):
+                    key = hit.source_url or hit.title
+                    if key and key not in seen_urls:
+                        seen_urls.add(key)
+                        merged.append(hit)
+                        if len(merged) >= limit:
+                            break
+        except Exception as exc:
+            logger.debug("Ascii2d bovw lookup skipped: %s", exc)
+    return merged[:limit]
+
+
 async def search_ascii2d(
     image_bytes: bytes,
     proxy_url: str = "",
     limit: int = 5,
+    client: httpx.AsyncClient | None = None,
 ) -> list[EngineHit]:
-    async with _make_client(proxy_url, timeout=22.0) as client:
-        resp = await client.post(
-            "https://ascii2d.net/search/file",
-            files={"file": ("query.jpg", image_bytes, "image/jpeg")},
-        )
-        if _is_cloudflare_challenge(resp) or resp.status_code in (403, 503):
-            raise EngineRateLimitedError(
-                "Ascii2d 直连触发 Cloudflare 验证，遇到疑似/未找到项将自动弹出浏览器窗口供您验证并补搜",
-                is_daily_limit=True,
-            )
-        if resp.status_code == 429:
-            raise EngineRateLimitedError("Ascii2d 返回 HTTP 429 频次限制", is_daily_limit=False, retry_after_sec=20.0)
-        if resp.status_code >= 400:
-            raise RuntimeError(f"Ascii2d HTTP {resp.status_code}")
-
-        color_url = str(resp.url)
-        color_limit = max(2, limit // 2) if "/color/" in color_url else limit
-        color_hits = _parse_ascii2d_html(resp.text, color_url, limit=color_limit, mode="color")
-        merged: list[EngineHit] = []
-        seen_urls: set[str] = set()
-        for hit in color_hits:
-            key = hit.source_url or hit.title
-            if key and key not in seen_urls:
-                seen_urls.add(key)
-                merged.append(hit)
-
-        # Always query Ascii2d's bovw (feature matching) endpoint when color URL is available
-        if "/color/" in color_url:
-            bovw_url = color_url.replace("/color/", "/bovw/")
-            try:
-                bovw_resp = await client.get(bovw_url)
-                if bovw_resp.status_code == 200 and not _is_cloudflare_challenge(bovw_resp):
-                    for hit in _parse_ascii2d_html(bovw_resp.text, str(bovw_resp.url), limit=limit, mode="bovw"):
-                        key = hit.source_url or hit.title
-                        if key and key not in seen_urls:
-                            seen_urls.add(key)
-                            merged.append(hit)
-                            if len(merged) >= limit:
-                                break
-            except Exception as exc:
-                logger.debug("Ascii2d bovw lookup skipped: %s", exc)
-    return merged[:limit]
+    if client is not None:
+        return await _run_ascii2d_on_client(client, image_bytes, limit=limit, pass_timeout=True)
+    async with _make_client(proxy_url, timeout=22.0) as local_client:
+        return await _run_ascii2d_on_client(local_client, image_bytes, limit=limit, pass_timeout=False)
 
 
 async def search_iqdb(
     image_bytes: bytes,
     proxy_url: str = "",
     limit: int = 5,
+    client: httpx.AsyncClient | None = None,
 ) -> list[EngineHit]:
-    async with _make_client(proxy_url, timeout=20.0) as client:
+    if client is not None:
         resp = await client.post(
             "https://iqdb.org/",
             files={"file": ("query.jpg", image_bytes, "image/jpeg")},
+            timeout=20.0,
         )
+    else:
+        async with _make_client(proxy_url, timeout=20.0) as local_client:
+            resp = await local_client.post(
+                "https://iqdb.org/",
+                files={"file": ("query.jpg", image_bytes, "image/jpeg")},
+            )
     if resp.status_code >= 400:
         raise RuntimeError(f"Iqdb HTTP {resp.status_code}")
 
@@ -865,14 +911,22 @@ async def search_animetrace(
     image_bytes: bytes,
     proxy_url: str = "",
     limit: int = 4,
+    client: httpx.AsyncClient | None = None,
 ) -> list[EngineHit]:
     """Query AnimeTrace character/work detection API."""
     b64 = base64.b64encode(image_bytes).decode("ascii")
-    async with _make_client(proxy_url, timeout=18.0) as client:
+    if client is not None:
         resp = await client.post(
             "https://api.animetrace.com/v1/search",
             json={"base64": b64, "is_multi": 1, "model": "pre_stable", "ai_detect": 1},
+            timeout=18.0,
         )
+    else:
+        async with _make_client(proxy_url, timeout=18.0) as local_client:
+            resp = await local_client.post(
+                "https://api.animetrace.com/v1/search",
+                json={"base64": b64, "is_multi": 1, "model": "pre_stable", "ai_detect": 1},
+            )
     if resp.status_code >= 400:
         raise RuntimeError(f"AnimeTrace HTTP {resp.status_code}")
 
@@ -991,16 +1045,26 @@ async def search_soutubot(
     image_bytes: bytes,
     proxy_url: str = "",
     limit: int = 4,
+    client: httpx.AsyncClient | None = None,
 ) -> list[EngineHit]:
     """Attempt Soutubot upload API gracefully; returns empty if endpoint requires browser token."""
     try:
-        async with _make_client(proxy_url, timeout=18.0) as client:
+        if client is not None:
             resp = await client.post(
                 "https://soutubot.moe/api/search",
                 headers={"Origin": "https://soutubot.moe", "Referer": "https://soutubot.moe/"},
                 files={"file": ("query.jpg", image_bytes, "image/jpeg")},
                 data={"factor": "1.2"},
+                timeout=18.0,
             )
+        else:
+            async with _make_client(proxy_url, timeout=18.0) as local_client:
+                resp = await local_client.post(
+                    "https://soutubot.moe/api/search",
+                    headers={"Origin": "https://soutubot.moe", "Referer": "https://soutubot.moe/"},
+                    files={"file": ("query.jpg", image_bytes, "image/jpeg")},
+                    data={"factor": "1.2"},
+                )
         if resp.status_code != 200:
             return []
         payload = resp.json()

@@ -26,8 +26,9 @@ class CacheRecord:
 class TraceCache:
     """Thread-safe SQLite store indexed by SHA256 and 64-bit dHash."""
 
-    def __init__(self, db_path: str = "./tracer_cache.db") -> None:
+    def __init__(self, db_path: str = "./tracer_cache.db", max_entries: int = 5000) -> None:
         self._db_path = db_path
+        self._max_entries = max(100, int(max_entries))
         if db_path != ":memory:":
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
@@ -37,6 +38,10 @@ class TraceCache:
 
     def _init_schema(self) -> None:
         with self._lock:
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            if self._db_path != ":memory:":
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS trace_cache (
@@ -88,10 +93,11 @@ class TraceCache:
                 return None
 
             rows = self._conn.execute(
-                "SELECT sha256, dhash_hex, stage1_json, stage2_json FROM trace_cache ORDER BY updated_at DESC LIMIT 5000"
+                "SELECT sha256, dhash_hex FROM trace_cache ORDER BY updated_at DESC LIMIT ?",
+                (self._max_entries,),
             ).fetchall()
 
-            best_row = None
+            best_sha = ""
             best_dist = max_hamming + 1
             for candidate in rows:
                 cand_dhash = int(candidate["dhash_hex"], 16)
@@ -100,20 +106,36 @@ class TraceCache:
                 dist = hamming_distance(dhash, cand_dhash)
                 if dist <= max_hamming and dist < best_dist:
                     best_dist = dist
-                    best_row = candidate
+                    best_sha = candidate["sha256"]
                     if dist == 0:
                         break
 
-            if best_row is not None:
-                return CacheRecord(
-                    sha256=best_row["sha256"],
-                    dhash=int(best_row["dhash_hex"], 16),
-                    stage1=self._parse_json(best_row["stage1_json"]),
-                    stage2=self._parse_json(best_row["stage2_json"]),
-                    matched_by="dhash",
-                    hamming_dist=best_dist,
-                )
+            if best_sha:
+                best_row = self._conn.execute(
+                    "SELECT sha256, dhash_hex, stage1_json, stage2_json FROM trace_cache WHERE sha256 = ?",
+                    (best_sha,),
+                ).fetchone()
+                if best_row is not None:
+                    return CacheRecord(
+                        sha256=best_row["sha256"],
+                        dhash=int(best_row["dhash_hex"], 16),
+                        stage1=self._parse_json(best_row["stage1_json"]),
+                        stage2=self._parse_json(best_row["stage2_json"]),
+                        matched_by="dhash",
+                        hamming_dist=best_dist,
+                    )
             return None
+
+    def _prune_locked(self) -> None:
+        self._conn.execute(
+            """
+            DELETE FROM trace_cache
+            WHERE sha256 NOT IN (
+                SELECT sha256 FROM trace_cache ORDER BY updated_at DESC, rowid DESC LIMIT ?
+            )
+            """,
+            (self._max_entries,),
+        )
 
     def save_stage1(self, sha256: str, dhash: int, stage1_data: dict[str, Any]) -> None:
         now = int(time.time())
@@ -131,6 +153,7 @@ class TraceCache:
                 """,
                 (sha256, dhash_hex, payload, now),
             )
+            self._prune_locked()
             self._conn.commit()
 
     def save_stage2(self, sha256: str, dhash: int, stage2_data: dict[str, Any]) -> None:
@@ -149,6 +172,7 @@ class TraceCache:
                 """,
                 (sha256, dhash_hex, payload, now),
             )
+            self._prune_locked()
             self._conn.commit()
 
     def stats(self) -> dict[str, int]:

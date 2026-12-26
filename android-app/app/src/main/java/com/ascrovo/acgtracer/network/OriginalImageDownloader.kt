@@ -6,6 +6,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.ascrovo.acgtracer.util.PreparedSearchImage
+import com.ascrovo.acgtracer.util.ShareImageIngestor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -19,6 +21,9 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
+import java.net.InetAddress
+import java.net.URI
 import java.util.concurrent.TimeUnit
 
 data class HdTarget(
@@ -53,6 +58,9 @@ object OriginalImageDownloader {
 
     private const val USER_AGENT =
         "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    const val MAX_URL_IMAGE_BYTES = 30L * 1024L * 1024L
+    private const val MAX_HD_IMAGE_BYTES = 80L * 1024L * 1024L
+    private const val MAX_REDIRECTS = 5
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -224,7 +232,11 @@ object OriginalImageDownloader {
             ?: urls["regular"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http") }
     }
 
-    suspend fun resolveHdImage(sourceUrl: String, pageIndex: Int = 0): Result<ResolvedHdImage> =
+    suspend fun resolveHdImage(
+        sourceUrl: String,
+        pageIndex: Int = 0,
+        pixivPhpSessId: String = "",
+    ): Result<ResolvedHdImage> =
         withContext(Dispatchers.IO) {
             val target = parseHdTargetUrl(sourceUrl, pageIndex)
                 ?: return@withContext Result.failure(
@@ -232,6 +244,7 @@ object OriginalImageDownloader {
                 )
 
             runCatching {
+                val cleanSess = PixivAccountClient.normalizePhpSessId(pixivPhpSessId)
                 val request = Request.Builder()
                     .url(target.apiUrl)
                     .header("User-Agent", USER_AGENT)
@@ -239,6 +252,9 @@ object OriginalImageDownloader {
                     .apply {
                         if (target.referer.isNotBlank()) {
                             header("Referer", target.referer)
+                        }
+                        if (target.platform == "pixiv" && cleanSess.isNotBlank()) {
+                            header("Cookie", "PHPSESSID=$cleanSess")
                         }
                     }
                     .build()
@@ -282,8 +298,9 @@ object OriginalImageDownloader {
         sourceUrl: String,
         preferredArtist: String = "",
         pageIndex: Int = 0,
+        pixivPhpSessId: String = "",
     ): HdDownloadResult = withContext(Dispatchers.IO) {
-        val resolved = resolveHdImage(sourceUrl, pageIndex).getOrElse { err ->
+        val resolved = resolveHdImage(sourceUrl, pageIndex, pixivPhpSessId).getOrElse { err ->
             return@withContext HdDownloadResult(
                 success = false,
                 errorMessage = err.message ?: "原图解析失败",
@@ -303,37 +320,35 @@ object OriginalImageDownloader {
                 .url(resolved.downloadUrl)
                 .header("User-Agent", USER_AGENT)
                 .apply {
-                    val referer = resolved.referer.ifBlank {
-                        if (resolved.downloadUrl.contains("pximg.net", ignoreCase = true)) {
-                            "https://www.pixiv.net/"
-                        } else {
-                            ""
-                        }
-                    }
+                    val referer = resolved.referer.ifBlank { inferRefererForUrl(resolved.downloadUrl) }
                     if (referer.isNotBlank()) {
                         header("Referer", referer)
                     }
                 }
                 .build()
 
-            val bytes = httpClient.newCall(req).execute().use { resp ->
+            val mimeType = mimeTypeForExtension(resolved.suggestedExtension)
+            val saved = httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     error("下载原图失败 (HTTP ${resp.code})")
                 }
-                resp.body.bytes()
+                val contentType = resp.header("Content-Type").orEmpty().substringBefore(';').trim().lowercase()
+                if (contentType.isNotEmpty() && !contentType.startsWith("image/") && contentType != "application/octet-stream") {
+                    error("站点返回非图片内容 ($contentType)，可能需在浏览器登录下载")
+                }
+                val contentLen = resp.header("Content-Length")?.toLongOrNull() ?: 0L
+                if (contentLen > MAX_HD_IMAGE_BYTES) {
+                    error("原图体积超过限制（最大 ${MAX_HD_IMAGE_BYTES / (1024 * 1024)} MB）")
+                }
+                val body = resp.body ?: error("下载到的原图数据为空")
+                streamImageToMediaStore(
+                    context = context,
+                    fileName = filename,
+                    mimeType = mimeType,
+                    input = body.byteStream(),
+                    maxBytes = MAX_HD_IMAGE_BYTES,
+                )
             }
-
-            if (bytes.isEmpty()) {
-                error("下载到的原图数据为空")
-            }
-
-            val mimeType = mimeTypeForExtension(resolved.suggestedExtension)
-            val saved = writeImageToMediaStore(
-                context = context,
-                fileName = filename,
-                mimeType = mimeType,
-                bytes = bytes,
-            )
 
             HdDownloadResult(
                 success = true,
@@ -341,7 +356,7 @@ object OriginalImageDownloader {
                 savedUri = saved.second,
                 artist = finalArtist,
                 platform = resolved.platform,
-                bytesWritten = bytes.size.toLong(),
+                bytesWritten = saved.third,
             )
         }.getOrElse { err ->
             HdDownloadResult(
@@ -351,6 +366,162 @@ object OriginalImageDownloader {
                 platform = resolved.platform,
             )
         }
+    }
+
+    fun isHttpImageUrl(raw: String): Boolean {
+        val text = raw.trim()
+        if (text.isEmpty() || text.any(Char::isWhitespace)) return false
+        return runCatching {
+            val uri = URI(text)
+            val scheme = uri.scheme?.lowercase().orEmpty()
+            (scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank()
+        }.getOrDefault(false)
+    }
+
+    fun inferRefererForUrl(url: String): String {
+        val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
+        return when {
+            host.endsWith("pximg.net") || host.endsWith("pixiv.net") -> "https://www.pixiv.net/"
+            host.endsWith("twimg.com") || host.endsWith("x.com") || host.endsWith("twitter.com") -> "https://x.com/"
+            host.endsWith("hdslb.com") || host.endsWith("bilibili.com") -> "https://www.bilibili.com/"
+            host.endsWith("yande.re") -> "https://yande.re/"
+            host.endsWith("konachan.com") || host.endsWith("konachan.net") -> "https://$host/"
+            host.endsWith("gelbooru.com") -> "https://gelbooru.com/"
+            host.endsWith("donmai.us") -> "https://$host/"
+            else -> ""
+        }
+    }
+
+    private fun validatePublicHttpUrl(url: String): String {
+        if (!isHttpImageUrl(url)) error("请输入有效的 http:// 或 https:// 图片链接")
+        val uri = URI(url.trim())
+        val host = uri.host?.trim()?.lowercase().orEmpty()
+        if (host == "localhost" || host == "localhost.localdomain" || host.endsWith(".local")) {
+            error("出于安全考虑，禁止访问本地/内网地址")
+        }
+        val addrs = runCatching { InetAddress.getAllByName(host) }.getOrNull()
+        addrs?.forEach { addr ->
+            if (addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress ||
+                addr.isAnyLocalAddress || addr.isMulticastAddress
+            ) {
+                error("出于安全考虑，禁止访问私有或回环 IP")
+            }
+        }
+        return url.trim()
+    }
+
+    /**
+     * Streams a pasted HTTP/HTTPS image URL into private cache with SSRF protection,
+     * Content-Type check, and size limit, then prepares it for immediate parallel search.
+     */
+    suspend fun downloadImageUrlToPrepared(
+        context: Context,
+        rawUrl: String,
+        maxBytes: Long = MAX_URL_IMAGE_BYTES,
+    ): Result<PreparedSearchImage> = withContext(Dispatchers.IO) {
+        runCatching {
+            val noRedirectClient = httpClient.newBuilder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
+            var currentUrl = validatePublicHttpUrl(rawUrl)
+            val cacheDir = File(context.cacheDir, "url_imports").apply { mkdirs() }
+            cacheDir.listFiles()
+                ?.sortedByDescending { it.lastModified() }
+                ?.drop(16)
+                ?.forEach { runCatching { it.delete() } }
+
+            var savedFile: File? = null
+            var displayName = "url_image.jpg"
+
+            for (hop in 0..MAX_REDIRECTS) {
+                currentUrl = validatePublicHttpUrl(currentUrl)
+                val req = Request.Builder()
+                    .url(currentUrl)
+                    .header("User-Agent", USER_AGENT)
+                    .apply {
+                        val ref = inferRefererForUrl(currentUrl)
+                        if (ref.isNotBlank()) header("Referer", ref)
+                    }
+                    .build()
+
+                val nextRedirect = noRedirectClient.newCall(req).execute().use { resp ->
+                    if (resp.code in listOf(301, 302, 303, 307, 308)) {
+                        val loc = resp.header("Location")?.trim().orEmpty()
+                        if (loc.isEmpty()) error("图片链接重定向缺少目标地址")
+                        return@use URI(currentUrl).resolve(loc).toString()
+                    }
+                    if (!resp.isSuccessful) {
+                        error("下载图片失败 (HTTP ${resp.code})")
+                    }
+                    val contentType = resp.header("Content-Type").orEmpty().substringBefore(';').trim().lowercase()
+                    if (contentType.isNotEmpty() && !contentType.startsWith("image/") && contentType != "application/octet-stream") {
+                        error("链接返回非图片内容 ($contentType)，请粘贴图片直链")
+                    }
+                    val contentLen = resp.header("Content-Length")?.toLongOrNull() ?: 0L
+                    if (contentLen > maxBytes) {
+                        error("图片体积超过限制（最大 ${maxBytes / (1024 * 1024)} MB）")
+                    }
+                    val body = resp.body ?: error("下载到的图片数据为空")
+                    val ext = when (contentType) {
+                        "image/png" -> "png"
+                        "image/webp" -> "webp"
+                        "image/gif" -> "gif"
+                        "image/bmp" -> "bmp"
+                        else -> inferExtension(currentUrl)
+                    }
+                    val rawPathName = runCatching {
+                        URI(currentUrl).path.substringAfterLast('/').replace(Regex("""[^A-Za-z0-9._\-]+"""), "_")
+                    }.getOrDefault("")
+                    val cleanStem = rawPathName.substringBeforeLast('.').take(72).ifBlank { "url_${System.currentTimeMillis()}" }
+                    displayName = "$cleanStem.$ext"
+                    val outFile = File(cacheDir, "${System.currentTimeMillis()}_$displayName")
+                    try {
+                        copyStreamWithLimit(body.byteStream(), FileOutputStream(outFile), maxBytes)
+                    } catch (t: Throwable) {
+                        outFile.delete()
+                        throw t
+                    }
+                    savedFile = outFile
+                    null
+                }
+                if (nextRedirect == null) break
+                currentUrl = nextRedirect
+                if (hop == MAX_REDIRECTS) error("图片链接重定向次数过多")
+            }
+
+            val finalFile = savedFile ?: error("未能下载图片")
+            try {
+                val prepared = ShareImageIngestor.ingestUris(
+                    context = context,
+                    uris = listOf(Uri.fromFile(finalFile)),
+                    originalFilenameHint = displayName,
+                )
+                prepared.firstOrNull() ?: error("下载的内容不是有效的图片文件")
+            } finally {
+                runCatching { finalFile.delete() }
+            }
+        }
+    }
+
+    private fun copyStreamWithLimit(input: InputStream, output: java.io.OutputStream, maxBytes: Long): Long {
+        var total = 0L
+        val buf = ByteArray(64 * 1024)
+        input.use { inp ->
+            output.use { out ->
+                while (true) {
+                    val read = inp.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > maxBytes) {
+                        error("图片体积超过限制（最大 ${maxBytes / (1024 * 1024)} MB）")
+                    }
+                    out.write(buf, 0, read)
+                }
+            }
+        }
+        if (total == 0L) error("下载到的图片数据为空")
+        return total
     }
 
     private fun inferExtension(url: String): String {
@@ -387,12 +558,13 @@ object OriginalImageDownloader {
         return "$stem.$ext"
     }
 
-    private fun writeImageToMediaStore(
+    private fun streamImageToMediaStore(
         context: Context,
         fileName: String,
         mimeType: String,
-        bytes: ByteArray,
-    ): Pair<String, Uri?> {
+        input: InputStream,
+        maxBytes: Long,
+    ): Triple<String, Uri?, Long> {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val values = ContentValues().apply {
@@ -404,13 +576,12 @@ object OriginalImageDownloader {
             val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                 ?: error("无法创建相册图片条目")
             try {
-                resolver.openOutputStream(uri)?.use { out ->
-                    out.write(bytes)
-                } ?: error("无法打开相册输出流")
+                val out = resolver.openOutputStream(uri) ?: error("无法打开相册输出流")
+                val written = copyStreamWithLimit(input, out, maxBytes)
                 values.clear()
                 values.put(MediaStore.Images.Media.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
-                return "Pictures/AcgImageTracer/$fileName" to uri
+                return Triple("Pictures/AcgImageTracer/$fileName", uri, written)
             } catch (t: Throwable) {
                 runCatching { resolver.delete(uri, null, null) }
                 throw t
@@ -422,9 +593,18 @@ object OriginalImageDownloader {
                 "AcgImageTracer",
             )
             dir.mkdirs()
-            val outFile = File(dir, fileName)
-            FileOutputStream(outFile).use { it.write(bytes) }
-            return outFile.absolutePath to Uri.fromFile(outFile)
+            var outFile = File(dir, fileName)
+            if (outFile.exists()) {
+                val stem = fileName.substringBeforeLast('.')
+                val ext = fileName.substringAfterLast('.', "jpg")
+                var idx = 1
+                while (outFile.exists()) {
+                    outFile = File(dir, "${stem}_$idx.$ext")
+                    idx++
+                }
+            }
+            val written = copyStreamWithLimit(input, FileOutputStream(outFile), maxBytes)
+            return Triple(outFile.absolutePath, Uri.fromFile(outFile), written)
         }
     }
 }

@@ -171,7 +171,14 @@ def _write_png_metadata(file_path: Path, meta: ImageProvenanceMetadata, xmp_byte
             fd, tmp_name = tempfile.mkstemp(prefix=".meta_", suffix=".png", dir=str(file_path.parent))
             os.close(fd)
             tmp_path = Path(tmp_name)
-            img.save(tmp_path, format="PNG", pnginfo=pnginfo)
+            save_kwargs: dict[str, Any] = {"format": "PNG", "pnginfo": pnginfo}
+            icc = (getattr(img, "info", {}) or {}).get("icc_profile")
+            if isinstance(icc, (bytes, bytearray)) and icc:
+                save_kwargs["icc_profile"] = bytes(icc)
+            dpi = (getattr(img, "info", {}) or {}).get("dpi")
+            if dpi is not None:
+                save_kwargs["dpi"] = dpi
+            img.save(tmp_path, **save_kwargs)
         os.replace(tmp_path, file_path)
         return True
     except Exception as exc:
@@ -230,6 +237,20 @@ def _inject_jpeg_xmp(jpeg_bytes: bytes, xmp_bytes: bytes) -> bytes:
     return bytes(out)
 
 
+def _atomic_write_bytes(file_path: Path, data: bytes, suffix: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=".meta_", suffix=suffix, dir=str(file_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, file_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _write_jpeg_metadata(file_path: Path, meta: ImageProvenanceMetadata, xmp_bytes: bytes) -> bool:
     try:
         raw = file_path.read_bytes()
@@ -238,7 +259,7 @@ def _write_jpeg_metadata(file_path: Path, meta: ImageProvenanceMetadata, xmp_byt
         piexif.insert(exif_bytes, raw, buf)
         with_exif = buf.getvalue()
         with_xmp = _inject_jpeg_xmp(with_exif, xmp_bytes)
-        file_path.write_bytes(with_xmp)
+        _atomic_write_bytes(file_path, with_xmp, file_path.suffix or ".jpg")
         return True
     except Exception as exc:
         logger.debug("JPEG metadata write failed for %s: %s", file_path, exc)
@@ -317,7 +338,7 @@ def _write_webp_metadata(file_path: Path, meta: ImageProvenanceMetadata, xmp_byt
         body.extend(_riff_chunk(b"XMP ", xmp_bytes))
 
         out = b"RIFF" + struct.pack("<I", 4 + len(body)) + b"WEBP" + bytes(body)
-        file_path.write_bytes(out)
+        _atomic_write_bytes(file_path, out, ".webp")
         return True
     except Exception as exc:
         logger.debug("WebP lossless metadata write failed for %s: %s", file_path, exc)

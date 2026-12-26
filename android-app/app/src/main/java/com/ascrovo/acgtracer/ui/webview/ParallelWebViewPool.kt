@@ -463,7 +463,7 @@ class ParallelWebViewPool(
             javaScriptEnabled = true
             domStorageEnabled = true
             databaseEnabled = true
-            allowFileAccess = true
+            allowFileAccess = false
             allowContentAccess = true
             useWideViewPort = true
             loadWithOverviewMode = true
@@ -513,6 +513,9 @@ class ParallelWebViewPool(
                     currentImage != null
                 ) {
                     launchDirectMultipartUpload(slot)
+                    return true
+                }
+                if (!request.hasGesture()) {
                     return true
                 }
                 runCatching {
@@ -766,9 +769,27 @@ class ParallelWebViewPool(
         Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
     }.getOrDefault("")
 
+    private fun isBridgeUploadAllowed(slot: SiteSlot?): Boolean {
+        if (slot == null || currentImage == null || currentImageBase64.isEmpty()) return false
+        val stateUrl = _tabStates.value[slot.config.id]?.currentUrl.orEmpty()
+        val allowedHost = runCatching { Uri.parse(slot.config.url).host?.lowercase() }.getOrNull().orEmpty()
+        val postHost = runCatching { Uri.parse(slot.config.postActionUrl).host?.lowercase() }.getOrNull().orEmpty()
+        if (stateUrl.isNotBlank() && allowedHost.isNotBlank()) {
+            val curHost = runCatching { Uri.parse(stateUrl).host?.lowercase() }.getOrNull().orEmpty()
+            val matchesConfigured = curHost.isBlank() ||
+                curHost == allowedHost || curHost.endsWith(".$allowedHost") ||
+                (postHost.isNotBlank() && (curHost == postHost || curHost.endsWith(".$postHost")))
+            if (!matchesConfigured) return false
+        }
+        return true
+    }
+
     private inner class TracerJsBridge(private val siteId: String) {
         @JavascriptInterface
-        fun getImageBase64(): String = currentImageBase64
+        fun getImageBase64(): String {
+            val slot = slots[siteId] ?: return ""
+            return if (isBridgeUploadAllowed(slot)) currentImageBase64 else ""
+        }
 
         @JavascriptInterface
         fun getImageMime(): String = "image/jpeg"

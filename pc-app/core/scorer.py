@@ -62,6 +62,13 @@ def _canonical_artwork_key(url: str) -> str:
     return url.split("?", 1)[0].rstrip("/").lower()
 
 
+def _is_ascii2d_direct_post_url(url: str) -> bool:
+    """Return True only when *url* points to an actual Pixiv artwork or X/Twitter status post."""
+    if not url:
+        return False
+    return bool(_PIXIV_URL_RE.search(url) or _TWITTER_URL_RE.search(url))
+
+
 def _hit_priority_score(hit: EngineHit) -> float:
     if hit.engine == "FilenameParser":
         return 1000.0 if (hit.similarity or 0.0) >= 95.0 else 10.0
@@ -75,9 +82,7 @@ def _hit_priority_score(hit: EngineHit) -> float:
         base += 10.0
     elif hit.engine == "EHentai":
         base += 55.0
-    elif hit.engine == "Ascii2d" and (
-        "pixiv.net" in hit.source_url or "x.com/" in hit.source_url or "twitter.com/" in hit.source_url
-    ):
+    elif hit.engine == "Ascii2d" and _is_ascii2d_direct_post_url(hit.source_url):
         base += 72.0
     elif hit.engine in ("GoogleLens", "Yandex", "Copyseeker"):
         base += 45.0
@@ -209,13 +214,7 @@ def score_image(
             return True
         if h.engine == "Soutubot" and sim >= 88.0:
             return True
-        if h.engine == "Ascii2d" and (
-            "pixiv.net/artworks/" in h.source_url
-            or "pixiv.net/i/" in h.source_url
-            or "pixiv.net/member_illust" in h.source_url
-            or "x.com/" in h.source_url
-            or "twitter.com/" in h.source_url
-        ):
+        if h.engine == "Ascii2d" and _is_ascii2d_direct_post_url(h.source_url):
             return True
         return False
 
@@ -314,13 +313,7 @@ def score_image(
         if h.engine == "Soutubot" and sim >= 88.0:
             is_matched, reason, matched_hit = True, f"Soutubot 高相似度命中 ({sim}%)", h
             break
-        if h.engine == "Ascii2d" and (
-            "pixiv.net/artworks/" in h.source_url
-            or "pixiv.net/i/" in h.source_url
-            or "pixiv.net/member_illust" in h.source_url
-            or "x.com/" in h.source_url
-            or "twitter.com/" in h.source_url
-        ):
+        if h.engine == "Ascii2d" and _is_ascii2d_direct_post_url(h.source_url):
             is_matched, reason, matched_hit = True, f"Ascii2d 命中原帖 ({h.source_url})", h
             break
         if h.extra.get("thumb_verified") is True and (

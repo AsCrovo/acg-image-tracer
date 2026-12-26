@@ -39,8 +39,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.ascrovo.acgtracer.data.ConnectionMode
@@ -266,8 +271,9 @@ fun AiAssistBottomSheet(
                                 color = MaterialTheme.colorScheme.primary,
                             )
                         }
+                        val codeBg = MaterialTheme.colorScheme.surfaceContainerHighest
                         Text(
-                            text = stage2Result.analysisMarkdown,
+                            text = formatSimpleMarkdown(stage2Result.analysisMarkdown, codeBg),
                             style = MaterialTheme.typography.bodyMedium,
                         )
                         if (stage2Result.verifiedSources.isNotEmpty()) {
@@ -528,6 +534,50 @@ private fun copyText(context: Context, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     cm.setPrimaryClip(ClipData.newPlainText("tag", text))
     Toast.makeText(context, "已复制: $text", Toast.LENGTH_SHORT).show()
+}
+
+private fun formatSimpleMarkdown(
+    markdown: String,
+    codeBg: androidx.compose.ui.graphics.Color,
+): AnnotatedString = buildAnnotatedString {
+    val lines = markdown.replace("\r\n", "\n").split('\n')
+    val inlineTokenRe = Regex("""\*\*(.+?)\*\*|`([^`]+)`""")
+    lines.forEachIndexed { idx, rawLine ->
+        val trimmed = rawLine.trimStart()
+        val headingMatch = Regex("""^(#{1,4})\s+(.+)$""").find(trimmed)
+        if (headingMatch != null) {
+            withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                append(headingMatch.groupValues[2])
+            }
+        } else {
+            val content = when {
+                trimmed.startsWith("- ") || trimmed.startsWith("* ") -> "• " + trimmed.drop(2)
+                else -> rawLine
+            }
+            var cursor = 0
+            for (m in inlineTokenRe.findAll(content)) {
+                if (m.range.first > cursor) {
+                    append(content.substring(cursor, m.range.first))
+                }
+                val bold = m.groupValues[1]
+                val code = m.groupValues[2]
+                if (bold.isNotEmpty()) {
+                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                        append(bold)
+                    }
+                } else {
+                    withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg)) {
+                        append(code)
+                    }
+                }
+                cursor = m.range.last + 1
+            }
+            if (cursor < content.length) {
+                append(content.substring(cursor))
+            }
+        }
+        if (idx < lines.lastIndex) append('\n')
+    }
 }
 
 fun openExternalUrl(

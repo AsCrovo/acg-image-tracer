@@ -2,7 +2,7 @@
 
 跨平台（**Android + Windows PC + 可选 AI 服务端**）二次元插画 / 番剧截图 / 漫图溯源与自动归档套件，聚焦低流量、高速直出、多引擎协同与 AI 深度考据。
 
-**当前版本：`v1.2.2`**（PC 端浏览器复用与 UI 修复版；Android APK 与服务端沿用 `v1.2.0`） · [下载最新版本](https://github.com/AsCrovo/acg-image-tracer/releases/latest)
+**当前版本：`v1.3.0`**（PC 端 / Android 端 / 服务端全面安全加固、体验与视觉升级及 URL 直链粘贴搜图版） · [下载最新版本](https://github.com/AsCrovo/acg-image-tracer/releases/latest)
 
 ## 模块结构
 
@@ -14,19 +14,20 @@
 
 ## 下载安装
 
-前往 [Releases](https://github.com/AsCrovo/acg-image-tracer/releases) 页面下载。本次 `v1.2.2` 仅更新 Windows PC 端；Android APK 沿用 `v1.2.0` Release：
+前往 [Releases](https://github.com/AsCrovo/acg-image-tracer/releases) 页面下载。本次 `v1.3.0` 同步更新 Windows PC 端、Android APK 与可选自建服务端：
 
 | 文件 | 适用平台 | 说明 |
 |:--|:--|:--|
-| `AcgImageTracerPC-v1.2.2-win64-setup.exe` | Windows 10 / 11 (x64) | **推荐**：标准 Windows 安装包（简体中文向导，免 UAC 管理员弹窗），默认安装至 `%LOCALAPPDATA%\Programs\AcgImageTracerPC`，支持自定义路径、开始菜单/桌面快捷方式、覆盖升级与标准卸载。 |
-| `SHA256SUMS.txt` | 通用 | `v1.2.2` 发布产物的 SHA-256 校验值。 |
-| `AcgImageTracer-v1.2.0-android.apk`（见 `v1.2.0` Release） | Android 8.0+（`minSdk 26`） | 无代码变更，直接安装即可。**沿用 debug 签名**，可原地覆盖安装，本地历史与设置保留。 |
+| `AcgImageTracerPC-v1.3.0-win64-setup.exe` | Windows 10 / 11 (x64) | **推荐**：标准 Windows 安装包（简体中文向导，免 UAC 管理员弹窗），默认安装至 `%LOCALAPPDATA%\Programs\AcgImageTracerPC`，支持自定义路径、开始菜单/桌面快捷方式、覆盖升级与标准卸载。 |
+| `AcgImageTracer-v1.3.0-android.apk` | Android 8.0+（`minSdk 26`） | **沿用 debug 签名**，可原地覆盖安装，本地历史、收藏与设置完整保留。 |
+| `SHA256SUMS.txt` | 通用 | `v1.3.0` 发布产物的 SHA-256 校验值。 |
 
 校验完整性：
 
 ```powershell
 # Windows PowerShell
-Get-FileHash .\AcgImageTracerPC-v1.2.2-win64-setup.exe -Algorithm SHA256
+Get-FileHash .\AcgImageTracerPC-v1.3.0-win64-setup.exe -Algorithm SHA256
+Get-FileHash .\AcgImageTracer-v1.3.0-android.apk -Algorithm SHA256
 ```
 
 ```bash
@@ -34,7 +35,7 @@ Get-FileHash .\AcgImageTracerPC-v1.2.2-win64-setup.exe -Algorithm SHA256
 sha256sum -c SHA256SUMS.txt
 ```
 
-> **关于签名**：自 `v1.1.0` 起 Android Release APK 复用 debug 签名配置（`signingConfig = signingConfigs.getByName("debug")`），保证 release / debug 两种构建的 `applicationId` 与签名身份一致，**可原地覆盖升级而不丢失本地数据**。`v1.2.0` 继续沿用同一签名，证书 SHA-256 固定为 `62346eb743643b20fc5b6ea3a715eb1c8ec0dbd56d66ce5fa0eb86e692d16db8`。
+> **关于签名**：自 `v1.1.0` 起 Android Release APK 复用 debug 签名配置（`signingConfig = signingConfigs.getByName("debug")`），保证 release / debug 两种构建的 `applicationId` 与签名身份一致，**可原地覆盖升级而不丢失本地数据**。`v1.3.0` 继续沿用同一签名，证书 SHA-256 固定为 `62346eb743643b20fc5b6ea3a715eb1c8ec0dbd56d66ce5fa0eb86e692d16db8`。
 
 ---
 
@@ -60,6 +61,31 @@ sha256sum -c SHA256SUMS.txt
 - FastAPI + SQLite dHash 相似缓存 + Flash 结构化快筛（OCR/角色）+ Danbooru/Trace.moe 确定性反查 + Pro Search-Grounding 深搜 + 多 Key SauceNAO 应急中转。
 
 ---
+
+## v1.3.0 新特性
+
+### 新增功能：粘贴图片 URL 直链搜图（PC & Android）
+
+- **PC 端**：在「输入路径」框直接粘贴 `http://` / `https://` 图片直链后回车或点「开始批量溯源」，或剪贴板含图片链接时直接点「📋 粘贴图片」/ `Ctrl+V`，程序自动安全拉取到本地缓存并立即开搜（带 SSRF 内网/回环 IP 拦截、重定向逐跳校验、30MB 体积上限、`Content-Type: image/*` 与图片头验证、常用图床 `Referer` 自动适配）。
+- **Android 端**：首页新增「粘贴图片链接」按钮与弹窗（打开时自动识别剪贴板图片链接并拉取），全程流式写入私有缓存（30MB 上限、SSRF 拦截、`Content-Type` 校验与常用 `Referer`），拉取后立即进入多引擎并行搜图。
+
+### 安全与稳定性修复（全部 P0）
+
+- **PC 端**：详情面板 `QTextBrowser` HTML 转义与 `http/https` scheme 过滤；回滚脚本 `undo_organize.ps1` / `undo_replace.ps1` 改为单引号 + `-LiteralPath`（修复 `[pixiv]` 通配符失效与命令注入）；移除托管 Chrome `--remote-allow-origins=*`；统一配置写入路径并改为原子替换（损坏自动备份 `.corrupt.<ts>`）；修复 Ascii2d 将 X/Twitter 主页误判为原帖命中（要求 `/status/<id>`）。
+- **Android 端**：关闭 `allowBackup` 与全局明文 HTTP（`network_security_config.xml` 仅对 `127.0.0.1`/`localhost` 放行 SSH 隧道）；新增 `CredentialVault`（Android Keystore AES-256-GCM 加密 SSH 凭据/Token/`PHPSESSID`/SauceNAO Key，平滑兼容旧明文）；`ParallelWebViewPool` 关闭 `allowFileAccess` 并为 JS Bridge 增加站点域名门控、外链跳转增加手势检查；`OriginalImageDownloader` 改为 64KB 流式写入 MediaStore 并校验 `Content-Type` 与体积上限防 OOM。
+- **Server 端**：`verify_auth` 改用 `hmac.compare_digest` 并对非回环地址强制要求 `TRACER_API_TOKEN`；上传读图改为 64KB 分块上限防 300MB 内存 OOM；`deploy_server.sh` 默认不再打印明文 Token；`search_saucenao_relay` 精确区分 30 秒短限流与 24 小时日限，API Key 冷却键改 SHA-256 摘要。
+
+### 体验、性能与视觉升级（全部 P1）
+
+- **PC 端**：快速引擎网络/代理异常自诊断提示（不再静默全批变未找到）；`PcTracerStore` 开启 WAL/`busy_timeout`、两段式 dHash 缓存查询、SQL 预筛选与批量删除；`_read_orca_reply()` 异步化不阻塞主界面；`DARK_STYLE` 补齐 `:disabled` 与 `QToolTip`，修复浅色禁用态已勾选白勾隐身，关注按钮支持状态配色；结果表与历史表启用交替行色、中文化彩色分级徽章与相似度色阶；预览图适配 HiDPI `devicePixelRatio` 与窗口缩放，加入 LRU 缓存与 `Ctrl+O` / `M` / `U` / 双击打开原出处快捷键；缩略图复核补 `Referer` 与 2MB 体积上限；批搜复用共享 `httpx.AsyncClient` 连接池；批搜占用 CDP 时推迟后台 X 关注检测防冲突；JPEG/WebP 元数据原子写回、PNG 保留 `icc_profile`/`dpi`；高清原图下载支持透传 Pixiv `PHPSESSID`。
+- **Android 端**：提升顶栏按钮触控热区并在 Tab 下方增加细进度条；历史缩略图生成补齐 EXIF 方向校正，列表改用 Coil `AsyncImage` 缓存；高清原图解析支持透传 Pixiv `PHPSESSID`；`AiAssistBottomSheet` 集成轻量 Markdown 渲染器（告别裸 `**`）；新增 `values-night/themes.xml` 消除暗色冷启动白闪；首页增加历史记录快捷入口按钮。
+- **Server 端**：`TraceCache` 开启 WAL、两段式 dHash 查找并新增 5000 条自动淘汰；PIL 哈希与图像压缩移入 `asyncio.to_thread` 避免阻塞事件循环。
+
+### 质量声明
+
+- **PC 端单元测试**：`50 passed`（含 v1.3.0 安全、评分、URL 校验与 UI 隔离回归测试）。
+- **服务端单元测试**：`7 passed`（含 30s 短限、Fail-Closed、流式 413 限额与缓存淘汰测试）。
+- **Android 端**：`37 passed`（`SourceAppContractTest` 12 + `TracerCoreLogicTest` 25，含 URL 校验与 Referer 测试）；`versionName='1.3.0'`、`versionCode='4'`，沿用 debug 签名可覆盖升级。
 
 ## v1.2.2 新特性
 

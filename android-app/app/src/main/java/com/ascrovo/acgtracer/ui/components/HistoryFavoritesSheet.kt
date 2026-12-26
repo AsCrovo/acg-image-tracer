@@ -1,7 +1,5 @@
 package com.ascrovo.acgtracer.ui.components
 
-import android.graphics.BitmapFactory
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -40,19 +38,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil3.compose.AsyncImage
 import com.ascrovo.acgtracer.data.FavoriteArtistEntry
 import com.ascrovo.acgtracer.data.TraceHistoryEntry
 import com.ascrovo.acgtracer.data.TraceHistoryLogic
@@ -63,8 +59,6 @@ import com.ascrovo.acgtracer.util.FollowUiState
 import com.ascrovo.acgtracer.util.SocialFollowLogic
 import com.ascrovo.acgtracer.util.SocialPlatform
 import com.ascrovo.acgtracer.util.WebResultExtractor
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -392,17 +386,8 @@ private fun HistoryItemCard(
     onOpenSocialLogin: ((SocialPlatform) -> Unit)?,
     onRetryOrWebFollow: ((FollowTarget) -> Unit)?,
 ) {
-    val thumbBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = entry.thumbPath) {
-        value = if (entry.thumbPath.isNotBlank()) {
-            withContext(Dispatchers.IO) {
-                runCatching {
-                    val file = File(entry.thumbPath)
-                    if (file.exists()) BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap() else null
-                }.getOrNull()
-            }
-        } else {
-            null
-        }
+    val thumbFile = remember(entry.thumbPath) {
+        entry.thumbPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf(File::exists)
     }
 
     Surface(
@@ -426,10 +411,9 @@ private fun HistoryItemCard(
                         .background(MaterialTheme.colorScheme.surfaceContainerHighest),
                     contentAlignment = Alignment.Center,
                 ) {
-                    val bmp = thumbBitmap
-                    if (bmp != null) {
-                        Image(
-                            bitmap = bmp,
+                    if (thumbFile != null) {
+                        AsyncImage(
+                            model = thumbFile,
                             contentDescription = entry.displayName,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.matchParentSize(),

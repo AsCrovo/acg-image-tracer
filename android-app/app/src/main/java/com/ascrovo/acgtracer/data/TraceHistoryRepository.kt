@@ -3,6 +3,8 @@ package com.ascrovo.acgtracer.data
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -203,16 +205,34 @@ class TraceHistoryRepository(
                 inPreferredConfig = Bitmap.Config.RGB_565
             }
             val sampled = BitmapFactory.decodeFile(imageFile.absolutePath, decodeOpts) ?: return ""
-            val maxSide = max(sampled.width, sampled.height)
+            val orientation = runCatching {
+                ExifInterface(imageFile.absolutePath).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+            val oriented = when (orientation) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> Bitmap.createBitmap(
+                    sampled, 0, 0, sampled.width, sampled.height, Matrix().apply { postRotate(90f) }, true,
+                ).also { if (it !== sampled) sampled.recycle() }
+                ExifInterface.ORIENTATION_ROTATE_180 -> Bitmap.createBitmap(
+                    sampled, 0, 0, sampled.width, sampled.height, Matrix().apply { postRotate(180f) }, true,
+                ).also { if (it !== sampled) sampled.recycle() }
+                ExifInterface.ORIENTATION_ROTATE_270 -> Bitmap.createBitmap(
+                    sampled, 0, 0, sampled.width, sampled.height, Matrix().apply { postRotate(270f) }, true,
+                ).also { if (it !== sampled) sampled.recycle() }
+                else -> sampled
+            }
+            val maxSide = max(oriented.width, oriented.height)
             val scaled = if (maxSide > MAX_THUMB_PX) {
                 val scale = MAX_THUMB_PX.toFloat() / maxSide.toFloat()
-                val dstW = (sampled.width * scale).roundToInt().coerceAtLeast(1)
-                val dstH = (sampled.height * scale).roundToInt().coerceAtLeast(1)
-                Bitmap.createScaledBitmap(sampled, dstW, dstH, true).also {
-                    if (it !== sampled) sampled.recycle()
+                val dstW = (oriented.width * scale).roundToInt().coerceAtLeast(1)
+                val dstH = (oriented.height * scale).roundToInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(oriented, dstW, dstH, true).also {
+                    if (it !== oriented) oriented.recycle()
                 }
             } else {
-                sampled
+                oriented
             }
 
             try {

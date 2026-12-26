@@ -112,6 +112,11 @@ class MainActivity : ComponentActivity() {
                     },
                     sourceAppPackage = sourceAppPackage,
                     onReturnToSourceApp = { returnToSourceApp() },
+                    onImageUrlImported = { imported ->
+                        sourceAppPackage = null
+                        sharedImages = listOf(imported)
+                        selectedImageIndex = 0
+                    },
                     onRequestManualWebFileChooser = { callback ->
                         pendingWebFileCallback?.onReceiveValue(null)
                         pendingWebFileCallback = callback

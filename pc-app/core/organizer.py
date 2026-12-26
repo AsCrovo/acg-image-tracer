@@ -13,6 +13,11 @@ from .metadata_writer import metadata_from_item, write_image_metadata
 _WIN_ILLEGAL_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
+def ps_quote(value: str | Path) -> str:
+    """Safely wrap a literal path/string in PowerShell single quotes."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
 def sanitize_path_segment(name: str, fallback: str = "未分类", max_len: int = 64) -> str:
     cleaned = _WIN_ILLEGAL_RE.sub("_", (name or "").strip()).strip(". ")
     if not cleaned:
@@ -106,11 +111,13 @@ def apply_organize_plan(
             dest_path = _unique_dest_path(target_dir, dest_name)
             if mode == "copy":
                 shutil.copy2(src, dest_path)
-                undo_lines.append(f'if (Test-Path "{dest_path}") {{ Remove-Item -Force "{dest_path}" }}')
+                undo_lines.append(
+                    f"if (Test-Path -LiteralPath {ps_quote(dest_path)}) {{ Remove-Item -Force -LiteralPath {ps_quote(dest_path)} }}"
+                )
             elif mode == "move":
                 shutil.move(str(src), str(dest_path))
                 undo_lines.append(
-                    f'if (Test-Path "{dest_path}") {{ New-Item -ItemType Directory -Force -Path "{src.parent}" | Out-Null; Move-Item -Force "{dest_path}" "{src}" }}'
+                    f"if (Test-Path -LiteralPath {ps_quote(dest_path)}) {{ New-Item -ItemType Directory -Force -Path {ps_quote(src.parent)} | Out-Null; Move-Item -Force -LiteralPath {ps_quote(dest_path)} -Destination {ps_quote(src)} }}"
                 )
             if write_metadata:
                 meta = metadata_from_item(item)

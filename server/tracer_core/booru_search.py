@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import time
@@ -17,6 +18,10 @@ USER_AGENT = "AcgImageTracer/1.0 (+https://github.com/AsCrovo)"
 _SAUCENAO_KEY_COOLDOWN_UNTIL: dict[str, float] = {}
 _SAUCENAO_DAILY_COOLDOWN_SEC = 1800.0
 _SAUCENAO_SHORT_COOLDOWN_SEC = 31.0
+
+
+def _saucenao_key_id(key: str) -> str:
+    return hashlib.sha256((key or "__anonymous__").encode("utf-8")).hexdigest()[:16]
 
 
 def reset_saucenao_key_cooldowns() -> None:
@@ -191,8 +196,24 @@ async def search_saucenao_relay(
     candidates = list(dict.fromkeys(raw_candidates)) or [""]
 
     now = time.monotonic()
-    active_keys = [k for k in candidates if _SAUCENAO_KEY_COOLDOWN_UNTIL.get(k, 0.0) <= now]
+    active_keys = [k for k in candidates if _SAUCENAO_KEY_COOLDOWN_UNTIL.get(_saucenao_key_id(k), 0.0) <= now]
     if not active_keys:
+        remaining_waits = [
+            max(0.0, _SAUCENAO_KEY_COOLDOWN_UNTIL.get(_saucenao_key_id(k), 0.0) - now)
+            for k in candidates
+        ]
+        min_wait = min(remaining_waits) if remaining_waits else _SAUCENAO_DAILY_COOLDOWN_SEC
+        if min_wait <= _SAUCENAO_SHORT_COOLDOWN_SEC + 1.0:
+            wait_sec = max(1, int(round(min_wait)))
+            return {
+                "engine": "SauceNAO",
+                "ok": False,
+                "quota_exhausted": False,
+                "rate_limited": True,
+                "retry_after_sec": wait_sec,
+                "error": f"SauceNAO 触发 30 秒频次限制，请约 {wait_sec} 秒后重试",
+                "items": [],
+            }
         return {
             "engine": "SauceNAO",
             "ok": False,
@@ -202,9 +223,11 @@ async def search_saucenao_relay(
         }
 
     last_error = ""
-    saw_quota_limit = False
+    saw_daily_limit = False
+    saw_short_limit = False
 
     for key in active_keys:
+        key_id = _saucenao_key_id(key)
         params: dict[str, Any] = {"output_type": 2, "numres": limit}
         if key:
             params["api_key"] = key
@@ -239,13 +262,18 @@ async def search_saucenao_relay(
                 or (hdr_status < 0 and ("limit" in low_text or "rate" in low_text))
             )
             if is_rate_or_quota:
-                saw_quota_limit = True
                 is_short = (
                     ("30 seconds" in low_text or "search rate too high" in low_text)
                     and "daily search limit" not in low_text
+                    and (long_remaining is None or long_remaining > 0)
                 )
-                cooldown = _SAUCENAO_SHORT_COOLDOWN_SEC if is_short else _SAUCENAO_DAILY_COOLDOWN_SEC
-                _SAUCENAO_KEY_COOLDOWN_UNTIL[key] = time.monotonic() + cooldown
+                if is_short:
+                    saw_short_limit = True
+                    cooldown = _SAUCENAO_SHORT_COOLDOWN_SEC
+                else:
+                    saw_daily_limit = True
+                    cooldown = _SAUCENAO_DAILY_COOLDOWN_SEC
+                _SAUCENAO_KEY_COOLDOWN_UNTIL[key_id] = time.monotonic() + cooldown
                 last_error = hdr_msg or ("SauceNAO 30 秒频次超限" if is_short else "SauceNAO 今日额度已用尽")
                 continue
 
@@ -257,7 +285,7 @@ async def search_saucenao_relay(
                 continue
 
             if long_remaining is not None and long_remaining <= 0:
-                _SAUCENAO_KEY_COOLDOWN_UNTIL[key] = time.monotonic() + _SAUCENAO_DAILY_COOLDOWN_SEC
+                _SAUCENAO_KEY_COOLDOWN_UNTIL[key_id] = time.monotonic() + _SAUCENAO_DAILY_COOLDOWN_SEC
 
             raw_items = data.get("results") or []
             items: list[dict[str, Any]] = []
@@ -293,7 +321,17 @@ async def search_saucenao_relay(
         except Exception as exc:
             last_error = str(exc)
 
-    if saw_quota_limit:
+    if saw_short_limit and not saw_daily_limit:
+        return {
+            "engine": "SauceNAO",
+            "ok": False,
+            "quota_exhausted": False,
+            "rate_limited": True,
+            "retry_after_sec": int(_SAUCENAO_SHORT_COOLDOWN_SEC),
+            "error": "SauceNAO 触发 30 秒频次限制，请约 30 秒后重试或稍后再试",
+            "items": [],
+        }
+    if saw_daily_limit:
         return {
             "engine": "SauceNAO",
             "ok": False,

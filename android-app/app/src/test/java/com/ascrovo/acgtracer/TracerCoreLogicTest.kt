@@ -1191,4 +1191,22 @@ class TracerCoreLogicTest {
             ),
         )
     }
+
+    @Test
+    fun urlImageValidationAndRefererHintsWork() {
+        assertTrue(OriginalImageDownloader.isHttpImageUrl("https://i.pximg.net/img-original/img/12345_p0.png"))
+        assertTrue(OriginalImageDownloader.isHttpImageUrl("http://example.com/pic.jpg"))
+        assertFalse(OriginalImageDownloader.isHttpImageUrl("file:///sdcard/a.png"))
+        assertFalse(OriginalImageDownloader.isHttpImageUrl("not a url"))
+        assertFalse(OriginalImageDownloader.isHttpImageUrl("https://example.com/with space.png"))
+
+        assertEquals(
+            "https://www.pixiv.net/",
+            OriginalImageDownloader.inferRefererForUrl("https://i.pximg.net/img-original/img/12345_p0.png"),
+        )
+        assertEquals(
+            "https://x.com/",
+            OriginalImageDownloader.inferRefererForUrl("https://pbs.twimg.com/media/abc.jpg"),
+        )
+    }
 }

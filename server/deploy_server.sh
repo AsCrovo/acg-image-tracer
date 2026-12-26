@@ -96,4 +96,9 @@ TOKEN="$(sudo grep -E '^TRACER_API_TOKEN=' "$DATA_DIR/.env" | cut -d= -f2-)"
 echo "Health check:"
 curl --noproxy '*' -fsS -H "Authorization: Bearer ${TOKEN}" http://127.0.0.1:8090/api/v1/health
 echo ""
-echo "Deployment complete! Your App Bearer Token (keep secret): ${TOKEN}"
+echo "Deployment complete! App Bearer Token is stored securely in $DATA_DIR/.env (TRACER_API_TOKEN)."
+if [ "${1:-}" = "--show-token" ]; then
+  echo "TRACER_API_TOKEN=${TOKEN}"
+else
+  echo "Run with --show-token or inspect $DATA_DIR/.env manually to view it."
+fi

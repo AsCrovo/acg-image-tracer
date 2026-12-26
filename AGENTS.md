@@ -1,7 +1,7 @@
 # AGENTS.md · ACG Image Tracer 架构速查卡
 
 > 面向 AI / 开发者的开局速查。用户向说明与版本历史见 `README.md`；本文件只列「改代码与发版前必须知道的事实」。
-> 当前版本：PC `v1.2.2`（`APP_VERSION`）· Android `v1.2.0`（`versionCode 3`）· Server `1.0.0`。
+> 当前版本：PC `v1.3.0`（`APP_VERSION`）· Android `v1.3.0`（`versionCode 4`）· Server `1.0.0`（含 v1.3.0 安全与性能加固）。
 
 ## 1. 仓库定位与拓扑
 
@@ -30,7 +30,7 @@
 | `ui/webview/ParallelWebViewPool.kt`、`WebViewUploadScripts.kt`、`XWebSessionHelper.kt` | 多路 WebView 池、上传令牌门控与 JS 注入、X 登录会话辅助 |
 | `util/FilenameSourceParser.kt`、`WebResultExtractor.kt`、`ShareImageIngestor.kt`、`SourceAppContract.kt`、`ExternalAppLauncher.kt`、`SocialFollowModels.kt` | 文件名极速解析、Booru 网页出处提取、分享图片保留原始文件名（PhotoSweep 优先）、Intent 契约校验、外部客户端跳转、关注目标识别 |
 
-- **Manifest / Gradle**：`android-app/app/build.gradle.kts`（`namespace/applicationId = com.ascrovo.acgtracer`，`minSdk 26`，`targetSdk 36`，`compileSdk 37 minorApiLevel 2`，JDK 17，`versionCode 3`，`versionName "1.2.0"`）。
+- **Manifest / Gradle**：`android-app/app/build.gradle.kts`（`namespace/applicationId = com.ascrovo.acgtracer`，`minSdk 26`，`targetSdk 36`，`compileSdk 37 minorApiLevel 2`，JDK 17，`versionCode 4`，`versionName "1.3.0"`）。
 - **默认 7 路并行站源 + 6 路按需懒加载**：SauceNAO、Ascii2d、Google 识图、Yandex、Trace.moe、搜图Bot、AnimeTrace；按需提供 E-Hentai、Copyseeker、百度识图、IQDB、3D IQDB、必应识图。
 - **Android 单测路径**：`android-app/app/src/test/`（含 SauceNAO Key 注入、文件名/Booru 解析与 Intent 契约测试）。
 
@@ -43,7 +43,7 @@
 |---|---|
 | `main.py` | PySide6 GUI 入口（支持 `--smoke-test`、`--auto-start` 与无控制台 `stdout/stderr` 兜底） |
 | `pc_cli.py` | CLI 入口：`scan` / `batch` / `apply-plan` / `orca-dispatch` |
-| `core/config.py` | `APP_VERSION`（当前 `"1.2.2"`）、`resolve_runtime_paths()`（源码 / 仓内 frozen / 便携 frozen / 安装版自动切至 `%LOCALAPPDATA%\AcgImageTracerPC`）、`migrate_legacy_user_data()`、`PcTracerConfig` 持久化（`pc_config.json`，含 `prefer_existing_cdp` / `cdp_endpoint_url`） |
+| `core/config.py` | `APP_VERSION`（当前 `"1.3.0"`）、`resolve_runtime_paths()`（源码 / 仓内 frozen / 便携 frozen / 安装版自动切至 `%LOCALAPPDATA%\AcgImageTracerPC`）、`migrate_legacy_user_data()`、`PcTracerConfig` 原子持久化与损坏备份（`pc_config.json`，含 `prefer_existing_cdp` / `cdp_endpoint_url`） |
 | `core/scanner.py`、`core/filename_parser.py` | SHA-256 / dHash 感知哈希去重、PNG/WebP AI 参数检测、文件名与 Booru（Danbooru/Safebooru/Gelbooru/Yande.re/Konachan）出处解析 |
 | `core/batch_engine.py`、`core/scorer.py`、`core/verifier.py` | 两阶段批搜调度、SauceNAO 限流暂歇与重跑未命中、共识评分分级、缩略图 dHash 二次视觉复核 |
 | `core/engines/fast_engines.py`、`picimagesearch_adapter.py` | 9 路快速 HTTP/API 引擎、SauceNAO 多 Key 轮换池与额度解析、PicImageSearch 适配器 |
@@ -56,7 +56,7 @@
 | `presets/agent_presets.py` | 内置 Orca Agent 任务提示词模板与变量渲染 |
 | `build_exe.py` | 生成 `assets/app_icon.ico` 并调用 PyInstaller `--onedir --windowed` 打包 `AcgImageTracerPC.exe` |
 | `build_installer.ps1`、`installer/acg_image_tracer.iss`、`installer/ChineseSimplified.isl`、`installer/installed.marker` | 一键构建 Inno Setup Windows 安装包（`AcgImageTracerPC-v<ver>-win64-setup.exe`），含隐私审计、`--smoke-test`、固定 `AppId` 覆盖升级与仅保留最新一版至 `dist/` |
-| `tests/test_pc_app.py` | PC 端全部单元与 PySide6 offscreen GUI 测试（44 项） |
+| `tests/test_pc_app.py` | PC 端全部单元与 PySide6 offscreen GUI 测试（50 项） |
 
 ### 2.3 `server/`
 
@@ -66,7 +66,7 @@
 | `tracer_core/config.py`、`cache.py`、`image_hash.py` | 环境变量配置（`TRACER_*` / `AISTUDIO_*` / `SAUCENAO_API_KEYS`）、SQLite dHash 缓存 |
 | `tracer_core/ai_pipeline.py`、`booru_search.py` | Flash 快筛 / Pro 深搜管线；SauceNAO 多 Key 轮换中转、IQDB、Trace.moe |
 | `tracer_cli.py`、`deploy_server.sh` | 服务端 CLI；Ubuntu/Debian 一键部署脚本（默认监听 `127.0.0.1:8090` 配合 SSH 隧道） |
-| `tests/test_server.py` | 服务端 FastAPI 与中转测试（4 项） |
+| `tests/test_server.py` | 服务端 FastAPI 与中转测试（7 项） |
 
 ## 3. 硬约束、签名与避坑清单
 
@@ -85,11 +85,11 @@
 Windows PowerShell 下执行：
 
 ```powershell
-# 1) PC 端测试（44 passed）
+# 1) PC 端测试（50 passed）
 cd D:\orca\acg-image-tracer\pc-app
 python -m pytest -v
 
-# 2) Server 端测试（4 passed）
+# 2) Server 端测试（7 passed）
 cd D:\orca\acg-image-tracer\server
 python -m pytest -v
 

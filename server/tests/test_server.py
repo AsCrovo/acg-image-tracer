@@ -233,3 +233,65 @@ def test_saucenao_relay_multi_key_rotation_and_quota_error():
     assert res_dead["ok"] is False
     assert res_dead.get("quota_exhausted") is True
     assert "用尽" in res_dead["error"]
+
+
+def test_saucenao_relay_short_rate_limit_not_reported_as_daily():
+    import asyncio
+    from types import SimpleNamespace
+
+    reset_saucenao_key_cooldowns()
+
+    async def fake_short_limit(method, url, proxy=None, timeout=18.0, params=None, files=None):
+        payload = {
+            "header": {
+                "status": -2,
+                "message": "Search Rate Too High. Limit of 4 searches per 30 seconds reached.",
+                "short_remaining": 0,
+                "long_remaining": 45,
+            }
+        }
+        return SimpleNamespace(status_code=429, text=json.dumps(payload), json=lambda: payload)
+
+    with patch("tracer_core.booru_search._request_with_fallback", side_effect=fake_short_limit):
+        res = asyncio.run(search_saucenao_relay(b"img", api_keys=["k_short"]))
+        res_cooled = asyncio.run(search_saucenao_relay(b"img", api_keys=["k_short"]))
+
+    assert res["ok"] is False
+    assert res["quota_exhausted"] is False
+    assert res.get("rate_limited") is True
+    assert "30" in res["error"]
+    assert res_cooled["ok"] is False
+    assert res_cooled["quota_exhausted"] is False
+    assert res_cooled.get("rate_limited") is True
+
+
+def test_server_fail_closed_and_streaming_size_limit(tmp_path):
+    import pytest
+
+    with pytest.raises(RuntimeError):
+        create_app(TracerConfig(listen_host="0.0.0.0", api_token="", db_path=str(tmp_path / "c.db")))
+
+    cfg = TracerConfig(
+        listen_host="127.0.0.1",
+        api_token="tok-123",
+        db_path=str(tmp_path / "c2.db"),
+        max_image_bytes=1024,
+    )
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/v1/ai/fast-triage",
+            headers={"Authorization": "Bearer tok-123"},
+            files={"image": ("big.png", b"x" * 4096, "image/png")},
+        )
+        assert r.status_code == 413
+
+
+def test_server_cache_pruning_keeps_latest_entries():
+    cache = TraceCache(":memory:", max_entries=100)
+    for i in range(110):
+        cache.save_stage1(f"sha_{i:04d}", i + 1, {"summary": f"item {i}"})
+    stats = cache.stats()
+    assert stats["total_entries"] == 100
+    assert cache.lookup("sha_0109", 0) is not None
+    cache.close()

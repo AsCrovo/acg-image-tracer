@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import os
 import re
 import subprocess
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
@@ -19,6 +22,7 @@ from PySide6.QtGui import (
     QDesktopServices,
     QDragEnterEvent,
     QDropEvent,
+    QImageReader,
     QKeySequence,
     QPainter,
     QPainterPath,
@@ -77,7 +81,7 @@ from core.engines.browser_engines import (
     PlaywrightFallbackSearcher,
     wait_human_verify_event,
 )
-from core.engines.chrome_bridge import format_cdp_probe_summary
+from core.engines.chrome_bridge import format_cdp_probe_summary, is_cdp_batch_active
 from core.engines.fast_engines import EngineHit, EngineRateLimitedError
 from core.filename_parser import enrich_booru_post_url
 from core.hd_fetcher import HdDownloadResult, download_hd_image, resolve_hd_image_info
@@ -97,6 +101,7 @@ from core.social_accounts import (
     x_check_or_toggle_follow,
 )
 from core.store import PcTracerStore, StoredBatchItem, export_history_items_to_file
+from core.url_fetcher import download_image_from_url, is_image_url
 from core.win_integration import install_context_menu, is_context_menu_installed, uninstall_context_menu
 from presets.agent_presets import list_all_presets, render_prompt_template
 
@@ -105,6 +110,29 @@ SERVER_CLI_PATH = str(_CONFIG_SERVER_CLI_PATH)
 
 SAUCENAO_ACCOUNT_URL = "https://saucenao.com/user.php"
 SAUCENAO_API_PAGE_URL = "https://saucenao.com/user.php?page=search-api"
+
+TIER_DISPLAY_MAP: dict[str, tuple[str, str, str, str, str]] = {
+    # tier: (label, dark_fg, dark_bg, light_fg, light_bg)
+    "MATCHED": ("🟢 已确定", "#86EFAC", "#173326", "#166534", "#DCFCE7"),
+    "AMBIGUOUS": ("🟡 疑似", "#FCD34D", "#3A2B14", "#92400E", "#FEF3C7"),
+    "AI_LOCAL": ("🤖 本地AI", "#D8B4FE", "#2E1C44", "#6B21A8", "#F3E8FF"),
+    "UNMATCHED": ("🔴 未找到", "#FCA5A5", "#3C1B1E", "#991B1B", "#FEE2E2"),
+    "PENDING": ("⏳ 待查", "#9AA4C4", "#222738", "#475569", "#E2E8F0"),
+}
+
+
+def _safe_html_text(val: Any) -> str:
+    return html.escape(str(val or ""), quote=True)
+
+
+def _safe_http_url(raw: Any) -> str:
+    url = str(raw or "").strip()
+    if not url:
+        return ""
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return ""
+    return html.escape(url, quote=True)
 
 DARK_STYLE = """
 QMainWindow, QWidget {
@@ -149,6 +177,41 @@ QPushButton:checked {
     background-color: #4658B8;
     border-color: #5B6EE1;
     color: #FFFFFF;
+}
+QPushButton:disabled {
+    background-color: #1A1F2C;
+    border-color: #282F42;
+    color: #5D6682;
+}
+QLineEdit:disabled, QPlainTextEdit:disabled, QComboBox:disabled, QSpinBox:disabled {
+    background-color: #171B26;
+    border-color: #252B3D;
+    color: #66708F;
+}
+QToolTip {
+    background-color: #242A3B;
+    color: #ECEEF6;
+    border: 1px solid #465275;
+    padding: 5px 8px;
+    border-radius: 6px;
+}
+QPushButton[followState="following"] {
+    background-color: #1F4E3A;
+    border-color: #368E64;
+    color: #A7F3D0;
+}
+QPushButton[followState="not_following"] {
+    background-color: #4658B8;
+    border-color: #6C7BFF;
+    color: #FFFFFF;
+}
+QPushButton[followState="error"] {
+    background-color: #4B2326;
+    border-color: #B4535A;
+    color: #FECACA;
+}
+QTableWidget {
+    alternate-background-color: #191E2B;
 }
 QPushButton#primaryBtn {
     background-color: #4658B8;
@@ -387,6 +450,36 @@ QPushButton:disabled {
     border-color: #D9DFEB;
     color: #95A0B8;
 }
+QLineEdit:disabled, QPlainTextEdit:disabled, QComboBox:disabled, QSpinBox:disabled {
+    background-color: #EEF1F8;
+    border-color: #DCE2EE;
+    color: #8A94AC;
+}
+QToolTip {
+    background-color: #FFFFFF;
+    color: #1A1D29;
+    border: 1px solid #C5CFE3;
+    padding: 5px 8px;
+    border-radius: 6px;
+}
+QPushButton[followState="following"] {
+    background-color: #DCFCE7;
+    border-color: #86EFAC;
+    color: #166534;
+}
+QPushButton[followState="not_following"] {
+    background-color: #4355B9;
+    border-color: #3243A3;
+    color: #FFFFFF;
+}
+QPushButton[followState="error"] {
+    background-color: #FEE2E2;
+    border-color: #FCA5A5;
+    color: #991B1B;
+}
+QTableWidget {
+    alternate-background-color: #F3F6FC;
+}
 QPushButton#primaryBtn {
     background-color: #4355B9;
     border-color: #3243A3;
@@ -593,8 +686,13 @@ class _ContrastCheckBox(QCheckBox):
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        check_color = (
+            QColor("#FFFFFF")
+            if self.isEnabled()
+            else (QColor("#8F9AB3") if self.palette().window().color().lightness() > 128 else QColor("#6D7796"))
+        )
         pen = QPen(
-            QColor("#FFFFFF"),
+            check_color,
             2.2,
             Qt.PenStyle.SolidLine,
             Qt.PenCapStyle.RoundCap,
@@ -898,6 +996,46 @@ class OrcaDispatchThread(QThread):
             self.done_signal.emit(OrcaDispatchResult(ok=False, mode="launch", detail=str(exc)))
 
 
+class OrcaReadThread(QThread):
+    done_signal = Signal(bool, dict, str)
+
+    def __init__(self, bridge: OrcaBridge, target: str) -> None:
+        super().__init__()
+        self._bridge = bridge
+        self._target = target
+
+    def run(self) -> None:
+        try:
+            ok, data, err = self._bridge.read_session(self._target)
+            self.done_signal.emit(bool(ok), data if isinstance(data, dict) else {}, str(err or ""))
+        except Exception as exc:
+            self.done_signal.emit(False, {}, str(exc))
+
+
+class UrlDownloadThread(QThread):
+    done_signal = Signal(str, str, str)  # (url, saved_path, error_msg)
+
+    def __init__(self, url: str, cache_dir: Path, proxy_url: str, auto_start: bool = True) -> None:
+        super().__init__()
+        self._url = url
+        self._cache_dir = cache_dir
+        self._proxy_url = proxy_url
+        self.auto_start = auto_start
+
+    def run(self) -> None:
+        try:
+            saved = asyncio.run(
+                download_image_from_url(
+                    self._url,
+                    self._cache_dir,
+                    proxy_url=self._proxy_url,
+                )
+            )
+            self.done_signal.emit(self._url, str(saved), "")
+        except Exception as exc:
+            self.done_signal.emit(self._url, "", str(exc))
+
+
 class HdDownloadThread(QThread):
     done_signal = Signal(object)
 
@@ -912,6 +1050,7 @@ class HdDownloadThread(QThread):
         dest_dir: Path,
         proxy_url: str,
         replace_original: bool,
+        pixiv_phpsessid: str = "",
     ) -> None:
         super().__init__()
         self._source_urls = source_urls
@@ -922,6 +1061,7 @@ class HdDownloadThread(QThread):
         self._dest_dir = dest_dir
         self._proxy_url = proxy_url
         self._replace_original = replace_original
+        self._pixiv_phpsessid = pixiv_phpsessid
 
     def run(self) -> None:
         async def _work() -> HdDownloadResult:
@@ -934,6 +1074,7 @@ class HdDownloadThread(QThread):
                     pid=self._pid,
                     page_index=self._page_index,
                     proxy_url=self._proxy_url,
+                    pixiv_phpsessid=self._pixiv_phpsessid,
                 )
                 if candidate is not None:
                     break
@@ -1124,7 +1265,11 @@ class AcgTracerPcWindow(QMainWindow):
         self._batch_worker: BatchWorkerThread | None = None
         self._orca_refresh_worker: OrcaRefreshThread | None = None
         self._orca_dispatch_worker: OrcaDispatchThread | None = None
+        self._orca_read_worker: OrcaReadThread | None = None
+        self._url_worker: UrlDownloadThread | None = None
         self._hd_worker: HdDownloadThread | None = None
+        self._preview_cache: OrderedDict[tuple[str, int, int, int], QPixmap] = OrderedDict()
+        self._preview_source_path: str = ""
         self._single_ascii2d_worker: SingleAscii2dThread | None = None
         self._active_ascii2d_threads: set[SingleAscii2dThread] = set()
         self._single_ascii2d_pending_path: str = ""
@@ -1143,6 +1288,10 @@ class AcgTracerPcWindow(QMainWindow):
         self._live_refresh_timer.setSingleShot(True)
         self._live_refresh_timer.setInterval(150)
         self._live_refresh_timer.timeout.connect(self._reload_table)
+        self._preview_resize_timer = QTimer(self)
+        self._preview_resize_timer.setSingleShot(True)
+        self._preview_resize_timer.setInterval(100)
+        self._preview_resize_timer.timeout.connect(self._refresh_current_preview)
 
         self.setWindowTitle(f"ACG Image Tracer PC v{APP_VERSION} — 批量二次元图片溯源与 Orca Agent 协同")
         self.resize(1240, 820)
@@ -1153,6 +1302,15 @@ class AcgTracerPcWindow(QMainWindow):
         paste_shortcut = QShortcut(QKeySequence.StandardKey.Paste, self)
         paste_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
         paste_shortcut.activated.connect(self._on_paste_shortcut)
+        open_shortcut = QShortcut(QKeySequence.StandardKey.Open, self)
+        open_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        open_shortcut.activated.connect(self._pick_folder)
+        mark_matched_sc = QShortcut(QKeySequence("M"), self)
+        mark_matched_sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        mark_matched_sc.activated.connect(lambda: self._override_shortcut_tier("MATCHED"))
+        mark_unmatched_sc = QShortcut(QKeySequence("U"), self)
+        mark_unmatched_sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        mark_unmatched_sc.activated.connect(lambda: self._override_shortcut_tier("UNMATCHED"))
         self._refresh_preset_combo()
         self._refresh_history_runs()
         if auto_load_latest_history:
@@ -1182,6 +1340,8 @@ class AcgTracerPcWindow(QMainWindow):
             *self._active_ascii2d_threads,
             self._orca_refresh_worker,
             self._orca_dispatch_worker,
+            self._orca_read_worker,
+            self._url_worker,
             self._hd_worker,
             self._social_action_worker,
             self._social_login_worker,
@@ -1191,6 +1351,80 @@ class AcgTracerPcWindow(QMainWindow):
                     w.request_cancel()
                 w.wait(2000)
         super().closeEvent(event)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "_preview_resize_timer") and self._preview_source_path:
+            self._preview_resize_timer.start()
+
+    def _persist_config(self) -> None:
+        target = self._config_path or DEFAULT_CONFIG_PATH
+        self.config.save(target)
+
+    def _override_shortcut_tier(self, new_tier: str) -> None:
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QPlainTextEdit)):
+            return
+        if self.tabs.currentIndex() == 0 and self._selected_item() is not None:
+            self._override_selected_tier(new_tier)
+
+    def _style_tier_cell(self, cell: QTableWidgetItem, tier_key: str) -> None:
+        norm = str(tier_key or "UNMATCHED").upper()
+        info = TIER_DISPLAY_MAP.get(norm, TIER_DISPLAY_MAP["UNMATCHED"])
+        label, dark_fg, dark_bg, light_fg, light_bg = info
+        is_light = self._theme_mode == "light"
+        cell.setText(label)
+        cell.setForeground(QColor(light_fg if is_light else dark_fg))
+        cell.setBackground(QColor(light_bg if is_light else dark_bg))
+        cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+    def _style_sim_cell(self, cell: QTableWidgetItem, sim: Any) -> None:
+        cell.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        if sim is None:
+            return
+        try:
+            val = float(sim)
+        except (TypeError, ValueError):
+            return
+        is_light = self._theme_mode == "light"
+        if val >= 85.0:
+            cell.setForeground(QColor("#166534" if is_light else "#86EFAC"))
+        elif val >= 65.0:
+            cell.setForeground(QColor("#92400E" if is_light else "#FCD34D"))
+        else:
+            cell.setForeground(QColor("#64748B" if is_light else "#9AA4C4"))
+
+    def _load_preview_pixmap(self, file_path: str) -> QPixmap:
+        dpr = max(1.0, float(self.devicePixelRatioF() if hasattr(self, "devicePixelRatioF") else 1.0))
+        target_w = max(240, int(self.preview_label.width() * dpr)) if self.preview_label.width() > 40 else int(420 * dpr)
+        target_h = max(160, int(self.preview_label.height() * dpr)) if self.preview_label.height() > 40 else int(260 * dpr)
+        key = (file_path, target_w // 16, target_h // 16, int(round(dpr * 10)))
+        cached = self._preview_cache.get(key)
+        if cached is not None:
+            self._preview_cache.move_to_end(key)
+            return cached
+        reader = QImageReader(file_path)
+        reader.setAutoTransform(True)
+        orig_size = reader.size()
+        if orig_size.isValid() and orig_size.width() > 0 and orig_size.height() > 0:
+            scaled_sz = orig_size.scaled(target_w, target_h, Qt.AspectRatioMode.KeepAspectRatio)
+            reader.setScaledSize(scaled_sz)
+        img = reader.read()
+        pix = QPixmap.fromImage(img) if not img.isNull() else QPixmap()
+        if not pix.isNull():
+            pix.setDevicePixelRatio(dpr)
+            self._preview_cache[key] = pix
+            self._preview_cache.move_to_end(key)
+            while len(self._preview_cache) > 64:
+                self._preview_cache.popitem(last=False)
+        return pix
+
+    def _refresh_current_preview(self) -> None:
+        if not self._preview_source_path:
+            return
+        pix = self._load_preview_pixmap(self._preview_source_path)
+        if not pix.isNull():
+            self.preview_label.setPixmap(pix)
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -1207,7 +1441,8 @@ class AcgTracerPcWindow(QMainWindow):
 
         row1 = QHBoxLayout()
         self.input_edit = QLineEdit()
-        self.input_edit.setPlaceholderText("请拖入文件夹/图片、Ctrl+V 粘贴截图，或点击右侧按钮选择...")
+        self.input_edit.setPlaceholderText("请拖入文件夹/图片、直接粘贴图片或 http(s):// 图片链接，或点右侧选择...")
+        self.input_edit.returnPressed.connect(self._start_batch)
         btn_pick_dir = QPushButton("选择文件夹")
         btn_pick_dir.clicked.connect(self._pick_folder)
         btn_pick_files = QPushButton("选择图片")
@@ -1481,10 +1716,13 @@ class AcgTracerPcWindow(QMainWindow):
         self.table.setHorizontalHeaderLabels(["文件名", "分级", "最佳引擎", "相似度", "画师", "作品/角色", "判定说明"])
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.table.setWordWrap(False)
+        self.table.verticalHeader().setDefaultSectionSize(28)
+        self.table.cellDoubleClicked.connect(lambda *_: self._open_selected_origin())
 
         header = self.table.horizontalHeader()
         header.setStretchLastSection(False)
@@ -2142,6 +2380,7 @@ class AcgTracerPcWindow(QMainWindow):
         self.history_runs_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.history_runs_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.history_runs_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.history_runs_table.setAlternatingRowColors(True)
         self.history_runs_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.history_runs_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.history_runs_table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
@@ -2196,6 +2435,7 @@ class AcgTracerPcWindow(QMainWindow):
         self.history_items_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.history_items_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.history_items_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.history_items_table.setAlternatingRowColors(True)
         self.history_items_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.history_items_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.history_items_table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
@@ -2400,6 +2640,8 @@ class AcgTracerPcWindow(QMainWindow):
             for c_idx, text in enumerate(vals):
                 cell = QTableWidgetItem(text)
                 cell.setData(Qt.ItemDataRole.UserRole, (it.run_id, it.file_path))
+                if c_idx == 2:
+                    self._style_tier_cell(cell, tier_val)
                 cell.setToolTip(text)
                 self.history_items_table.setItem(r_idx, c_idx, cell)
 
@@ -2861,8 +3103,9 @@ class AcgTracerPcWindow(QMainWindow):
 
     def _save_settings_from_ui(self) -> None:
         self._sync_settings_to_config(include_orca=True)
-        self.config.save(DEFAULT_CONFIG_PATH)
-        QMessageBox.information(self, "设置已保存", f"配置已保存至 {DEFAULT_CONFIG_PATH}")
+        self._persist_config()
+        target = self._config_path or DEFAULT_CONFIG_PATH
+        QMessageBox.information(self, "设置已保存", f"配置已保存至 {target}")
 
     def _dismiss_quota_alert(self) -> None:
         if self._saucenao_exhausted_in_run:
@@ -2958,11 +3201,53 @@ class AcgTracerPcWindow(QMainWindow):
         self._batch_worker.error_signal.connect(self._on_batch_error)
         self._batch_worker.start()
 
+    def _start_url_download(self, url: str, *, auto_start: bool = True) -> None:
+        if self._url_worker is not None and self._url_worker.isRunning():
+            self._show_notice("⏳ 正在下载上一张图片链接，请稍候...", "warn")
+            return
+        self._sync_settings_to_config(include_orca=False)
+        cache_dir = APP_DIR / "clipboard_cache"
+        self.btn_paste_clipboard.setEnabled(False)
+        self.btn_start.setEnabled(False)
+        self._show_notice(f"🌐 正在安全拉取图片链接：{url[:90]}", "info")
+        self._url_worker = UrlDownloadThread(
+            url=url,
+            cache_dir=cache_dir,
+            proxy_url=self.config.proxy_url,
+            auto_start=auto_start,
+        )
+        self._url_worker.done_signal.connect(self._on_url_download_done)
+        self._url_worker.start()
+
+    def _on_url_download_done(self, url: str, saved_path: str, error_msg: str) -> None:
+        self.btn_paste_clipboard.setEnabled(True)
+        batch_busy = self._batch_worker is not None and self._batch_worker.isRunning()
+        self.btn_start.setEnabled(not batch_busy)
+        auto_start = bool(self._url_worker.auto_start) if self._url_worker is not None else True
+        self._url_worker = None
+        if error_msg or not saved_path:
+            msg = error_msg or "未知错误"
+            self._show_notice(f"⚠️ 图片链接下载失败：{msg}", "error")
+            QMessageBox.warning(self, "图片链接下载失败", f"无法从以下链接获取图片：\n{url}\n\n原因：{msg}")
+            return
+        p = Path(saved_path)
+        self._set_inputs([p])
+        self._show_notice(f"✅ 已下载图片：{p.name}，准备开始溯源", "success")
+        if auto_start and not batch_busy:
+            self._start_batch()
+
     def _start_batch(self) -> None:
-        if not self.input_paths and self.input_edit.text().strip():
-            self.input_paths = [Path(x.strip()) for x in self.input_edit.text().split(";") if x.strip()]
+        raw_input = self.input_edit.text().strip()
+        if raw_input and is_image_url(raw_input):
+            self._start_url_download(raw_input, auto_start=True)
+            return
+        if raw_input and (
+            not self.input_paths
+            or raw_input != "; ".join(str(p) for p in self.input_paths)
+        ):
+            self.input_paths = [Path(x.strip()) for x in raw_input.split(";") if x.strip()]
         if not self.input_paths:
-            QMessageBox.warning(self, "请先选择图片", "请拖入或选择一个图片文件夹后再开始。")
+            QMessageBox.warning(self, "请先选择图片", "请拖入文件夹/图片、粘贴图片链接后再开始。")
             return
 
         self._sync_settings_to_config(include_orca=False)
@@ -3217,6 +3502,10 @@ class AcgTracerPcWindow(QMainWindow):
                 text = str(val)
                 cell = QTableWidgetItem(text)
                 cell.setData(Qt.ItemDataRole.UserRole, it.file_path)
+                if c_idx == 1:
+                    self._style_tier_cell(cell, str(tier))
+                elif c_idx == 3:
+                    self._style_sim_cell(cell, sim)
                 cell.setToolTip(text)
                 self.table.setItem(r_idx, c_idx, cell)
         if restore_row is not None:
@@ -3250,10 +3539,10 @@ class AcgTracerPcWindow(QMainWindow):
         it = self._selected_item()
         if it is None:
             return
-        pix = QPixmap(it.file_path)
+        self._preview_source_path = it.file_path
+        pix = self._load_preview_pixmap(it.file_path)
         if not pix.isNull():
-            scaled = pix.scaled(420, 260, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-            self.preview_label.setPixmap(scaled)
+            self.preview_label.setPixmap(pix)
         else:
             self.preview_label.setText("无法预览该图片")
 
@@ -3311,7 +3600,11 @@ class AcgTracerPcWindow(QMainWindow):
                 else (self.config.x_account_linked or has_saved_x_profile_session())
             )
             if is_linked and ck and ck not in self._social_follow_cache:
-                self._launch_social_action("check", self._sel_follow_target)
+                if plat == "x" and is_cdp_batch_active():
+                    self._social_follow_cache[ck] = {"state": "need_interaction", "detail": "批搜占用浏览器中，完成后可点重试检测"}
+                    self._refresh_social_follow_ui()
+                else:
+                    self._launch_social_action("check", self._sel_follow_target)
 
         is_light = self._theme_mode == "light"
         link_col = "#2E45A8" if is_light else "#9FB0FF"
@@ -3320,49 +3613,59 @@ class AcgTracerPcWindow(QMainWindow):
         orig_col = "#1D4ED8" if is_light else "#93C5FD"
         body_col = "#1A1D29" if is_light else "#ECEEF6"
 
-        reason_text = scored.get("reason") or "-"
+        tier_raw = str(scored.get("tier") or "UNMATCHED").upper()
+        tier_label = TIER_DISPLAY_MAP.get(tier_raw, (tier_raw,))[0]
+        reason_text = _safe_html_text(scored.get("reason") or "-")
+        safe_origin_url = _safe_http_url(origin_url)
+        safe_booru_url = _safe_http_url(booru_url)
         lines = [
             f"<html><head><style>body {{ color: {body_col}; }} a {{ color: {link_col}; }}</style></head><body>",
-            f"<h3>{it.file_name}</h3>",
-            f"<p><b>路径:</b> {it.file_path}<br/>",
-            f"<b>尺寸:</b> {it.width}x{it.height} | <b>分级:</b> {scored.get('tier', 'UNMATCHED')}<br/>",
+            f"<h3>{_safe_html_text(it.file_name)}</h3>",
+            f"<p><b>路径:</b> {_safe_html_text(it.file_path)}<br/>",
+            f"<b>尺寸:</b> {it.width}x{it.height} | <b>分级:</b> {_safe_html_text(tier_label)}<br/>",
             f"<b>判定说明:</b> {reason_text}</p>",
         ]
         meta_bits = []
         if pid:
-            meta_bits.append(f"<b>PID:</b> {pid}")
+            meta_bits.append(f"<b>PID:</b> {_safe_html_text(pid)}")
         if author_id:
-            meta_bits.append(f"<b>作者ID:</b> {author_id}")
+            meta_bits.append(f"<b>作者ID:</b> {_safe_html_text(author_id)}")
         if username:
-            meta_bits.append(f"<b>用户名/画师:</b> {username}")
+            meta_bits.append(f"<b>用户名/画师:</b> {_safe_html_text(username)}")
         if meta_bits:
             lines.append(f"<p>{' | '.join(meta_bits)}</p>")
-        if origin_url:
-            lines.append(f'<p><b>原始出处:</b> <a href="{origin_url}">{origin_url}</a></p>')
-        if booru_url and booru_url != origin_url:
-            lines.append(f'<p><b>Danbooru 图站页:</b> <a href="{booru_url}">{booru_url}</a></p>')
+        if safe_origin_url:
+            lines.append(f'<p><b>原始出处:</b> <a href="{safe_origin_url}">{safe_origin_url}</a></p>')
+        if safe_booru_url and safe_booru_url != safe_origin_url:
+            lines.append(f'<p><b>Danbooru 图站页:</b> <a href="{safe_booru_url}">{safe_booru_url}</a></p>')
         if it.ai_local_note:
-            lines.append(f"<p><b>本地 AI 元数据:</b> {it.ai_local_note}</p>")
+            lines.append(f"<p><b>本地 AI 元数据:</b> {_safe_html_text(it.ai_local_note)}</p>")
         if clue.get("matched"):
-            lines.append(f"<p><b>⚡ 文件名识别:</b> {clue.get('note', '')}</p>")
+            lines.append(f"<p><b>⚡ 文件名识别:</b> {_safe_html_text(clue.get('note', ''))}</p>")
 
         lines.append("<h4>全部候选来源:</h4><ul>")
         for h in it.engine_hits:
             extra = h.get("extra") or {}
             orig_hit_url = str(extra.get("original_source_url") or "").strip()
-            url = orig_hit_url or h.get("source_url") or h.get("post_url") or ""
-            sim = f" ({h['similarity']}%)" if h.get("similarity") is not None else ""
-            title = h.get("title") or h.get("artist") or url or "匹配条目"
+            raw_url = orig_hit_url or h.get("source_url") or h.get("post_url") or ""
+            safe_url = _safe_http_url(raw_url)
+            sim = f" ({_safe_html_text(h['similarity'])}%)" if h.get("similarity") is not None else ""
+            title = _safe_html_text(h.get("title") or h.get("artist") or raw_url or "匹配条目")
+            eng_name = _safe_html_text(h.get("engine") or "")
             verify_badge = ""
             if extra.get("thumb_verified"):
-                verify_badge = f" <span style='color:{ok_col};'>✓ 视觉一致(dist={extra.get('thumb_dhash_dist')})</span>"
+                verify_badge = f" <span style='color:{ok_col};'>✓ 视觉一致(dist={_safe_html_text(extra.get('thumb_dhash_dist'))})</span>"
             elif extra.get("visual_rejected"):
-                verify_badge = f" <span style='color:{err_col};'>✗ 构图差异大(dist={extra.get('thumb_dhash_dist')})</span>"
-            orig_badge = f" <span style='color:{orig_col};'>[提取出处: {extra.get('original_platform') or '原帖'}]</span>" if orig_hit_url else ""
-            if url:
-                lines.append(f'<li><b>[{h.get("engine")}]</b>{sim}{verify_badge}{orig_badge} {title} — <a href="{url}">{url}</a></li>')
+                verify_badge = f" <span style='color:{err_col};'>✗ 构图差异大(dist={_safe_html_text(extra.get('thumb_dhash_dist'))})</span>"
+            orig_badge = (
+                f" <span style='color:{orig_col};'>[提取出处: {_safe_html_text(extra.get('original_platform') or '原帖')}]</span>"
+                if orig_hit_url
+                else ""
+            )
+            if safe_url:
+                lines.append(f'<li><b>[{eng_name}]</b>{sim}{verify_badge}{orig_badge} {title} — <a href="{safe_url}">{safe_url}</a></li>')
             else:
-                lines.append(f'<li><b>[{h.get("engine")}]</b>{sim}{verify_badge} {title}</li>')
+                lines.append(f'<li><b>[{eng_name}]</b>{sim}{verify_badge} {title}</li>')
         lines.append("</ul></body></html>")
         self.detail_browser.setHtml("\n".join(lines))
 
@@ -3424,7 +3727,14 @@ class AcgTracerPcWindow(QMainWindow):
                     self._start_batch()
                 return
 
-        QMessageBox.information(self, "剪贴板无图片", "请先截图或复制图片文件，然后再按 Ctrl+V。")
+        if md is not None and md.hasText():
+            text = md.text().strip()
+            if is_image_url(text):
+                self.input_edit.setText(text)
+                self._start_url_download(text, auto_start=True)
+                return
+
+        QMessageBox.information(self, "剪贴板无图片", "请先截图、复制图片文件，或复制 http(s):// 图片链接后再按 Ctrl+V。")
 
     def _refresh_context_menu_status(self) -> None:
         installed = is_context_menu_installed()
@@ -3524,6 +3834,7 @@ class AcgTracerPcWindow(QMainWindow):
             dest_dir=self._resolved_output_dir(),
             proxy_url=self.proxy_edit.text().strip(),
             replace_original=(clicked == btn_replace),
+            pixiv_phpsessid=normalize_pixiv_phpsessid(self.pixiv_sess_edit.text()),
         )
         self._hd_worker.done_signal.connect(self._on_hd_download_done)
         self._hd_worker.start()
@@ -3568,7 +3879,7 @@ class AcgTracerPcWindow(QMainWindow):
         self.config.pixiv_phpsessid = ""
         self.config.pixiv_account_name = ""
         self._social_follow_cache = {k: v for k, v in self._social_follow_cache.items() if not k.startswith("pixiv:")}
-        self.config.save(DEFAULT_CONFIG_PATH)
+        self._persist_config()
         self._refresh_social_account_status_labels()
         self._refresh_social_follow_ui()
 
@@ -3576,7 +3887,7 @@ class AcgTracerPcWindow(QMainWindow):
         clear_x_profile_session()
         self.config.x_account_linked = False
         self._social_follow_cache = {k: v for k, v in self._social_follow_cache.items() if not k.startswith("x:")}
-        self.config.save(DEFAULT_CONFIG_PATH)
+        self._persist_config()
         self._refresh_social_account_status_labels()
         self._refresh_social_follow_ui()
 
@@ -3662,7 +3973,7 @@ class AcgTracerPcWindow(QMainWindow):
             self.config.pixiv_phpsessid = sess
             self.config.pixiv_account_name = name
             self._social_follow_cache = {k: v for k, v in self._social_follow_cache.items() if not k.startswith("pixiv:")}
-            self.config.save(DEFAULT_CONFIG_PATH)
+            self._persist_config()
             self._refresh_social_account_status_labels()
             self._refresh_social_follow_ui()
             prefix = "已从现有浏览器会话自动提取并连接" if reused else "已连接"
@@ -3670,7 +3981,7 @@ class AcgTracerPcWindow(QMainWindow):
         else:
             self.config.x_account_linked = True
             self._social_follow_cache = {k: v for k, v in self._social_follow_cache.items() if not k.startswith("x:")}
-            self.config.save(DEFAULT_CONFIG_PATH)
+            self._persist_config()
             self._refresh_social_account_status_labels()
             self._refresh_social_follow_ui()
             msg = (
@@ -3680,12 +3991,17 @@ class AcgTracerPcWindow(QMainWindow):
             )
             QMessageBox.information(self, "X 已联动", msg)
 
+    def _set_follow_button_state(self, state: str) -> None:
+        self.btn_social_follow.setProperty("followState", state)
+        self.btn_social_follow.style().unpolish(self.btn_social_follow)
+        self.btn_social_follow.style().polish(self.btn_social_follow)
+
     def _refresh_social_follow_ui(self) -> None:
         target = self._sel_follow_target
         if target is None:
             self.btn_social_follow.setEnabled(False)
             self.btn_social_follow.setText("⭐ 关注作者")
-            self.btn_social_follow.setObjectName("")
+            self._set_follow_button_state("")
             self.social_follow_label.setText("当前条目尚无可直接关注的 Pixiv / X 作者")
             return
 
@@ -3700,6 +4016,7 @@ class AcgTracerPcWindow(QMainWindow):
         if not is_linked:
             self.btn_social_follow.setEnabled(True)
             self.btn_social_follow.setText(f"🔑 绑定 {plat_label} 账号")
+            self._set_follow_button_state("")
             self.social_follow_label.setText(f"识别到 {plat_label} 作者「{disp}」，绑定账号后可直接检测并关注")
             return
 
@@ -3708,22 +4025,27 @@ class AcgTracerPcWindow(QMainWindow):
         if st in ("checking", "updating"):
             self.btn_social_follow.setEnabled(False)
             self.btn_social_follow.setText("⏳ 检测中..." if st == "checking" else "⏳ 提交中...")
+            self._set_follow_button_state("")
             self.social_follow_label.setText(f"正在查询 {plat_label} 作者「{disp}」...")
         elif st == "following":
             self.btn_social_follow.setEnabled(True)
             self.btn_social_follow.setText(f"✓ 已关注 {plat_label}")
+            self._set_follow_button_state("following")
             self.social_follow_label.setText(f"已关注 {plat_label} 作者「{disp}」（再次点击可取消关注）")
         elif st == "not_following":
             self.btn_social_follow.setEnabled(True)
             self.btn_social_follow.setText(f"+ 关注 {plat_label} 作者")
+            self._set_follow_button_state("not_following")
             self.social_follow_label.setText(f"尚未关注 {plat_label} 作者「{disp}」")
         elif st in ("need_interaction", "error"):
             self.btn_social_follow.setEnabled(True)
             self.btn_social_follow.setText("🔄 重试关注/检测")
+            self._set_follow_button_state("error")
             self.social_follow_label.setText(str((entry or {}).get("detail") or f"检测 {plat_label} 关注失败"))
         else:
             self.btn_social_follow.setEnabled(True)
             self.btn_social_follow.setText(f"🔍 检测 {plat_label} 关注")
+            self._set_follow_button_state("")
             self.social_follow_label.setText(f"识别到 {plat_label} 作者「{disp}」，点击检测是否已关注")
 
     def _launch_social_action(
@@ -3763,7 +4085,7 @@ class AcgTracerPcWindow(QMainWindow):
                 self.config.pixiv_phpsessid = str(res.get("phpsessid") or "")
                 self.config.pixiv_account_name = name
                 self._social_follow_cache = {k: v for k, v in self._social_follow_cache.items() if not k.startswith("pixiv:")}
-                self.config.save(DEFAULT_CONFIG_PATH)
+                self._persist_config()
                 self._refresh_social_account_status_labels()
                 self._refresh_social_follow_ui()
                 QMessageBox.information(self, "Pixiv 验证成功", f"已连接 Pixiv 账号：{name}")
@@ -4078,7 +4400,7 @@ class AcgTracerPcWindow(QMainWindow):
         name, ok = QInputDialog.getText(self, "保存自定义预设", "输入预设名称:")
         if ok and name.strip():
             self.config.custom_presets[name.strip()] = self.prompt_edit.toPlainText()
-            self.config.save(DEFAULT_CONFIG_PATH)
+            self._persist_config()
             self._refresh_preset_combo()
 
     @staticmethod
@@ -4153,7 +4475,17 @@ class AcgTracerPcWindow(QMainWindow):
         if not target:
             QMessageBox.information(self, "暂无目标会话", "请先派发一次任务或在列表中选择一个会话。")
             return
-        ok, data, err = self.bridge.read_session(target)
+        if self._orca_read_worker is not None and self._orca_read_worker.isRunning():
+            return
+        self.btn_read_orca.setEnabled(False)
+        self.orca_log_edit.appendPlainText(f"正在读取会话进展: {target} ...")
+        self._orca_read_worker = OrcaReadThread(self.bridge, target)
+        self._orca_read_worker.done_signal.connect(self._on_orca_read_done)
+        self._orca_read_worker.start()
+
+    def _on_orca_read_done(self, ok: bool, data: dict[str, Any], err: str) -> None:
+        self.btn_read_orca.setEnabled(True)
+        self._orca_read_worker = None
         if not ok:
             self.orca_log_edit.appendPlainText(f"读取失败: {err}")
             return

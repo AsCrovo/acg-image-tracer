@@ -253,7 +253,7 @@ class AiProvenanceService:
         force_refresh: bool = False,
     ) -> dict[str, Any]:
         """Stage 0 + Stage 1: Perceptual cache check -> Flash vision -> Booru/Trace.moe lookup."""
-        sha256, dhash = compute_hashes(image_bytes)
+        sha256, dhash = await asyncio.to_thread(compute_hashes, image_bytes)
         if not force_refresh:
             cached = self.cache.lookup(sha256, dhash, max_hamming=self.config.cache_max_hamming)
             if cached and cached.stage1 is not None:
@@ -264,7 +264,7 @@ class AiProvenanceService:
                 result["sha256"] = sha256
                 return result
 
-        norm_bytes, mime = normalize_for_model(image_bytes, max_side=1024, quality=84)
+        norm_bytes, mime = await asyncio.to_thread(normalize_for_model, image_bytes, 1024, 84)
         img_b64 = base64.b64encode(norm_bytes).decode("ascii")
 
         ai_data = await self._call_flash_vision(img_b64, mime)
@@ -320,7 +320,7 @@ class AiProvenanceService:
         force_refresh: bool = False,
     ) -> dict[str, Any]:
         """Stage 2: Pro model + Google Search Grounding deep provenance investigation."""
-        sha256, dhash = compute_hashes(image_bytes)
+        sha256, dhash = await asyncio.to_thread(compute_hashes, image_bytes)
         if not force_refresh:
             cached = self.cache.lookup(sha256, dhash, max_hamming=self.config.cache_max_hamming)
             if cached and cached.stage2 is not None:
@@ -345,7 +345,7 @@ class AiProvenanceService:
             else:
                 stage1_summary = "暂无阶段1线索，请直接根据图片特征与文字水印进行全网检索。"
 
-        norm_bytes, mime = normalize_for_model(image_bytes, max_side=1024, quality=84)
+        norm_bytes, mime = await asyncio.to_thread(normalize_for_model, image_bytes, 1024, 84)
         img_b64 = base64.b64encode(norm_bytes).decode("ascii")
 
         analysis_md, sources, grounded = await self._call_pro_grounded(img_b64, mime, stage1_summary)

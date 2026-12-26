@@ -375,10 +375,10 @@ def test_saucenao_multi_key_rotation_and_exhaustion_alert(tmp_path):
     runner = BatchSearchRunner(runner_cfg, store)
     events: list[BatchProgress] = []
 
-    async def fake_dead_saucenao(image_bytes, proxy_url="", api_key="", limit=5):
+    async def fake_dead_saucenao(image_bytes, proxy_url="", api_key="", limit=5, **_kwargs):
         raise EngineRateLimitedError("Daily Search Limit Exceeded", is_daily_limit=True)
 
-    async def fake_ascii2d(image_bytes, proxy_url="", limit=5):
+    async def fake_ascii2d(image_bytes, proxy_url="", limit=5, **_kwargs):
         return [EngineHit(engine="Ascii2d", artist="ok_artist", source_url="https://www.pixiv.net/artworks/777")]
 
     try:
@@ -472,6 +472,7 @@ def test_pyside6_gui_offscreen_smoke(tmp_path):
     assert cfg.chrome_profile_dir == ""
     win.close()
     app.processEvents()
+
 
 
 def test_resolve_runtime_paths_frozen_and_source(tmp_path):
@@ -935,14 +936,14 @@ def test_saucenao_auto_pause_on_rate_limit_nonblocking(tmp_path):
     runner = BatchSearchRunner(cfg, store)
     events: list[BatchProgress] = []
 
-    async def fake_short_once(image_bytes, proxy_url="", api_key="", limit=5):
+    async def fake_short_once(image_bytes, proxy_url="", api_key="", limit=5, **_kwargs):
         raise EngineRateLimitedError(
             "Search Rate Too High (30 seconds)",
             is_daily_limit=False,
             retry_after_sec=31.0,
         )
 
-    async def fake_ascii(image_bytes, proxy_url="", limit=5):
+    async def fake_ascii(image_bytes, proxy_url="", limit=5, **_kwargs):
         return [EngineHit(engine="Ascii2d", artist="ok_artist", source_url="https://www.pixiv.net/artworks/999")]
 
     try:
@@ -1057,9 +1058,9 @@ def test_gui_live_refresh_sorting_and_horizontal_scroll(tmp_path):
     win._on_table_header_clicked(3)
     assert [win.table.item(r, 0).text() for r in range(3)] == ["a_low.png", "b_high.png", "c_none.png"]
 
-    # 3. Tier priority ascending sort: MATCHED -> AMBIGUOUS -> UNMATCHED
+    # 3. Tier priority ascending sort: MATCHED -> AMBIGUOUS -> UNMATCHED (localized badges)
     win._on_table_header_clicked(1)
-    assert [win.table.item(r, 1).text() for r in range(3)] == ["MATCHED", "AMBIGUOUS", "UNMATCHED"]
+    assert [win.table.item(r, 1).text() for r in range(3)] == ["🟢 已确定", "🟡 疑似", "🔴 未找到"]
     assert hasattr(win, "btn_open_ascii2d")
     assert hasattr(win, "btn_rerun_unresolved")
     assert "ascii2d" in win.browser_engine_checks
@@ -1071,6 +1072,7 @@ def test_gui_live_refresh_sorting_and_horizontal_scroll(tmp_path):
 
     win.close()
     app.processEvents()
+
 
 
 def test_ascii2d_bovw_merge_and_cloudflare_notice():
@@ -1365,7 +1367,7 @@ def test_rerun_unresolved_only_preserves_matched_and_resets_ambiguous(tmp_path):
 
     calls = 0
 
-    async def fake_iqdb(image_bytes, proxy_url="", limit=5):
+    async def fake_iqdb(image_bytes, proxy_url="", limit=5, **_kwargs):
         nonlocal calls
         calls += 1
         return [
@@ -1508,6 +1510,7 @@ def test_danbooru_origin_and_pc_copy_buttons(tmp_path):
     app.processEvents()
 
 
+
 def test_social_accounts_parsing_and_gui_follow_controls(tmp_path):
     assert normalize_pixiv_phpsessid("a=b; PHPSESSID=987654_tok; c=d") == "987654_tok"
     html_esc = '<meta content="{&quot;token&quot;:&quot;abcdef0123456789abcdef0123456789&quot;}">'
@@ -1589,6 +1592,7 @@ def test_social_accounts_parsing_and_gui_follow_controls(tmp_path):
     assert "已关注 Pixiv" in win.btn_social_follow.text()
     win.close()
     app.processEvents()
+
 
 
 def test_pixiv_next_data_csrf_and_auth_state_parsing():
@@ -3062,6 +3066,7 @@ def test_single_ascii2d_state_machine_and_image_switch(tmp_path):
     app.processEvents()
 
 
+
 def test_main_window_minimum_size_and_compact_resize(tmp_path):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
@@ -3096,6 +3101,7 @@ def test_main_window_minimum_size_and_compact_resize(tmp_path):
 
     win.close()
     app.processEvents()
+
 
 
 def test_devtools_active_port_and_cdp_discovery(tmp_path):
@@ -3507,6 +3513,96 @@ def test_social_ui_groupbox_label_clipping_and_button_split(tmp_path):
         assert win.btn_pixiv_login_cancel.isHidden()
         assert not win.btn_x_login_confirm.isHidden()
         assert not win.btn_x_login_cancel.isHidden()
+
+    win.close()
+    app.processEvents()
+
+
+def test_v130_security_scoring_and_url_fetcher_guards(tmp_path):
+    import pytest
+    from core.config import APP_VERSION, PcTracerConfig
+    from core.engines.fast_engines import EngineHit
+    from core.organizer import apply_organize_plan
+    from core.scorer import score_image
+    from core.url_fetcher import infer_referer_for_url, is_image_url, validate_public_http_url
+    from ui.main_window import _safe_html_text, _safe_http_url
+
+    assert APP_VERSION == "1.3.0"
+
+    # 1. HTML escaping & URL scheme filter (TR-P0-1)
+    assert "&lt;script&gt;" in _safe_html_text("<script>alert(1)</script>")
+    assert _safe_http_url("javascript:alert(1)") == ""
+    assert _safe_http_url("https://www.pixiv.net/artworks/123") == "https://www.pixiv.net/artworks/123"
+
+    # 2. PowerShell single-quote & -LiteralPath rollback script (TR-P0-2)
+    src = tmp_path / "[pixiv]it's_$(test).png"
+    src.write_bytes(b"png")
+    out_dir = tmp_path / "out"
+    res = apply_organize_plan(
+        [{"file_path": str(src), "tier": "UNMATCHED"}],
+        out_dir,
+        mode="copy",
+    )
+    undo_txt = Path(res.undo_script_path).read_text(encoding="utf-8-sig")
+    assert "-LiteralPath" in undo_txt
+    assert "''" in undo_txt
+
+    # 3. Atomic config save & corrupt backup (TR-P0-4)
+    cfg_path = tmp_path / "pc_config.json"
+    cfg_path.write_text("{corrupt json", encoding="utf-8")
+    loaded = PcTracerConfig.load(cfg_path)
+    assert loaded.proxy_url == "http://127.0.0.1:7897"
+    assert any(p.name.startswith("pc_config.json.corrupt.") for p in tmp_path.iterdir())
+    loaded.save(cfg_path)
+    assert '"saucenao_api_keys"' in cfg_path.read_text(encoding="utf-8")
+
+    # 4. Ascii2d X profile URL must NOT be classified as MATCHED (TR-P0-5)
+    profile_hit = EngineHit(engine="Ascii2d", title="Artist", source_url="https://x.com/some_artist")
+    assert score_image([profile_hit]).tier == "AMBIGUOUS"
+    status_hit = EngineHit(engine="Ascii2d", title="Tweet", source_url="https://x.com/some_artist/status/1234567890")
+    assert score_image([status_hit]).tier == "MATCHED"
+
+    # 5. URL paste validation & SSRF protection
+    assert is_image_url("https://i.pximg.net/img-original/img/12345_p0.png") is True
+    assert is_image_url("C:\\Users\\demo\\a.png") is False
+    assert is_image_url("ftp://example.com/a.png") is False
+    assert infer_referer_for_url("https://i.pximg.net/a.jpg") == "https://www.pixiv.net/"
+    assert infer_referer_for_url("https://pbs.twimg.com/media/abc.jpg") == "https://x.com/"
+    for bad in ("http://127.0.0.1/a.png", "http://localhost/a.png", "http://192.168.1.1/a.png", "http://10.0.0.2/a.png"):
+        with pytest.raises(ValueError):
+            validate_public_http_url(bad)
+
+
+def test_v130_ui_config_path_isolation_and_tier_labels(tmp_path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from ui.main_window import AcgTracerPcWindow, TIER_DISPLAY_MAP
+
+    app = QApplication.instance() or QApplication([])
+    custom_cfg_path = tmp_path / "isolated_config.json"
+    cfg = PcTracerConfig(db_path=str(tmp_path / "ui.db"), theme_mode="dark")
+    win = AcgTracerPcWindow(
+        config=cfg,
+        auto_refresh_orca=False,
+        auto_load_latest_history=False,
+        config_path=custom_cfg_path,
+    )
+    assert win.minimumSizeHint().width() <= 860
+    assert win.minimumSizeHint().height() <= 560
+    assert "MATCHED" in TIER_DISPLAY_MAP and "已确定" in TIER_DISPLAY_MAP["MATCHED"][0]
+
+    # _persist_config writes to injected custom_cfg_path, not global DEFAULT_CONFIG_PATH
+    win._persist_config()
+    assert custom_cfg_path.is_file()
+
+    # Check DARK_STYLE has disabled button and tooltip styling
+    assert "QPushButton:disabled" in win.styleSheet()
+    assert "QToolTip" in win.styleSheet()
+
+    # Verify chrome_bridge no longer emits --remote-allow-origins=*
+    from core.engines import chrome_bridge
+    import inspect
+    assert "--remote-allow-origins=*" not in inspect.getsource(chrome_bridge._spawn_browser)
 
     win.close()
     app.processEvents()

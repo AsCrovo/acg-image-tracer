@@ -12,8 +12,10 @@ from PIL import Image
 
 from .engines.fast_engines import USER_AGENT, EngineHit
 from .scanner import compute_dhash_from_image, hamming_distance
+from .url_fetcher import infer_referer_for_url
 
 logger = logging.getLogger(__name__)
+_MAX_THUMB_BYTES = 2 * 1024 * 1024
 
 
 def classify_thumbnail_match(
@@ -57,9 +59,21 @@ def _should_skip_verification(hits: list[EngineHit]) -> bool:
 
 async def _fetch_bytes(client: httpx.AsyncClient, url: str) -> bytes | None:
     try:
-        resp = await client.get(url)
-        if resp.status_code == 200 and resp.content:
-            return resp.content
+        headers: dict[str, str] = {"User-Agent": USER_AGENT}
+        referer = infer_referer_for_url(url)
+        if referer:
+            headers["Referer"] = referer
+        async with client.stream("GET", url, headers=headers) as resp:
+            if resp.status_code != 200:
+                return None
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in resp.aiter_bytes(32768):
+                total += len(chunk)
+                if total > _MAX_THUMB_BYTES:
+                    return None
+                chunks.append(chunk)
+            return b"".join(chunks) if chunks else None
     except Exception as exc:
         logger.debug("Thumbnail fetch skipped for %s: %s", url, exc)
     return None

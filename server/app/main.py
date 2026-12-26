@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
@@ -36,6 +37,10 @@ class SimpleRateLimiter:
 
 def create_app(config: TracerConfig | None = None, service: AiProvenanceService | None = None) -> FastAPI:
     cfg = config or load_config()
+    if cfg.listen_host not in ("127.0.0.1", "localhost", "::1") and not cfg.api_token:
+        raise RuntimeError(
+            f"Refusing to bind non-loopback host {cfg.listen_host} without TRACER_API_TOKEN configured"
+        )
     cache = TraceCache(cfg.db_path) if service is None else service.cache
     ai_service = service or AiProvenanceService(cfg, cache)
     limiter = SimpleRateLimiter(max_requests=40, window_seconds=60)
@@ -79,16 +84,24 @@ def create_app(config: TracerConfig | None = None, service: AiProvenanceService 
         if not cfg.api_token:
             return
         expected = f"Bearer {cfg.api_token}"
-        if authorization != expected:
+        if not hmac.compare_digest(authorization or "", expected):
             raise HTTPException(status_code=401, detail="Unauthorized: invalid bearer token")
 
     async def _read_image(image: UploadFile) -> bytes:
-        data = await image.read()
-        if not data:
+        chunks: list[bytes] = []
+        total = 0
+        chunk_size = 64 * 1024
+        while True:
+            chunk = await image.read(chunk_size)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cfg.max_image_bytes:
+                raise HTTPException(status_code=413, detail="图片体积超过限制")
+            chunks.append(chunk)
+        if total == 0:
             raise HTTPException(status_code=400, detail="上传图片不能为空")
-        if len(data) > cfg.max_image_bytes:
-            raise HTTPException(status_code=413, detail="图片体积超过限制")
-        return data
+        return b"".join(chunks)
 
     @app.get("/api/v1/health")
     async def health(_auth: None = Depends(verify_auth)):

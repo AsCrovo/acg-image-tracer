@@ -45,8 +45,10 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -150,6 +152,7 @@ fun MainTracerScreen(
     onSelectThemeMode: (AppThemeMode) -> Unit = {},
     sourceAppPackage: String? = null,
     onReturnToSourceApp: () -> Unit = {},
+    onImageUrlImported: (PreparedSearchImage) -> Unit = {},
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as AcgTracerApp
@@ -720,6 +723,10 @@ fun MainTracerScreen(
     var showAiSheet by remember { mutableStateOf(false) }
     var showRelayResultsSheet by remember { mutableStateOf(false) }
     var showHistorySheet by remember { mutableStateOf(false) }
+    var showUrlInputDialog by remember { mutableStateOf(false) }
+    var urlInputDraft by remember { mutableStateOf("") }
+    var urlDownloadLoading by remember { mutableStateOf(false) }
+    var urlDownloadError by remember { mutableStateOf<String?>(null) }
 
     var aiStage1Loading by remember { mutableStateOf(false) }
     var aiStage1Result by remember(currentImage?.id) { mutableStateOf<Stage1Result?>(null) }
@@ -765,6 +772,7 @@ fun MainTracerScreen(
                 context = context,
                 sourceUrl = sourceUrl,
                 preferredArtist = artist,
+                pixivPhpSessId = latestSocialPrefs.pixivPhpSessId,
             )
             val msg = if (result.success) {
                 "已保存原图到相册：${result.savedDisplayPath}"
@@ -772,6 +780,37 @@ fun MainTracerScreen(
                 "原图下载失败：${result.errorMessage}"
             }
             snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    fun readClipboardUrl(): String = runCatching {
+        val cm = context.getSystemService(ClipboardManager::class.java)
+        val raw = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty().trim()
+        if (OriginalImageDownloader.isHttpImageUrl(raw)) raw else ""
+    }.getOrDefault("")
+
+    fun triggerImportImageUrl(rawUrl: String) {
+        val cleaned = rawUrl.trim()
+        if (!OriginalImageDownloader.isHttpImageUrl(cleaned)) {
+            urlDownloadError = "请输入有效的 http:// 或 https:// 图片直链"
+            return
+        }
+        scope.launch {
+            urlDownloadLoading = true
+            urlDownloadError = null
+            val res = OriginalImageDownloader.downloadImageUrlToPrepared(context, cleaned)
+            urlDownloadLoading = false
+            res.fold(
+                onSuccess = { prepared ->
+                    showUrlInputDialog = false
+                    urlInputDraft = ""
+                    urlDownloadError = null
+                    onImageUrlImported(prepared)
+                },
+                onFailure = { err ->
+                    urlDownloadError = err.message ?: "下载图片链接失败"
+                },
+            )
         }
     }
 
@@ -1060,42 +1099,42 @@ fun MainTracerScreen(
                         if (currentImage != null) {
                             IconButton(
                                 onClick = { bookmarkCurrentTrace() },
-                                modifier = Modifier.size(29.dp),
+                                modifier = Modifier.size(38.dp),
                             ) {
                                 Icon(
                                     imageVector = TracerIcons.StarOutline,
                                     contentDescription = "加星收藏当前记录",
-                                    modifier = Modifier.size(17.dp),
+                                    modifier = Modifier.size(19.dp),
                                 )
                             }
                             IconButton(
                                 onClick = { showHistorySheet = true },
-                                modifier = Modifier.size(29.dp),
+                                modifier = Modifier.size(38.dp),
                             ) {
                                 Icon(
                                     imageVector = TracerIcons.History,
                                     contentDescription = "溯源历史与画师收藏",
-                                    modifier = Modifier.size(17.dp),
+                                    modifier = Modifier.size(19.dp),
                                 )
                             }
                             IconButton(
                                 onClick = { showSiteManager = true },
-                                modifier = Modifier.size(29.dp),
+                                modifier = Modifier.size(38.dp),
                             ) {
                                 Icon(
                                     imageVector = TracerIcons.Globe,
                                     contentDescription = "网站管理",
-                                    modifier = Modifier.size(17.dp),
+                                    modifier = Modifier.size(19.dp),
                                 )
                             }
                             IconButton(
                                 onClick = { showServerSettings = true },
-                                modifier = Modifier.size(29.dp),
+                                modifier = Modifier.size(38.dp),
                             ) {
                                 Icon(
                                     imageVector = TracerIcons.Settings,
                                     contentDescription = "服务器设置",
-                                    modifier = Modifier.size(17.dp),
+                                    modifier = Modifier.size(19.dp),
                                 )
                             }
                         } else {
@@ -1103,22 +1142,22 @@ fun MainTracerScreen(
                                 onClick = {
                                     onSelectThemeMode(AppThemeMode.nextQuickToggleMode(themeMode, isDarkTheme))
                                 },
-                                modifier = Modifier.size(34.dp),
+                                modifier = Modifier.size(40.dp),
                             ) {
                                 Icon(
                                     imageVector = if (isDarkTheme) TracerIcons.Sun else TracerIcons.Moon,
                                     contentDescription = if (isDarkTheme) "切换日间模式" else "切换夜间模式",
-                                    modifier = Modifier.size(18.dp),
+                                    modifier = Modifier.size(20.dp),
                                 )
                             }
                             IconButton(
                                 onClick = { showHistorySheet = true },
-                                modifier = Modifier.size(34.dp),
+                                modifier = Modifier.size(40.dp),
                             ) {
                                 Icon(
                                     imageVector = TracerIcons.History,
                                     contentDescription = "溯源历史与画师收藏",
-                                    modifier = Modifier.size(18.dp),
+                                    modifier = Modifier.size(20.dp),
                                 )
                             }
                             TextButton(
@@ -1318,6 +1357,19 @@ fun MainTracerScreen(
                                 )
                             }
                         }
+                        val activeTabState = activeSite?.let { tabStates[it.id] }
+                        if (activeTabState != null &&
+                            (activeTabState.status == SiteLoadStatus.LOADING ||
+                                activeTabState.status == SiteLoadStatus.SEARCHING) &&
+                            activeTabState.progress in 1..99
+                        ) {
+                            LinearProgressIndicator(
+                                progress = { (activeTabState.progress / 100f).coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(2.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -1359,7 +1411,18 @@ fun MainTracerScreen(
                     isProxyActive = proxyVpnStatus.isAnyProxyOrVpnActive,
                     serverSettings = serverSettings,
                     sauceNaoKeyConfigured = sauceNaoPrefs.isConfigured,
+                    historyCount = historyEntries.size,
                     onPickImage = onPickImageFromGallery,
+                    onPasteImageUrl = {
+                        val clipUrl = readClipboardUrl()
+                        urlInputDraft = clipUrl
+                        urlDownloadError = null
+                        showUrlInputDialog = true
+                        if (clipUrl.isNotBlank()) {
+                            triggerImportImageUrl(clipUrl)
+                        }
+                    },
+                    onOpenHistory = { showHistorySheet = true },
                     onOpenSites = { showSiteManager = true },
                     onOpenServerSettings = { showServerSettings = true },
                     onOpenSauceNaoApiPage = {
@@ -1893,6 +1956,74 @@ fun MainTracerScreen(
         )
     }
 
+    if (showUrlInputDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                if (!urlDownloadLoading) {
+                    showUrlInputDialog = false
+                    urlDownloadError = null
+                }
+            },
+            title = { Text("粘贴图片链接搜图") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "支持 http:// / https:// 图片直链（自动识别 Pixiv/X Referer，最大 30MB，安全校验拦截内网地址）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = urlInputDraft,
+                        onValueChange = {
+                            urlInputDraft = it
+                            urlDownloadError = null
+                        },
+                        label = { Text("图片 URL") },
+                        placeholder = { Text("https://example.com/illust.png") },
+                        singleLine = true,
+                        enabled = !urlDownloadLoading,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (urlDownloadLoading) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Text("正在安全拉取图片...", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                    if (!urlDownloadError.isNullOrBlank()) {
+                        Text(
+                            text = urlDownloadError.orEmpty(),
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { triggerImportImageUrl(urlInputDraft) },
+                    enabled = !urlDownloadLoading && urlInputDraft.isNotBlank(),
+                ) {
+                    Text(if (urlDownloadLoading) "拉取中..." else "下载并搜图")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showUrlInputDialog = false
+                        urlDownloadError = null
+                    },
+                    enabled = !urlDownloadLoading,
+                ) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+
     activeSocialLoginPlatform?.let { loginPlatform ->
         SocialWebDialog(
             platform = loginPlatform,
@@ -2200,7 +2331,10 @@ private fun EmptyStartView(
     isProxyActive: Boolean,
     serverSettings: ServerConnectionSettings,
     sauceNaoKeyConfigured: Boolean = true,
+    historyCount: Int = 0,
     onPickImage: () -> Unit,
+    onPasteImageUrl: () -> Unit = {},
+    onOpenHistory: () -> Unit = {},
     onOpenSites: () -> Unit,
     onOpenServerSettings: () -> Unit,
     onOpenSauceNaoApiPage: () -> Unit = {},
@@ -2335,6 +2469,53 @@ private fun EmptyStartView(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = onPasteImageUrl,
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 42.dp),
+                        ) {
+                            Icon(
+                                imageVector = TracerIcons.Copy,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "粘贴图片链接",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (historyCount > 0) {
+                            OutlinedButton(
+                                onClick = onOpenHistory,
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier.heightIn(min = 42.dp),
+                            ) {
+                                Icon(
+                                    imageVector = TracerIcons.History,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "历史 ($historyCount)",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
                     }
                 }
             }

@@ -65,8 +65,9 @@ class SettingsRepository(private val context: Context) {
         if (raw.isNullOrBlank()) {
             ServerConnectionSettings()
         } else {
-            runCatching { json.decodeFromString<ServerConnectionSettings>(raw) }
-                .getOrElse { ServerConnectionSettings() }
+            runCatching {
+                decryptServerSecrets(json.decodeFromString<ServerConnectionSettings>(raw))
+            }.getOrElse { ServerConnectionSettings() }
         }
     }
 
@@ -99,8 +100,10 @@ class SettingsRepository(private val context: Context) {
         if (raw.isNullOrBlank()) {
             SocialAccountSettings()
         } else {
-            runCatching { json.decodeFromString<SocialAccountSettings>(raw) }
-                .getOrElse { SocialAccountSettings() }
+            runCatching {
+                val decoded = json.decodeFromString<SocialAccountSettings>(raw)
+                decoded.copy(pixivPhpSessId = CredentialVault.decrypt(decoded.pixivPhpSessId))
+            }.getOrElse { SocialAccountSettings() }
         }
     }
 
@@ -109,8 +112,22 @@ class SettingsRepository(private val context: Context) {
     }
 
     val sauceNaoSettingsFlow: Flow<SauceNaoSettings> = context.dataStore.data.map { prefs ->
-        SauceNaoSettings(apiKey = prefs[Keys.SAUCENAO_API_KEY].orEmpty())
+        SauceNaoSettings(apiKey = CredentialVault.decrypt(prefs[Keys.SAUCENAO_API_KEY].orEmpty()))
     }
+
+    private fun encryptServerSecrets(s: ServerConnectionSettings): ServerConnectionSettings = s.copy(
+        sshPassword = CredentialVault.encrypt(s.sshPassword),
+        sshPrivateKey = CredentialVault.encrypt(s.sshPrivateKey),
+        sshPassphrase = CredentialVault.encrypt(s.sshPassphrase),
+        apiToken = CredentialVault.encrypt(s.apiToken),
+    )
+
+    private fun decryptServerSecrets(s: ServerConnectionSettings): ServerConnectionSettings = s.copy(
+        sshPassword = CredentialVault.decrypt(s.sshPassword),
+        sshPrivateKey = CredentialVault.decrypt(s.sshPrivateKey),
+        sshPassphrase = CredentialVault.decrypt(s.sshPassphrase),
+        apiToken = CredentialVault.decrypt(s.apiToken),
+    )
 
     suspend fun saveSearchSites(sites: List<SearchSiteConfig>) {
         val normalized = sites.mapIndexed { idx, s -> s.copy(order = idx) }
@@ -127,7 +144,7 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun saveServerSettings(settings: ServerConnectionSettings) {
         context.dataStore.edit { prefs ->
-            prefs[Keys.SERVER_SETTINGS_JSON] = json.encodeToString(settings)
+            prefs[Keys.SERVER_SETTINGS_JSON] = json.encodeToString(encryptServerSecrets(settings))
         }
     }
 
@@ -162,8 +179,11 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun saveSocialAccountSettings(settings: SocialAccountSettings) {
+        val protectedSettings = settings.copy(
+            pixivPhpSessId = CredentialVault.encrypt(settings.pixivPhpSessId),
+        )
         context.dataStore.edit { prefs ->
-            prefs[Keys.SOCIAL_ACCOUNT_JSON] = json.encodeToString(settings)
+            prefs[Keys.SOCIAL_ACCOUNT_JSON] = json.encodeToString(protectedSettings)
         }
     }
 
@@ -174,8 +194,9 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun saveSauceNaoSettings(settings: SauceNaoSettings) {
+        val normalized = SauceNaoKeySupport.normalizeApiKey(settings.apiKey)
         context.dataStore.edit { prefs ->
-            prefs[Keys.SAUCENAO_API_KEY] = SauceNaoKeySupport.normalizeApiKey(settings.apiKey)
+            prefs[Keys.SAUCENAO_API_KEY] = CredentialVault.encrypt(normalized)
         }
     }
 

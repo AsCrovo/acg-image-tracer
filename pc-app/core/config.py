@@ -7,6 +7,8 @@ import os
 import re
 import shutil
 import sys
+import tempfile
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -142,7 +144,7 @@ def resolve_runtime_paths(
     )
 
 
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.3.0"
 APP_DIR, RESOURCE_DIR, PC_CLI_PATH, SERVER_CLI_PATH = resolve_runtime_paths()
 DEFAULT_CONFIG_PATH = APP_DIR / "pc_config.json"
 
@@ -239,10 +241,18 @@ class PcTracerConfig:
 
     def save(self, path: Path = DEFAULT_CONFIG_PATH) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(asdict(self), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        payload = json.dumps(asdict(self), ensure_ascii=False, indent=2)
+        fd, tmp_name = tempfile.mkstemp(prefix=".cfg_", suffix=".tmp", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     @classmethod
     def load(cls, path: Path = DEFAULT_CONFIG_PATH) -> PcTracerConfig:
@@ -256,4 +266,9 @@ class PcTracerConfig:
             filtered = {k: v for k, v in raw.items() if k in valid}
             return cls(**filtered)
         except Exception:
+            try:
+                backup = path.with_name(f"{path.name}.corrupt.{int(time.time())}")
+                shutil.copy2(path, backup)
+            except OSError:
+                pass
             return cls()
